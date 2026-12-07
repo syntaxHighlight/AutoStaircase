@@ -24,19 +24,55 @@ public sealed class ModConfig
     private (Dictionary<string, ItemHandling> Source, MiningItemPolicy Policy)? volcanoItemPolicy;
 
     public bool Enabled { get; set; } = true;
-    public KeybindList SingleDescent { get; set; } = KeybindList.Parse("J");
-    public KeybindList ContinuousDescent { get; set; } = KeybindList.Parse("K");
-    public bool PauseOnAutomaticStop { get; set; }
+    public KeybindList SingleDescent { get; set; } = KeybindList.Parse("U");
+    public KeybindList ContinuousDescent { get; set; } = KeybindList.Parse("LeftShift + U, RightShift + U");
+    public bool PauseOnAutomaticStop { get; set; } = true;
     public int? NightProtectionTime { get; set; } = NightProtection.DefaultTime;
     public int MinesTargetFloor { get; set; } = 120;
     public int VolcanoTargetFloor { get; set; } = 10;
 
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public Dictionary<string, ItemHandling> SkullCavernItems { get; set; } = new() { ["(O)74"] = ItemHandling.Priority };
+    public Dictionary<string, ItemHandling> SkullCavernItems { get; set; } = new()
+    {
+        ["(O)386"] = ItemHandling.Target,
+        ["(O)384"] = ItemHandling.Target,
+        ["(O)909"] = ItemHandling.Target,
+        ["(O)74"] = ItemHandling.Target,
+        ["(O)GoldenMysteryBox"] = ItemHandling.Target,
+        ["(O)72"] = ItemHandling.Target,
+        ["(O)858"] = ItemHandling.Priority,
+        ["(O)GoldenAnimalCracker"] = ItemHandling.Priority,
+        ["(O)896"] = ItemHandling.Priority,
+        ["(BC)272"] = ItemHandling.Priority,
+        ["(O)279"] = ItemHandling.Priority,
+        ["(O)766"] = ItemHandling.Discard,
+        ["(O)92"] = ItemHandling.Discard,
+        ["(O)96"] = ItemHandling.Discard,
+        ["(O)97"] = ItemHandling.Discard,
+        ["(O)98"] = ItemHandling.Discard,
+        ["(O)99"] = ItemHandling.Discard
+    };
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public Dictionary<string, ItemHandling> MinesItems { get; set; } = new() { ["(O)74"] = ItemHandling.Priority };
+    public Dictionary<string, ItemHandling> MinesItems { get; set; } = new()
+    {
+        ["(O)909"] = ItemHandling.Target,
+        ["(O)384"] = ItemHandling.Target,
+        ["(O)380"] = ItemHandling.Target,
+        ["(O)378"] = ItemHandling.Target,
+        ["(O)382"] = ItemHandling.Target,
+        ["(O)74"] = ItemHandling.Priority,
+        ["(O)858"] = ItemHandling.Priority,
+        ["(O)GoldenAnimalCracker"] = ItemHandling.Priority,
+        ["(O)279"] = ItemHandling.Priority,
+        ["(O)GoldenMysteryBox"] = ItemHandling.Priority
+    };
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public Dictionary<string, ItemHandling> VolcanoItems { get; set; } = new() { ["(O)848"] = ItemHandling.Priority };
+    public Dictionary<string, ItemHandling> VolcanoItems { get; set; } = new()
+    {
+        ["(O)848"] = ItemHandling.Priority,
+        ["(O)74"] = ItemHandling.Priority,
+        ["(O)GoldenMysteryBox"] = ItemHandling.Priority
+    };
 
     internal MiningItemPolicy ItemPolicy(GameLocation location)
     {
@@ -58,14 +94,14 @@ public sealed class ModConfig
 
     public int DescendFirstDepth { get; set; }
     public int StairDetourLimit { get; set; } = 20;
-    public bool FastStaircases { get; set; }
-    public bool AutoShafts { get; set; }
+    public bool FastStaircases { get; set; } = true;
+    public bool AutoShafts { get; set; } = true;
     public int ShaftDetourPerFloor { get; set; } = 2;
     public int ShaftMinimumHealth { get; set; } = 45;
     public bool SkipTreasureFloors { get; set; }
-    public bool AutoCollectTreasure { get; set; }
-    public bool SearchTreasureShafts { get; set; }
-    public int TreasureShaftAttempts { get; set; } = 4;
+    public bool AutoCollectTreasure { get; set; } = true;
+    public bool SearchTreasureShafts { get; set; } = true;
+    public int TreasureShaftAttempts { get; set; } = 6;
     public bool PreferInfestedStaircase { get; set; } = true;
 
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
@@ -78,7 +114,6 @@ public sealed class ModConfig
         ["(O)909"] = null,
         ["(O)382"] = null,
         ["(O)848"] = null, // Cinder shard
-        ["(O)852"] = null, // Dragon tooth
         ["(O)334"] = null, // Bars
         ["(O)335"] = null,
         ["(O)336"] = null,
@@ -131,37 +166,37 @@ public sealed class ModConfig
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public Dictionary<string, int> BombMinimumNet { get; set; } = new(DefaultBombMinimumNet);
     public int FloorMinimumNet { get; set; } = 750;
-    public bool AdaptiveFloorMinimumNet { get; set; }
+    public bool AdaptiveFloorMinimumNet { get; set; } = true;
     public int AdaptiveFloorWindowSize { get; set; } = OpeningThresholdOptions.DefaultWindowSize;
     public int AdaptiveFloorMinimumSamples { get; set; } = OpeningThresholdOptions.DefaultMinimumSamples;
     public int AdaptiveFloorMaxIncreasePercent { get; set; } = OpeningThresholdOptions.DefaultMaxIncreasePercent;
-    public int MiningTimeValuePerSecond { get; set; } = 50;
-    public int BombsPerFloor { get; set; } = 3;
-    public int MaxPendingExplosions { get; set; } = 2;
+    public int MiningTimeValuePerSecond { get; set; } = 100;
+    public int BombsPerFloor { get; set; } = 24;
+    public int MaxPendingExplosions { get; set; } = MaximumPendingExplosions;
     public int MinimumBombHealth { get; set; } = 45;
-    public bool AllowTankBombs { get; set; }
+    public bool AllowTankBombs { get; set; } = true;
     public bool OverlapExplosiveAmmo { get; set; } = true;
-    public int ExplosiveShotRangeTiles { get; set; } = 24;
+    public int ExplosiveShotRangeTiles { get; set; } = 32;
     public int FindExitAttempts { get; set; } = 12;
     public int FindExitBombMinimumStones { get; set; } = 5;
 
     public int PickupDetourLimit { get; set; } = 16;
-    public bool AutoSwitchMiningRings { get; set; }
-    public bool PauseWhilePlanningPickup { get; set; }
+    public bool AutoSwitchMiningRings { get; set; } = true;
+    public bool PauseWhilePlanningPickup { get; set; } = true;
 
-    public string[] WeaponIds { get; set; } = [];
-    public bool SwitchWeaponsForSpecials { get; set; }
-    public bool CancelMeleeRecovery { get; set; }
-    public bool CancelPickaxeRecovery { get; set; }
+    public string[] WeaponIds { get; set; } = ["(W)58", "(W)63", "(W)62", "(W)57", "(W)4"];
+    public bool SwitchWeaponsForSpecials { get; set; } = true;
+    public bool CancelMeleeRecovery { get; set; } = true;
+    public bool CancelPickaxeRecovery { get; set; } = true;
     public bool PredictShaftDepth { get; set; }
     public bool PredictStoneExit { get; set; }
-    public bool PauseWhilePullingLoot { get; set; }
+    public bool PauseWhilePullingLoot { get; set; } = true;
     public int HealBelowHealth { get; set; } = 40;
-    public bool HealBeforeRiskyActions { get; set; }
-    public string[] HealingItemIds { get; set; } = ["(O)424", "(O)78", "(O)196"];
-    public string[] FoodBuffItemIds { get; set; } = [];
-    public string[] DrinkBuffItemIds { get; set; } = [];
-    public int BuffRefreshSeconds { get; set; } = 8;
+    public bool HealBeforeRiskyActions { get; set; } = true;
+    public string[] HealingItemIds { get; set; } = ["(O)424", "(O)78", "(O)196", "(O)832"];
+    public string[] FoodBuffItemIds { get; set; } = ["(O)279", "(O)236", "(O)226", "(O)243"];
+    public string[] DrinkBuffItemIds { get; set; } = ["(O)903", "(O)253"];
+    public int BuffRefreshSeconds { get; set; } = 2;
     public bool RestoreBuffAfterHealing { get; set; }
 
     internal static bool ItemMatches(string configured, string qualifiedId)

@@ -5,10 +5,10 @@ namespace AutoStaircase.Tests;
 public sealed class OpeningThresholdHistoryTests
 {
     [Fact]
-    public void RaisesOnlyAfterTwelveObservations()
+    public void RaisesOnlyAfterEightObservations()
     {
         var history = CreateDefaultHistory();
-        Observe(history, 1050, 11);
+        Observe(history, 1050, 7);
         Assert.Equal(750, history.Threshold(750));
 
         history.Observe(1050);
@@ -39,10 +39,10 @@ public sealed class OpeningThresholdHistoryTests
     public void ReturnsToBaseAsOldRichScoresLeaveTheWindow()
     {
         var history = CreateDefaultHistory();
-        Observe(history, 1300, 32);
+        Observe(history, 1300, 12);
         Assert.Equal(1150, history.Threshold(1000));
 
-        Observe(history, 0, 19);
+        Observe(history, 0, 7);
         Assert.Equal(1150, history.Threshold(1000));
 
         history.Observe(0);
@@ -60,9 +60,9 @@ public sealed class OpeningThresholdHistoryTests
     }
 
     [Theory]
-    [InlineData(750, 1125)]
+    [InlineData(750, 2250)]
     [InlineData(0, 0)]
-    public void RaiseCannotExceedHalfOfTheBaseThreshold(int baseThreshold, double expected)
+    public void IncreaseCannotExceedTwiceTheBaseThreshold(int baseThreshold, double expected)
     {
         var history = CreateDefaultHistory();
         Observe(history, 5000, 12);
@@ -74,11 +74,11 @@ public sealed class OpeningThresholdHistoryTests
     public void ResetStartsASeparateWindow()
     {
         var history = CreateDefaultHistory();
-        Observe(history, 5000, 32);
-        Assert.Equal(1125, history.Threshold(750));
+        Observe(history, 5000, 12);
+        Assert.Equal(2250, history.Threshold(750));
 
         history.Reset();
-        Observe(history, 1000, 11);
+        Observe(history, 1000, 7);
         Assert.Equal(750, history.Threshold(750));
 
         history.Observe(1000);

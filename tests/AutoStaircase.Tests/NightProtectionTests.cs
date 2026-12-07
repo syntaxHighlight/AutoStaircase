@@ -46,10 +46,10 @@ public sealed class NightProtectionTests
     }
 
     [Theory]
-    [InlineData(2450, false)]
-    [InlineData(2500, true)]
-    [InlineData(2510, true)]
-    public void DefaultProtectionStartsAtOneAndCatchesClockJumps(int timeOfDay, bool expected)
+    [InlineData(2520, false)]
+    [InlineData(2530, true)]
+    [InlineData(2540, true)]
+    public void DefaultProtectionStartsAtOneThirtyAndCatchesClockJumps(int timeOfDay, bool expected)
     {
         Assert.Equal(expected, NightProtection.IsDue(timeOfDay, NightProtection.DefaultTime));
     }

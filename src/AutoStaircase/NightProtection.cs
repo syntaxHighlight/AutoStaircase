@@ -5,7 +5,7 @@ namespace AutoStaircase;
 
 internal static class NightProtection
 {
-    internal const int DefaultTime = 2500;
+    internal const int DefaultTime = 2530;
 
     internal static bool IsDue(int timeOfDay, int? cutoff) => cutoff is int time && timeOfDay >= time;
 

@@ -43,8 +43,9 @@ public sealed class ModEntry : Mod
 
         DescentRun run = runs.Value;
         Farmer farmer = Game1.player;
-        bool single = config.SingleDescent.JustPressed();
         bool continuous = config.ContinuousDescent.JustPressed();
+        // The continuous shortcut can include the single-descent key.
+        bool single = !continuous && config.SingleDescent.JustPressed();
         if (single || continuous)
         {
             Helper.Input.SuppressActiveKeybinds(single ? config.SingleDescent : config.ContinuousDescent);

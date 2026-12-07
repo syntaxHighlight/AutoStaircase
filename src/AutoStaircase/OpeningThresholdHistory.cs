@@ -5,9 +5,9 @@ namespace AutoStaircase;
 
 internal readonly record struct OpeningThresholdOptions(int WindowSize, int MinimumSamples, int MaxIncreasePercent)
 {
-    internal const int DefaultWindowSize = 32;
-    internal const int DefaultMinimumSamples = 12;
-    internal const int DefaultMaxIncreasePercent = 50;
+    internal const int DefaultWindowSize = 12;
+    internal const int DefaultMinimumSamples = 8;
+    internal const int DefaultMaxIncreasePercent = 200;
     internal const int MaxWindowSize = 256;
 }
 
