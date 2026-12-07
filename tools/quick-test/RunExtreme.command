@@ -29,12 +29,11 @@ stage="$(mktemp -d "$repo_dir/dist/.extreme-runtime.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 
 build_mod() {
-    local name="$1" project="$2" preset="$3"
+    local name="$1" project="$2"
     local output="$stage/$name"
     dotnet build "$project/$name.csproj" -c Release --output "$output" \
         "-p:GamePath=$game_dir" -p:EnableModDeploy=false -p:EnableModZip=false
     cp "$project/manifest.json" "$output/manifest.json"
-    cp "$preset" "$output/config.json"
     if [[ -d "$project/i18n" ]]; then
         mkdir -p "$output/i18n"
         cp "$project/i18n/"*.json "$output/i18n/"
@@ -51,14 +50,11 @@ install_mod() {
         mkdir -p "$target/i18n"
         mv -f "$output/i18n/"*.json "$target/i18n/"
     fi
-    if [[ ! -e "$target/config.json" && ! -L "$target/config.json" ]]; then
-        mv -n "$output/config.json" "$target/"
-    fi
 }
 
 # Finish both builds before updating the stable bundle. Mutable profile files stay in place.
-build_mod AutoStaircase "$main_project" "$script_dir/extreme/main.json"
-build_mod AutoStaircase.QuickTest "$repo_dir/tools/AutoStaircase.QuickTest" "$script_dir/extreme/companion.json"
+build_mod AutoStaircase "$main_project"
+build_mod AutoStaircase.QuickTest "$repo_dir/tools/AutoStaircase.QuickTest"
 install -m 755 "$script_dir/Launch.command" "$stage/Launch.command"
 install_mod AutoStaircase
 install_mod AutoStaircase.QuickTest

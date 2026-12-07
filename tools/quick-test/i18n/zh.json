@@ -1,11 +1,11 @@
 {
-  "missing-game": "找不到 SMAPI 或验收模组。请安装 SMAPI 并完整解压验收包。",
+  "missing-game": "找不到 SMAPI 或验收模组。请安装 SMAPI，再从项目中运行 RunExtreme.command。",
   "download-mod": "正在下载 {{Value}} 的官方发布版。",
-  "optional-mod-missing": "游戏 Mods 中未找到 {{Value}}，验收包仍可启动。",
-  "optional-directory-exists": "验收包的 Mods/{{Value}} 已存在，保留该目录。",
-  "optional-directory-unavailable": "无法为 {{Value}} 创建临时目录，验收包仍可启动。",
-  "optional-mod-ready": "已为验收包准备 {{Value}}。",
-  "optional-mod-unavailable": "无法准备 {{Value}}，验收包仍可启动。",
+  "optional-mod-missing": "游戏 Mods 中未找到 {{Value}}，隔离验收环境仍可启动。",
+  "optional-directory-exists": "隔离验收环境的 Mods/{{Value}} 已存在，保留该目录。",
+  "optional-directory-unavailable": "无法为 {{Value}} 创建临时目录，隔离验收环境仍可启动。",
+  "optional-mod-ready": "已为隔离验收环境准备 {{Value}}。",
+  "optional-mod-unavailable": "无法准备 {{Value}}，隔离验收环境仍可启动。",
   "extreme-usage": "用法：RunExtreme.command [--prepare]",
   "missing-dotnet": "找不到 dotnet。请先安装 .NET SDK，再运行极限验收。",
   "extreme-ready": "极限验收环境已准备好：{{Value}}"

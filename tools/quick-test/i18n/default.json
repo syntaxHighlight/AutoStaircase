@@ -1,11 +1,11 @@
 {
-  "missing-game": "SMAPI or the test mod is missing. Install SMAPI and extract the full test bundle.",
+  "missing-game": "SMAPI or the test mod is missing. Install SMAPI, then run RunExtreme.command from the project.",
   "download-mod": "Downloading the official release of {{Value}}.",
-  "optional-mod-missing": "The game Mods folder does not contain {{Value}}. The test bundle can still start.",
-  "optional-directory-exists": "Keeping the existing Mods/{{Value}} directory in the test bundle.",
-  "optional-directory-unavailable": "Could not create a temporary directory for {{Value}}. The test bundle can still start.",
-  "optional-mod-ready": "{{Value}} is ready in the test bundle.",
-  "optional-mod-unavailable": "Could not prepare {{Value}}. The test bundle can still start.",
+  "optional-mod-missing": "The game Mods folder does not contain {{Value}}. The isolated test environment can still start.",
+  "optional-directory-exists": "Keeping the existing Mods/{{Value}} directory in the isolated test environment.",
+  "optional-directory-unavailable": "Could not create a temporary directory for {{Value}}. The isolated test environment can still start.",
+  "optional-mod-ready": "{{Value}} is ready in the isolated test environment.",
+  "optional-mod-unavailable": "Could not prepare {{Value}}. The isolated test environment can still start.",
   "extreme-usage": "Usage: RunExtreme.command [--prepare]",
   "missing-dotnet": "Install the .NET SDK before running the extreme test. The dotnet command was not found.",
   "extreme-ready": "Extreme test environment ready at {{Value}}"
