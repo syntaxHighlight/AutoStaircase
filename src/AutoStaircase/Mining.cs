@@ -423,7 +423,7 @@ internal static class Mining
                 continue;
 
             counts.Add(id, stock);
-            BlastPrice price = PriceOf(id, farmer, config);
+            BlastPrice price = PriceOf(id, config);
             Point[] offsets = BlastOffsets(radius);
             var coveredByCenter = new Dictionary<Point, Point[]>();
             for (int y = 0; y < map.LayerHeight; y++)
@@ -758,7 +758,7 @@ internal static class Mining
             foreach (Pending blast in pending)
                 blast.ReserveCoveredStones(stones);
             covered = CoveredStones(candidate.Center, radius, BlastOffsets(radius), mine.Map.GetLayer("Back").LayerHeight, stones);
-            BlastPrice price = findExit || covered.Length == 0 ? default : PriceOf(candidate.ItemId, farmer, config);
+            BlastPrice price = findExit || covered.Length == 0 ? default : PriceOf(candidate.ItemId, config);
             if (!HasEnoughYield(covered, stones, price, config, findExit, candidate.RouteRock))
                 return BlastStart.Rejected("The current blast area no longer meets the yield requirement.");
         }
@@ -1277,12 +1277,7 @@ internal static class Mining
         : covered.Length > 0 && (findExit ? covered.Length >= config.FindExitBombMinimumStones
             : DecisionRules.BlastNet(covered, values, price.Cost) >= price.MinimumNet);
 
-    private static BlastPrice PriceOf(string id, Farmer farmer, ModConfig config)
-    {
-        int cost = ModConfig.ConfiguredValue(config.BombCosts, id) ?? config.ItemValues.GetValueOrDefault(id)
-            ?? ItemRegistry.Create(id).sellToStorePrice(farmer.UniqueMultiplayerID);
-        return new BlastPrice(Math.Max(0, cost), ModConfig.ConfiguredValue(config.BombMinimumNet, id) ?? 0);
-    }
+    private static BlastPrice PriceOf(string id, ModConfig config) => new(config.BombCost(id), config.MinimumBlastNet(id));
 
     private static Point TileAtPixel(Point pixel) => new(pixel.X / TileSize, pixel.Y / TileSize);
 }

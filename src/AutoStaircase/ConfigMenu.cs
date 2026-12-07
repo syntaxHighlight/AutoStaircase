@@ -56,7 +56,7 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Items("weapon", "weapon-tip", ConfigItemKind.Weapon, c => c.WeaponIds, (c, v) => c.WeaponIds = v);
         Toggle("weapon-special-switch", c => c.SwitchWeaponsForSpecials, (c, v) => c.SwitchWeaponsForSpecials = v,
             "weapon-special-switch-tip");
-        Number("heal-below", c => c.HealBelowHealth, (c, v) => c.HealBelowHealth = v, 1);
+        Number("heal-below", c => c.HealBelowHealth, (c, v) => c.HealBelowHealth = v, ModConfig.MaximumHealth, min: 1);
         Items("healing-items", "healing-items-tip", ConfigItemKind.Healing, c => c.HealingItemIds, (c, v) => c.HealingItemIds = v);
         Items("food-buff", "buff-items-tip", ConfigItemKind.BuffFood, c => c.FoodBuffItemIds, (c, v) => c.FoodBuffItemIds = v);
         Items("drink-buff", "buff-items-tip", ConfigItemKind.BuffDrink, c => c.DrinkBuffItemIds, (c, v) => c.DrinkBuffItemIds = v);
@@ -66,7 +66,7 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Section("loot");
         Toggle("auto-switch-mining-rings", c => c.AutoSwitchMiningRings, (c, v) => c.AutoSwitchMiningRings = v,
             "auto-switch-mining-rings-tip");
-        Number("pickup-detour", c => c.PickupDetourLimit, (c, v) => c.PickupDetourLimit = v);
+        Number("pickup-detour", c => c.PickupDetourLimit, (c, v) => c.PickupDetourLimit = v, ModConfig.MaximumDetourTiles);
         Toggle("pause-while-planning-pickup", c => c.PauseWhilePlanningPickup, (c, v) => c.PauseWhilePlanningPickup = v,
             "pause-while-planning-pickup-tip");
 
@@ -77,38 +77,41 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Values("bomb-costs", c => c.BombCosts, (c, v) => c.BombCosts = v, blastItems);
 
         Section("descent");
-        Number("stair-detour", c => c.StairDetourLimit, (c, v) => c.StairDetourLimit = v, tooltip: "stair-detour-tip");
+        Number("stair-detour", c => c.StairDetourLimit, (c, v) => c.StairDetourLimit = v,
+            ModConfig.MaximumDetourTiles, tooltip: "stair-detour-tip");
         Toggle("collect-treasure", c => c.AutoCollectTreasure, (c, v) => c.AutoCollectTreasure = v);
         Toggle("prefer-infested-staircase", c => c.PreferInfestedStaircase, (c, v) => c.PreferInfestedStaircase = v,
             "prefer-infested-staircase-tip");
-        Number("exit-attempts", c => c.FindExitAttempts, (c, v) => c.FindExitAttempts = v);
-        Number("exit-bomb-stones", c => c.FindExitBombMinimumStones, (c, v) => c.FindExitBombMinimumStones = v, 1);
+        Number("exit-attempts", c => c.FindExitAttempts, (c, v) => c.FindExitAttempts = v, ModConfig.MaximumActionCount);
+        Number("exit-bomb-stones", c => c.FindExitBombMinimumStones, (c, v) => c.FindExitBombMinimumStones = v,
+            ModConfig.MaximumActionCount, min: 1);
 
         Section("harvest");
         Number("floor-minimum-net", c => c.FloorMinimumNet, (c, v) => c.FloorMinimumNet = v,
-            tooltip: "floor-minimum-net-tip");
+            ModConfig.MaximumGold, tooltip: "floor-minimum-net-tip");
         Toggle("adaptive-floor-minimum-net", c => c.AdaptiveFloorMinimumNet, (c, v) => c.AdaptiveFloorMinimumNet = v,
             "adaptive-floor-minimum-net-tip");
         Number("adaptive-floor-window-size", c => c.AdaptiveFloorWindowSize, (c, v) => c.AdaptiveFloorWindowSize = v,
-            1, OpeningThresholdOptions.MaxWindowSize, "adaptive-floor-window-size-tip");
+            OpeningThresholdOptions.MaxWindowSize, min: 1, tooltip: "adaptive-floor-window-size-tip");
         Number("adaptive-floor-minimum-samples", c => c.AdaptiveFloorMinimumSamples, (c, v) => c.AdaptiveFloorMinimumSamples = v,
-            1, OpeningThresholdOptions.MaxWindowSize, "adaptive-floor-minimum-samples-tip");
+            OpeningThresholdOptions.MaxWindowSize, min: 1, tooltip: "adaptive-floor-minimum-samples-tip");
         Number("adaptive-floor-max-increase", c => c.AdaptiveFloorMaxIncreasePercent, (c, v) => c.AdaptiveFloorMaxIncreasePercent = v,
-            tooltip: "adaptive-floor-max-increase-tip");
+            ModConfig.MaximumAdaptiveIncreasePercent, tooltip: "adaptive-floor-max-increase-tip");
         Number("mining-time-value", c => c.MiningTimeValuePerSecond, (c, v) => c.MiningTimeValuePerSecond = v,
-            tooltip: "mining-time-value-tip");
+            ModConfig.MaximumGold, tooltip: "mining-time-value-tip");
 
         Section("blasting");
         Values("bomb-minimum-net", c => c.BombMinimumNet, (c, v) => c.BombMinimumNet = v, blastItems);
-        Number("bombs-per-floor", c => c.BombsPerFloor, (c, v) => c.BombsPerFloor = v);
+        Number("bombs-per-floor", c => c.BombsPerFloor, (c, v) => c.BombsPerFloor = v, ModConfig.MaximumActionCount);
         Number("pending-explosions", c => c.MaxPendingExplosions, (c, v) => c.MaxPendingExplosions = v,
-            1, ModConfig.MaximumPendingExplosions, "pending-explosions-tip");
-        Number("minimum-bomb-health", c => c.MinimumBombHealth, (c, v) => c.MinimumBombHealth = v, 1);
+            ModConfig.MaximumPendingExplosions, min: 1, tooltip: "pending-explosions-tip");
+        Number("minimum-bomb-health", c => c.MinimumBombHealth, (c, v) => c.MinimumBombHealth = v,
+            ModConfig.MaximumHealth, min: 1);
         Toggle("allow-tank-bombs", c => c.AllowTankBombs, (c, v) => c.AllowTankBombs = v, "allow-tank-bombs-tip");
         Toggle("overlap-explosive-ammo", c => c.OverlapExplosiveAmmo, (c, v) => c.OverlapExplosiveAmmo = v,
             "overlap-explosive-ammo-tip");
         Number("explosive-shot-range", c => c.ExplosiveShotRangeTiles, (c, v) => c.ExplosiveShotRangeTiles = v,
-            ModConfig.MinimumExplosiveShotRangeTiles, ModConfig.MaximumExplosiveShotRangeTiles, "explosive-shot-range-tip");
+            ModConfig.MaximumExplosiveShotRangeTiles, min: ModConfig.MinimumExplosiveShotRangeTiles, tooltip: "explosive-shot-range-tip");
         Toggle("heal-before-risky-actions", c => c.HealBeforeRiskyActions, (c, v) => c.HealBeforeRiskyActions = v,
             "heal-before-risky-actions-tip");
 
@@ -125,15 +128,16 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
 
         Section("descent");
         Number("descend-first-depth", c => c.DescendFirstDepth, (c, v) => c.DescendFirstDepth = v,
-            tooltip: "descend-first-depth-tip");
+            ModConfig.MaximumPriorityDepth, tooltip: "descend-first-depth-tip");
         Toggle("auto-shafts", c => c.AutoShafts, (c, v) => c.AutoShafts = v);
         Number("shaft-detour-per-floor", c => c.ShaftDetourPerFloor, (c, v) => c.ShaftDetourPerFloor = v,
-            tooltip: "shaft-detour-per-floor-tip");
-        Number("shaft-health", c => c.ShaftMinimumHealth, (c, v) => c.ShaftMinimumHealth = v, 1);
+            ModConfig.MaximumDetourTiles, tooltip: "shaft-detour-per-floor-tip");
+        Number("shaft-health", c => c.ShaftMinimumHealth, (c, v) => c.ShaftMinimumHealth = v, ModConfig.MaximumHealth, min: 1);
         Toggle("skip-treasure-floors", c => c.SkipTreasureFloors, (c, v) => c.SkipTreasureFloors = v,
             "skip-treasure-floors-tip");
         Toggle("search-treasure-shafts", c => c.SearchTreasureShafts, (c, v) => c.SearchTreasureShafts = v);
-        Number("treasure-shaft-attempts", c => c.TreasureShaftAttempts, (c, v) => c.TreasureShaftAttempts = v);
+        Number("treasure-shaft-attempts", c => c.TreasureShaftAttempts, (c, v) => c.TreasureShaftAttempts = v,
+            ModConfig.MaximumActionCount);
 
         Section("glitches");
         Toggle("fast-staircases", c => c.FastStaircases, (c, v) => c.FastStaircases = v, "fast-staircases-tip");
@@ -147,12 +151,12 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
 
         Section("descent");
         Number("mines-target-floor", c => c.MinesTargetFloor, (c, v) => c.MinesTargetFloor = v,
-            1, StardewValley.Locations.MineShaft.bottomOfMineLevel, "mines-target-floor-tip");
+            StardewValley.Locations.MineShaft.bottomOfMineLevel, min: 1, tooltip: "mines-target-floor-tip");
 
         Page("volcano");
         ItemPolicy(LootCatalogScene.Volcano, c => c.VolcanoItems, (c, v) => c.VolcanoItems = v);
         Number("volcano-target-floor", c => c.VolcanoTargetFloor, (c, v) => c.VolcanoTargetFloor = v,
-            1, 10, "volcano-target-floor-tip");
+            10, min: 1, tooltip: "volcano-target-floor-tip");
 
         string Label(string key) => helper.Translation.Get($"config.{key}");
         string Tooltip(string key) => helper.Translation.Get($"config.{key}").UsePlaceholder(false).ToString() ?? "";
@@ -169,12 +173,16 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
                 monitor.Log(Label("night-protection-invalid"), LogLevel.Warn);
         }
         void Section(string key) => api.AddSectionTitle(manifest, () => helper.Translation.Get($"group.{key}"));
-        void Number(string key, Func<ModConfig, int> get, Action<ModConfig, int> set, int min = 0, int max = int.MaxValue,
+        void Number(string key, Func<ModConfig, int> get, Action<ModConfig, int> set, int max, int min = 0,
             string? tooltip = null)
         {
-            items.AddText(() => Label(key), () => tooltip is null
-                    ? helper.Translation.Get("config.integer-tip", new { Min = min, Max = max }) : Tooltip(tooltip),
-                () => get(current()).ToString(CultureInfo.InvariantCulture), SaveNumber);
+            items.AddText(() => Label(key), NumberTooltip, () => get(current()).ToString(CultureInfo.InvariantCulture), SaveNumber);
+
+            string NumberTooltip()
+            {
+                string range = helper.Translation.Get("config.integer-tip", new { Min = min, Max = max });
+                return tooltip is null ? range : $"{Tooltip(tooltip)}\n{range}";
+            }
 
             void SaveNumber(string text)
             {
@@ -259,6 +267,33 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
             || config.ItemValues.Values.Any(value => value is < 0)
             || config.BombCosts.Values.Concat(config.BombMinimumNet.Values).Any(value => value < 0))
             throw new InvalidDataException(translation.Get("validation.numeric-values"));
+
+        // Older config files could contain any positive Int32 for these settings.
+        config.DescendFirstDepth = Math.Min(config.DescendFirstDepth, ModConfig.MaximumPriorityDepth);
+        config.StairDetourLimit = Math.Min(config.StairDetourLimit, ModConfig.MaximumDetourTiles);
+        config.ShaftDetourPerFloor = Math.Min(config.ShaftDetourPerFloor, ModConfig.MaximumDetourTiles);
+        config.PickupDetourLimit = Math.Min(config.PickupDetourLimit, ModConfig.MaximumDetourTiles);
+        config.ShaftMinimumHealth = Math.Min(config.ShaftMinimumHealth, ModConfig.MaximumHealth);
+        config.MinimumBombHealth = Math.Min(config.MinimumBombHealth, ModConfig.MaximumHealth);
+        config.HealBelowHealth = Math.Min(config.HealBelowHealth, ModConfig.MaximumHealth);
+        config.TreasureShaftAttempts = Math.Min(config.TreasureShaftAttempts, ModConfig.MaximumActionCount);
+        config.BombsPerFloor = Math.Min(config.BombsPerFloor, ModConfig.MaximumActionCount);
+        config.FindExitAttempts = Math.Min(config.FindExitAttempts, ModConfig.MaximumActionCount);
+        config.FindExitBombMinimumStones = Math.Min(config.FindExitBombMinimumStones, ModConfig.MaximumActionCount);
+        config.AdaptiveFloorMaxIncreasePercent = Math.Min(config.AdaptiveFloorMaxIncreasePercent, ModConfig.MaximumAdaptiveIncreasePercent);
+        config.FloorMinimumNet = Math.Min(config.FloorMinimumNet, ModConfig.MaximumGold);
+        config.MiningTimeValuePerSecond = Math.Min(config.MiningTimeValuePerSecond, ModConfig.MaximumGold);
+
+        foreach (var (id, _) in config.ItemValues.Where(entry => entry.Value > ModConfig.MaximumGold).ToArray())
+            config.ItemValues[id] = ModConfig.MaximumGold;
+        LimitBlastValues(config.BombCosts);
+        LimitBlastValues(config.BombMinimumNet);
+
+        static void LimitBlastValues(Dictionary<string, int> values)
+        {
+            foreach (var (id, _) in values.Where(entry => entry.Value > ModConfig.MaximumGold).ToArray())
+                values[id] = ModConfig.MaximumGold;
+        }
     }
 
     private static bool IsQualifiedId(string? id)

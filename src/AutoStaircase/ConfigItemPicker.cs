@@ -374,8 +374,8 @@ internal sealed class ConfigItemPicker : IClickableMenu
             {
                 amount.Draw(batch);
                 if (amount.Text.Length == 0 && !amount.Selected)
-                    Text(batch, translate("prices.auto"), new Vector2(amount.X + 10, amount.Y + 7), color: Color.SaddleBrown);
-                if (fixedPrices || amount.Text.Length > 0)
+                    Text(batch, EmptyAmountLabel, new Vector2(amount.X + 10, amount.Y + 7), color: Color.SaddleBrown);
+                if (amount.Text.Length > 0)
                     Text(batch, "g", new Vector2(amountBounds.Right + 5, amount.Y + 7));
                 DrawButton(batch, remove, PriceAction);
                 if (!fixedPrices && amountBounds.Contains(mouse))
@@ -424,7 +424,7 @@ internal sealed class ConfigItemPicker : IClickableMenu
                 hover = translate("picker.select-category-help");
         }
         if (invalidAmount)
-            Text(batch, Fit(translate("prices.invalid"), cancel.X - panel.X - 42),
+            Text(batch, Fit(string.Format(translate("prices.invalid"), ModConfig.MaximumGold), cancel.X - panel.X - 42),
                 new Vector2(panel.X + 32, done.Y + 9), color: Color.DarkRed);
         if (hover is not null)
             drawHoverText(batch, hover, Game1.smallFont);
@@ -544,7 +544,7 @@ internal sealed class ConfigItemPicker : IClickableMenu
         {
             int actionWidth = (int)Game1.smallFont.MeasureString(PriceAction).X + 24;
             remove = new Rectangle(panel.Right - 32 - actionWidth, remove.Y, actionWidth, 40);
-            int amountWidth = Math.Max(120, (int)Game1.smallFont.MeasureString(int.MaxValue.ToString(CultureInfo.InvariantCulture)).X + 24);
+            int amountWidth = Math.Max(120, (int)Game1.smallFont.MeasureString(ModConfig.MaximumGold.ToString(CultureInfo.InvariantCulture)).X + 24);
             amountBounds = new Rectangle(remove.X - 32 - amountWidth, remove.Y, amountWidth, 40);
             amount.X = amountBounds.X;
             amount.Y = amountBounds.Y;
@@ -736,7 +736,8 @@ internal sealed class ConfigItemPicker : IClickableMenu
             else
                 prices![id] = null;
         }
-        else if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int value))
+        else if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int value)
+            && value <= ModConfig.MaximumGold)
             prices![id] = value;
         else
         {
@@ -778,9 +779,11 @@ internal sealed class ConfigItemPicker : IClickableMenu
         if (!prices.TryGetValue(id, out int? amount) && !fixedPrices)
             return $"{name}\n{translate("prices.add")}";
 
-        string value = amount is int gold ? $"{gold} g" : translate("prices.auto");
+        string value = amount is int gold ? $"{gold} g" : EmptyAmountLabel;
         return $"{name}\n{value}";
     }
+
+    private string EmptyAmountLabel => translate(fixedPrices ? "prices.default" : "prices.auto");
 
     private string RoleName(ItemHandling role) => translate($"policy.{role.ToString().ToLowerInvariant()}");
 

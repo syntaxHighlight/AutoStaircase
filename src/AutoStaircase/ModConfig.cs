@@ -10,6 +10,12 @@ public enum ItemHandling { Target, Priority, Discard }
 
 public sealed class ModConfig
 {
+    internal const int MaximumGold = 1_000_000;
+    internal const int MaximumDetourTiles = 256;
+    internal const int MaximumActionCount = 999;
+    internal const int MaximumHealth = 1_000;
+    internal const int MaximumPriorityDepth = 10_000;
+    internal const int MaximumAdaptiveIncreasePercent = 1_000;
     internal const int MaximumPendingExplosions = 6;
     internal const int MinimumExplosiveShotRangeTiles = 8;
     internal const int MaximumExplosiveShotRangeTiles = 48;
@@ -105,22 +111,25 @@ public sealed class ModConfig
     };
 
     // Stardew Valley 1.6.15 Data/Shops: Dwarf bombs and Adventurer's Guild ammo.
-    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public Dictionary<string, int> BombCosts { get; set; } = new()
+    private static readonly Dictionary<string, int> DefaultBombCosts = new()
     {
         ["(O)286"] = 450,
         ["(O)287"] = 1000,
         ["(O)288"] = 1600,
         ["(O)441"] = 300
     };
-    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public Dictionary<string, int> BombMinimumNet { get; set; } = new()
+    private static readonly Dictionary<string, int> DefaultBombMinimumNet = new()
     {
         ["(O)286"] = 100,
         ["(O)287"] = 200,
         ["(O)288"] = 300,
         ["(O)441"] = 60
     };
+
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, int> BombCosts { get; set; } = new(DefaultBombCosts);
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, int> BombMinimumNet { get; set; } = new(DefaultBombMinimumNet);
     public int FloorMinimumNet { get; set; } = 750;
     public bool AdaptiveFloorMinimumNet { get; set; }
     public int AdaptiveFloorWindowSize { get; set; } = OpeningThresholdOptions.DefaultWindowSize;
@@ -165,6 +174,7 @@ public sealed class ModConfig
         return prefixEnd >= 0 && id.Equals(qualifiedId.AsSpan(prefixEnd + 1), StringComparison.Ordinal);
     }
 
-    internal static int? ConfiguredValue(Dictionary<string, int> values, string qualifiedId) =>
-        values.TryGetValue(qualifiedId, out int value) ? value : null;
+    internal int BombCost(string id) => BombCosts.TryGetValue(id, out int cost) ? cost : DefaultBombCosts[id];
+
+    internal int MinimumBlastNet(string id) => BombMinimumNet.TryGetValue(id, out int net) ? net : DefaultBombMinimumNet[id];
 }

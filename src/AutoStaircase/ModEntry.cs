@@ -1,3 +1,4 @@
+using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Input;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
@@ -83,10 +84,20 @@ public sealed class ModEntry : Mod
             && IsPhysicalKeyboardPress(button))
             return true;
 
-        string name = button.ToString();
-        return name.StartsWith("Controller", StringComparison.Ordinal)
-            && Enum.TryParse(name["Controller".Length..], out Buttons padButton)
-            && GamePad.GetState(Microsoft.Xna.Framework.PlayerIndex.One).IsButtonDown(padButton);
+        if (Game1.playerOneIndex < PlayerIndex.One || !button.TryGetController(out Buttons padButton))
+            return false;
+
+        GamePadState physicalPad = GamePad.GetState(Game1.playerOneIndex);
+        // Match SMAPI's threshold for left-stick direction events.
+        const float leftStickDeadZone = 0.2f;
+        return button switch
+        {
+            SButton.LeftThumbstickUp => physicalPad.ThumbSticks.Left.Y > leftStickDeadZone,
+            SButton.LeftThumbstickDown => physicalPad.ThumbSticks.Left.Y < -leftStickDeadZone,
+            SButton.LeftThumbstickRight => physicalPad.ThumbSticks.Left.X > leftStickDeadZone,
+            SButton.LeftThumbstickLeft => physicalPad.ThumbSticks.Left.X < -leftStickDeadZone,
+            _ => physicalPad.IsButtonDown(padButton)
+        };
     }
 
     private static bool IsPhysicalKeyboardPress(SButton button) => Enum.TryParse(button.ToString(), out Keys key)

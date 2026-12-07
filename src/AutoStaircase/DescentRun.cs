@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewValley;
@@ -101,7 +102,8 @@ internal sealed partial class DescentRun
     private Mining.Pending? harvestBomb;
     private Point? harvestStand;
     private readonly List<Mining.Pending> explosions = [];
-    private readonly List<Mining.Pending> abandonedExplosions = [];
+    // A floor can stop updating its projectiles when empty. Keep their tracking only as long as the floor exists.
+    private ConditionalWeakTable<GameLocation, List<Mining.Pending>>? abandonedExplosions;
     private (RouteMap Source, RouteMap Safe)? overlapRoutes;
     private Mining.ShotRelease? lastBlastShot;
 
@@ -136,7 +138,7 @@ internal sealed partial class DescentRun
             return;
         }
 
-        if (abandonedExplosions.Count > 0)
+        if (HasAbandonedExplosions(mine))
         {
             Notify(helper.Translation.Get("status.explosive-in-progress"));
             return;
@@ -157,7 +159,8 @@ internal sealed partial class DescentRun
         ReleaseCompletedPickaxe();
         survival.Reset(farmer);
         ringLoadouts.Restore(farmer);
-        abandonedExplosions.AddRange(explosions);
+        if (explosions.Count > 0)
+            (abandonedExplosions ??= new()).GetOrCreateValue(floor!).AddRange(explosions);
         ClearRun();
         if (message is not null)
             Notify(message);
@@ -205,7 +208,7 @@ internal sealed partial class DescentRun
         tools.Reset();
         survival = new(tools);
         ringLoadouts = new();
-        abandonedExplosions.Clear();
+        abandonedExplosions = null;
         lastBlastShot = null;
         ClearRun();
     }
@@ -236,7 +239,7 @@ internal sealed partial class DescentRun
     {
         projectileDefense = null;
         checkedProjectileDefense = false;
-        abandonedExplosions.RemoveAll(blast => blast.Update() != Mining.ActionState.Working);
+        UpdateAbandonedExplosions();
         if (!Active)
         {
             ReleaseCompletedPickaxe();
@@ -285,6 +288,11 @@ internal sealed partial class DescentRun
                 monitor.Log($"Mine changed from level {MineExpedition.Level(floor!)} to {MineExpedition.Level(mine)} during {phase}. "
                     + $"Expected: {pendingDestinationFloor?.ToString() ?? "none"}.", LogLevel.Trace);
                 Stop(farmer, helper.Translation.Get("status.unexpected-floor-change"));
+                return;
+            }
+            if (HasAbandonedExplosions(mine))
+            {
+                Handoff(farmer, helper.Translation.Get("status.explosive-in-progress"));
                 return;
             }
             monitor.Log($"Reached mine level {MineExpedition.Level(mine)} via an original game exit. Tick {Game1.ticks}, fading {Game1.fadeToBlack}.",
@@ -611,7 +619,7 @@ internal sealed partial class DescentRun
             }
 
             string status = TargetStatus(mine, unopened.Count > 0);
-            Stop(farmer, helper.Translation.Get(status, new { Floor = MineExpedition.Level(mine) }));
+            Handoff(farmer, helper.Translation.Get(status, new { Floor = MineExpedition.Level(mine) }));
             return;
         }
 
@@ -1347,8 +1355,28 @@ internal sealed partial class DescentRun
     private bool CrossesArmedBlast(Rectangle box) =>
         explosions.Any(blast => !blast.HasDetonated && blast.IntersectsDamage(box));
 
+    private bool HasAbandonedExplosions(GameLocation mine) => abandonedExplosions?.TryGetValue(mine, out _) == true;
+
+    private void UpdateAbandonedExplosions()
+    {
+        if (abandonedExplosions is not { } floors)
+            return;
+
+        bool anyPending = false;
+        foreach (var (location, pending) in floors)
+        {
+            pending.RemoveAll(blast => blast.Update() != Mining.ActionState.Working);
+            if (pending.Count == 0)
+                floors.Remove(location);
+            else
+                anyPending = true;
+        }
+        if (!anyPending)
+            abandonedExplosions = null;
+    }
+
     private bool MayInterruptMovement(GameLocation mine, Rectangle playerBox) =>
-        !single && abandonedExplosions.Count == 0 && !CrossesArmedBlast(playerBox)
+        !single && !HasAbandonedExplosions(mine) && !CrossesArmedBlast(playerBox)
         && !mine.temporarySprites.Any(sprite => sprite.bombRadius > 0 && !explosions.Any(blast => blast.TracksFuse(sprite)));
 
     private void StartPickup(Farmer farmer, ModConfig config, RouteMap? plannedExit, bool canLeave)
@@ -1503,7 +1531,7 @@ internal sealed partial class DescentRun
 
     private bool CanPausePickup(GameLocation mine, Farmer farmer)
     {
-        if (explosions.Count > 0 || abandonedExplosions.Count > 0
+        if (explosions.Count > 0 || HasAbandonedExplosions(mine)
             || mine.temporarySprites.Any(sprite => sprite.bombRadius > 0))
             return false;
 
