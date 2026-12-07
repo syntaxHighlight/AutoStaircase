@@ -1,0 +1,170 @@
+using Newtonsoft.Json;
+using Newtonsoft.Json.Converters;
+using StardewModdingAPI.Utilities;
+using StardewValley;
+
+namespace AutoStaircase;
+
+[JsonConverter(typeof(StringEnumConverter))]
+public enum ItemHandling { Target, Priority, Discard }
+
+public sealed class ModConfig
+{
+    internal const int MaximumPendingExplosions = 6;
+    internal const int MinimumExplosiveShotRangeTiles = 8;
+    internal const int MaximumExplosiveShotRangeTiles = 48;
+    private (Dictionary<string, ItemHandling> Source, MiningItemPolicy Policy)? skullItemPolicy;
+    private (Dictionary<string, ItemHandling> Source, MiningItemPolicy Policy)? minesItemPolicy;
+    private (Dictionary<string, ItemHandling> Source, MiningItemPolicy Policy)? volcanoItemPolicy;
+
+    public bool Enabled { get; set; } = true;
+    public KeybindList SingleDescent { get; set; } = KeybindList.Parse("J");
+    public KeybindList ContinuousDescent { get; set; } = KeybindList.Parse("K");
+    public bool PauseOnAutomaticStop { get; set; }
+    public int? NightProtectionTime { get; set; } = NightProtection.DefaultTime;
+    public int MinesTargetFloor { get; set; } = 120;
+    public int VolcanoTargetFloor { get; set; } = 10;
+
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, ItemHandling> SkullCavernItems { get; set; } = new() { ["(O)74"] = ItemHandling.Priority };
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, ItemHandling> MinesItems { get; set; } = new() { ["(O)74"] = ItemHandling.Priority };
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, ItemHandling> VolcanoItems { get; set; } = new() { ["(O)848"] = ItemHandling.Priority };
+
+    internal MiningItemPolicy ItemPolicy(GameLocation location)
+    {
+        if (MineExpedition.IsVolcano(location))
+            return ResolvePolicy(VolcanoItems, ref volcanoItemPolicy);
+
+        return MineExpedition.IsSkullCavern(location)
+            ? ResolvePolicy(SkullCavernItems, ref skullItemPolicy)
+            : ResolvePolicy(MinesItems, ref minesItemPolicy);
+    }
+
+    private static MiningItemPolicy ResolvePolicy(Dictionary<string, ItemHandling> items,
+        ref (Dictionary<string, ItemHandling> Source, MiningItemPolicy Policy)? cache)
+    {
+        if (cache is not { } entry || !ReferenceEquals(entry.Source, items))
+            cache = entry = (items, new MiningItemPolicy(items));
+        return entry.Policy;
+    }
+
+    public int DescendFirstDepth { get; set; }
+    public int StairDetourLimit { get; set; } = 20;
+    public bool FastStaircases { get; set; }
+    public bool AutoShafts { get; set; }
+    public int ShaftDetourPerFloor { get; set; } = 2;
+    public int ShaftMinimumHealth { get; set; } = 45;
+    public bool SkipTreasureFloors { get; set; }
+    public bool AutoCollectTreasure { get; set; }
+    public bool SearchTreasureShafts { get; set; }
+    public int TreasureShaftAttempts { get; set; } = 4;
+    public bool PreferInfestedStaircase { get; set; } = true;
+
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, int?> ItemValues { get; set; } = new()
+    {
+        ["(O)378"] = null, // Ores and coal
+        ["(O)380"] = null,
+        ["(O)384"] = null,
+        ["(O)386"] = null,
+        ["(O)909"] = null,
+        ["(O)382"] = null,
+        ["(O)848"] = null, // Cinder shard
+        ["(O)852"] = null, // Dragon tooth
+        ["(O)334"] = null, // Bars
+        ["(O)335"] = null,
+        ["(O)336"] = null,
+        ["(O)337"] = null,
+        ["(O)910"] = null,
+        ["(O)60"] = null, // Gems and cave minerals
+        ["(O)62"] = null,
+        ["(O)64"] = null,
+        ["(O)66"] = null,
+        ["(O)68"] = null,
+        ["(O)70"] = null,
+        ["(O)72"] = null,
+        ["(O)74"] = null,
+        ["(O)80"] = null,
+        ["(O)82"] = null,
+        ["(O)84"] = null,
+        ["(O)86"] = null,
+        ["(O)535"] = null, // Geodes
+        ["(O)536"] = null,
+        ["(O)537"] = null,
+        ["(O)749"] = null,
+        ["(O)78"] = null, // Other common loot
+        ["(O)330"] = null,
+        ["(O)684"] = null,
+        ["(O)766"] = null,
+        ["(O)767"] = null,
+        ["(O)768"] = null,
+        ["(O)769"] = null,
+        ["(O)881"] = null
+    };
+
+    // Stardew Valley 1.6.15 Data/Shops: Dwarf bombs and Adventurer's Guild ammo.
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, int> BombCosts { get; set; } = new()
+    {
+        ["(O)286"] = 450,
+        ["(O)287"] = 1000,
+        ["(O)288"] = 1600,
+        ["(O)441"] = 300
+    };
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, int> BombMinimumNet { get; set; } = new()
+    {
+        ["(O)286"] = 100,
+        ["(O)287"] = 200,
+        ["(O)288"] = 300,
+        ["(O)441"] = 60
+    };
+    public int FloorMinimumNet { get; set; } = 750;
+    public bool AdaptiveFloorMinimumNet { get; set; }
+    public int AdaptiveFloorWindowSize { get; set; } = OpeningThresholdOptions.DefaultWindowSize;
+    public int AdaptiveFloorMinimumSamples { get; set; } = OpeningThresholdOptions.DefaultMinimumSamples;
+    public int AdaptiveFloorMaxIncreasePercent { get; set; } = OpeningThresholdOptions.DefaultMaxIncreasePercent;
+    public int MiningTimeValuePerSecond { get; set; } = 50;
+    public int BombsPerFloor { get; set; } = 3;
+    public int MaxPendingExplosions { get; set; } = 2;
+    public int MinimumBombHealth { get; set; } = 45;
+    public bool AllowTankBombs { get; set; }
+    public bool OverlapExplosiveAmmo { get; set; } = true;
+    public int ExplosiveShotRangeTiles { get; set; } = 24;
+    public int FindExitAttempts { get; set; } = 12;
+    public int FindExitBombMinimumStones { get; set; } = 5;
+
+    public int PickupDetourLimit { get; set; } = 16;
+    public bool AutoSwitchMiningRings { get; set; }
+    public bool PauseWhilePlanningPickup { get; set; }
+
+    public string[] WeaponIds { get; set; } = [];
+    public bool SwitchWeaponsForSpecials { get; set; }
+    public bool CancelMeleeRecovery { get; set; }
+    public bool CancelPickaxeRecovery { get; set; }
+    public bool PredictShaftDepth { get; set; }
+    public bool PredictStoneExit { get; set; }
+    public bool PauseWhilePullingLoot { get; set; }
+    public int HealBelowHealth { get; set; } = 40;
+    public bool HealBeforeRiskyActions { get; set; }
+    public string[] HealingItemIds { get; set; } = ["(O)424", "(O)78", "(O)196"];
+    public string[] FoodBuffItemIds { get; set; } = [];
+    public string[] DrinkBuffItemIds { get; set; } = [];
+    public int BuffRefreshSeconds { get; set; } = 8;
+    public bool RestoreBuffAfterHealing { get; set; }
+
+    internal static bool ItemMatches(string configured, string qualifiedId)
+    {
+        ReadOnlySpan<char> id = configured.AsSpan().Trim();
+        if (id.Equals(qualifiedId.AsSpan(), StringComparison.Ordinal))
+            return true;
+
+        int prefixEnd = qualifiedId.IndexOf(')');
+        return prefixEnd >= 0 && id.Equals(qualifiedId.AsSpan(prefixEnd + 1), StringComparison.Ordinal);
+    }
+
+    internal static int? ConfiguredValue(Dictionary<string, int> values, string qualifiedId) =>
+        values.TryGetValue(qualifiedId, out int value) ? value : null;
+}

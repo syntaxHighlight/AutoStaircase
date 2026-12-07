@@ -1,0 +1,104 @@
+using Microsoft.Xna.Framework.Input;
+using StardewModdingAPI;
+using StardewModdingAPI.Events;
+using StardewModdingAPI.Utilities;
+using StardewValley;
+using StardewValley.Locations;
+
+namespace AutoStaircase;
+
+public sealed class ModEntry : Mod
+{
+    private ModConfig config = null!;
+    private PerScreen<DescentRun> runs = null!;
+
+    public override object GetApi() => new AutomationStatus(() => Context.IsWorldReady ? runs.Value.MiningActivity : null);
+
+    public override void Entry(IModHelper helper)
+    {
+        config = helper.ReadConfig<ModConfig>();
+        ConfigMenu.Validate(config, helper.Translation);
+        runs = new PerScreen<DescentRun>(() => new DescentRun(helper, Monitor));
+
+        helper.Events.GameLoop.GameLaunched += OnGameLaunched;
+        helper.Events.GameLoop.UpdateTicking += (_, _) =>
+        {
+            if (Context.IsWorldReady)
+                runs.Value.Update(Game1.player, config);
+        };
+        helper.Events.GameLoop.ReturnedToTitle += (_, _) => runs.Value.Reset();
+        helper.Events.Input.ButtonsChanged += OnButtonsChanged;
+    }
+
+    private void OnGameLaunched(object? sender, GameLaunchedEventArgs e)
+    {
+        new ConfigMenu(Helper, Monitor, ModManifest, () => config, () => config = new ModConfig()).Register();
+    }
+
+    private void OnButtonsChanged(object? sender, ButtonsChangedEventArgs e)
+    {
+        if (!Context.IsWorldReady || !e.Pressed.Any())
+            return;
+
+        DescentRun run = runs.Value;
+        Farmer farmer = Game1.player;
+        bool single = config.SingleDescent.JustPressed();
+        bool continuous = config.ContinuousDescent.JustPressed();
+        if (single || continuous)
+        {
+            Helper.Input.SuppressActiveKeybinds(single ? config.SingleDescent : config.ContinuousDescent);
+            if (run.Active)
+            {
+                run.Stop(farmer, Helper.Translation.Get("status.stopped"));
+                return;
+            }
+            if (!config.Enabled || !Context.IsPlayerFree)
+                return;
+            if (farmer.currentLocation is { } mine && MineExpedition.IsSupported(mine))
+                run.Start(mine, farmer, single);
+            else
+                Game1.addHUDMessage(new HUDMessage(Helper.Translation.Get("status.mine-only")));
+            return;
+        }
+
+        if (run.Active)
+        {
+            bool ownsPickupMenu = run.OwnsPickupMenu;
+            if (e.Pressed.Any(button => IsManualMovementOrAction(button) || (ownsPickupMenu && IsPhysicalKeyboardPress(button))))
+                run.ResumeManually(farmer);
+        }
+    }
+
+    private static bool IsManualMovementOrAction(SButton button)
+    {
+        if (button == SButton.MouseLeft)
+            return Mouse.GetState().LeftButton == ButtonState.Pressed;
+        if (button == SButton.MouseRight)
+            return Mouse.GetState().RightButton == ButtonState.Pressed;
+
+        var options = Game1.options;
+        if (options.moveUpButton.Concat(options.moveDownButton).Concat(options.moveLeftButton)
+            .Concat(options.moveRightButton).Concat(options.useToolButton).Concat(options.actionButton)
+            .Any(binding => binding.ToSButton() == button)
+            && IsPhysicalKeyboardPress(button))
+            return true;
+
+        string name = button.ToString();
+        return name.StartsWith("Controller", StringComparison.Ordinal)
+            && Enum.TryParse(name["Controller".Length..], out Buttons padButton)
+            && GamePad.GetState(Microsoft.Xna.Framework.PlayerIndex.One).IsButtonDown(padButton);
+    }
+
+    private static bool IsPhysicalKeyboardPress(SButton button) => Enum.TryParse(button.ToString(), out Keys key)
+        && Keyboard.GetState().IsKeyDown(key);
+}
+
+public sealed class AutomationStatus
+{
+    private readonly Func<bool?> getMiningActivity;
+
+    internal AutomationStatus(Func<bool?> getMiningActivity) => this.getMiningActivity = getMiningActivity;
+
+    /// <summary>Returns true during mining, false during descent, or null when automation is idle.</summary>
+    public bool? GetMiningActivity() => getMiningActivity();
+}

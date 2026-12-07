@@ -1,0 +1,23 @@
+{
+  "command.speed": "Set the descent and mining speeds: {{Command}} <descent> <mining> | off.",
+  "command.basic": "Refill the basic kit and enter normal Skull Cavern floor 1.",
+  "command.dangerous": "Equip the advanced combat kit and enter dangerous Skull Cavern floor 1.",
+  "command.extreme": "Unlock player abilities, equip the Extreme kit, and enter dangerous Skull Cavern floor 1999.",
+  "command.reward": "Enter Skull Cavern floor 200 with the current difficulty.",
+  "command.mining": "Enter Skull Cavern floor 101 with the current difficulty.",
+  "speed.invalid-config": "Extreme speed settings must be between 0.25x and 32x. Use {{Command}} to set both.",
+  "speed.usage": "Usage: {{Command}} <descent> <mining> | off. Use multipliers from 0.25 to 32, e.g. 2 1.",
+  "speed.enabled": "Extreme speeds: {{Descent}}x descent, {{Mining}}x mining.",
+  "speed.disabled": "Extreme speeds disabled. Turbo's manual speed applies.",
+  "preset.basic": "Basic",
+  "preset.dangerous": "Dangerous",
+  "preset.extreme": "Extreme",
+  "status.isolated-launch-required": "QuickTest is idle. Use Launch.command to start it with its isolated saves.",
+  "status.commands-unavailable": "Load the isolated single-player save and wait until you can move freely.",
+  "status.basic-blocked-by-qi": "The active Qi challenge requires dangerous Skull Cavern. Finish the challenge before applying the Basic preset.",
+  "status.kit-inventory-full": "QuickTest needs room for the full kit. Clear space, then run the preset command again.",
+  "status.preset-ready": "QuickTest {{Preset}} preset ready. Entering Skull Cavern floor {{Floor}}.",
+  "status.preset-requested": "Applied the {{Preset}} preset. Skull Cavern difficulty: {{Difficulty}}. Entering floor {{Floor}}.",
+  "turbo.update-unavailable": "QuickTest could not initialize Turbo 1.1.0. Game speed may be unaffected by Turbo.",
+  "turbo.phase-speed-unavailable": "QuickTest could not apply different speeds for auto descent and mining with Turbo 1.1.0."
+}

@@ -1,0 +1,16 @@
+{
+  "Name": "AutoStaircase",
+  "Author": "AutoStaircase contributors",
+  "Version": "0.1.60",
+  "Description": "Explore the Mines, Skull Cavern, and Volcano Dungeon using your own inventory and ordinary game actions.",
+  "UniqueID": "unlikely.AutoStaircase",
+  "EntryDll": "AutoStaircase.dll",
+  "MinimumApiVersion": "4.4.0",
+  "MinimumGameVersion": "1.6.15",
+  "Dependencies": [
+    {
+      "UniqueID": "spacechase0.GenericModConfigMenu",
+      "IsRequired": false
+    }
+  ]
+}

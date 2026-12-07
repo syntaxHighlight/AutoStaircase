@@ -1,0 +1,17 @@
+{
+  "Name": "AutoStaircase QuickTest",
+  "Author": "AutoStaircase contributors",
+  "Version": "0.1.60",
+  "Description": "Start an isolated single-player Skull Cavern test with a prepared kit.",
+  "UniqueID": "unlikely.AutoStaircase.QuickTest",
+  "EntryDll": "AutoStaircase.QuickTest.dll",
+  "MinimumApiVersion": "4.4.0",
+  "MinimumGameVersion": "1.6.15",
+  "Dependencies": [
+    {
+      "UniqueID": "unlikely.AutoStaircase",
+      "MinimumVersion": "0.1.52",
+      "IsRequired": true
+    }
+  ]
+}

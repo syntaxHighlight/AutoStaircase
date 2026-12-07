@@ -1,0 +1,12 @@
+{
+  "AutoShafts": true,
+  "AutoCollectTreasure": true,
+  "SearchTreasureShafts": true,
+  "PauseOnAutomaticStop": true,
+  "BombsPerFloor": 2,
+  "CancelMeleeRecovery": true,
+  "HealingItemIds": ["(O)424"],
+  "FoodBuffItemIds": ["(O)226"],
+  "DrinkBuffItemIds": ["(O)253"],
+  "RestoreBuffAfterHealing": true
+}

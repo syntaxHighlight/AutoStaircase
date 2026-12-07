@@ -1,0 +1,6 @@
+<Project>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'AutoStaircase' Or '$(MSBuildProjectName)' == 'AutoStaircase.QuickTest'">
+    <None Include="$(MSBuildThisFileDirectory)LICENSE;$(MSBuildThisFileDirectory)LICENSE-EXCEPTION.md;$(MSBuildThisFileDirectory)THIRD-PARTY-NOTICES.md"
+          Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

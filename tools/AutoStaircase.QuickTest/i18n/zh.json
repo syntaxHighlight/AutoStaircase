@@ -1,0 +1,23 @@
+{
+  "command.speed": "设置下矿和挖矿速度：{{Command}} <下矿倍率> <挖矿倍率> | off。",
+  "command.basic": "补齐基础装备和补给，进入普通骷髅洞穴第 1 层。",
+  "command.dangerous": "换上进阶战斗装备，进入危险骷髅洞穴第 1 层。",
+  "command.extreme": "解锁角色能力并换上极限装备，进入危险骷髅洞穴第 1999 层。",
+  "command.reward": "按当前难度进入骷髅洞穴第 200 层。",
+  "command.mining": "按当前难度进入骷髅洞穴第 101 层。",
+  "speed.invalid-config": "极限验收的速度必须在 0.25 至 32 倍之间。请用 {{Command}} 重新设置两项倍率。",
+  "speed.usage": "用法：{{Command}} <下矿倍率> <挖矿倍率> | off。倍率范围为 0.25 至 32，例如 2 1。",
+  "speed.enabled": "极限验收速度已更新：下矿 {{Descent}} 倍，挖矿 {{Mining}} 倍。",
+  "speed.disabled": "已关闭极限验收的分阶段调速，改用 Turbo 手动设置的速度。",
+  "preset.basic": "基础",
+  "preset.dangerous": "危险",
+  "preset.extreme": "极限",
+  "status.isolated-launch-required": "QuickTest 尚未启动。请用 Launch.command 启动隔离验收存档。",
+  "status.commands-unavailable": "请载入隔离的单人验收存档，并等到角色可以自由移动后再运行命令。",
+  "status.basic-blocked-by-qi": "当前的齐先生挑战要求骷髅洞穴处于危险模式。请先完成挑战，再应用基础预设。",
+  "status.kit-inventory-full": "背包空间不足，无法发放整套验收装备和补给。请腾出空间后重新运行预设命令。",
+  "status.preset-ready": "已应用{{Preset}}预设，正在进入骷髅洞穴第 {{Floor}} 层。",
+  "status.preset-requested": "已应用{{Preset}}预设。骷髅洞穴难度等级为 {{Difficulty}}，正在进入第 {{Floor}} 层。",
+  "turbo.update-unavailable": "QuickTest 无法接入 Turbo 1.1.0，Turbo 的速度设置可能不会生效。",
+  "turbo.phase-speed-unavailable": "QuickTest 无法用 Turbo 1.1.0 分别设置自动下矿和挖矿的速度。"
+}

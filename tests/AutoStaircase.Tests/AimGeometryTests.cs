@@ -1,0 +1,124 @@
+using System.Linq;
+using Xunit;
+
+namespace AutoStaircase.Tests;
+
+public sealed class AimGeometryTests
+{
+    [Fact]
+    public void MiningAimsAtTheTargetInsteadOfRoundingToAFixedDirection()
+    {
+        var (x, y) = ShotGeometry.TargetPixel(10 * 64 + 32, 10 * 64 - 8, 24, 15, sample: 0);
+
+        Assert.Equal((24 * 64 + 32, 15 * 64 + 32), (x, y));
+        Assert.Equal((112, 45), ShotGeometry.Heading(x - (10 * 64 + 32), y - (10 * 64 - 8)));
+    }
+
+    [Theory]
+    [InlineData(0, 640, 1, 10, 96, 656, 96, 688)]
+    [InlineData(0, 640, 2, 10, 160, 656, 160, 688)]
+    [InlineData(640, 0, 10, 11, 656, 736, 688, 736)]
+    [InlineData(640, 0, 10, 12, 656, 800, 688, 800)]
+    public void EdgeSamplesStayInTheTargetCell(int originX, int originY, int targetX, int targetY,
+        int nearX, int nearY, int farX, int farY)
+    {
+        var first = ShotGeometry.TargetPixel(originX, originY, targetX, targetY, sample: 0);
+        var nearEdge = ShotGeometry.TargetPixel(originX, originY, targetX, targetY, sample: 1);
+        var farEdge = ShotGeometry.TargetPixel(originX, originY, targetX, targetY, sample: 2);
+
+        Assert.Equal((nearX, nearY), nearEdge);
+        Assert.Equal((farX, farY), farEdge);
+        Assert.All(new[] { first, nearEdge, farEdge }, sample =>
+            Assert.Equal((targetX, targetY), (sample.X / ShotGeometry.TileSize, sample.Y / ShotGeometry.TileSize)));
+    }
+
+    [Fact]
+    public void NearVerticalRaysSampleEitherSideOfTheTarget()
+    {
+        Assert.Equal((656, 672), ShotGeometry.TargetPixel(672, 0, 10, 10, sample: 1));
+        Assert.Equal((688, 672), ShotGeometry.TargetPixel(672, 0, 10, 10, sample: 2));
+    }
+
+    [Theory]
+    [InlineData(8, 9, 0, true)]
+    [InlineData(8, 10, 0, false)]
+    [InlineData(24, 12, 0, true)]
+    [InlineData(24, 24, 0, true)]
+    [InlineData(24, 16, -16, true)]
+    [InlineData(24, -24, 0, true)]
+    [InlineData(24, 18, 18, false)]
+    [InlineData(24, 26, 0, false)]
+    [InlineData(36, 36, 0, true)]
+    [InlineData(48, 31, -31, true)]
+    [InlineData(48, 50, 0, false)]
+    public void ShotStandingTilesUseTheConfiguredRadiusWithLaunchPadding(int rangeTiles, int deltaX, int deltaY, bool inRange) =>
+        Assert.Equal(inRange, ShotGeometry.CanReachTile(deltaX, deltaY, rangeTiles));
+
+    [Theory]
+    [InlineData(8, 19, 26)]
+    [InlineData(24, 19, 80)]
+    [InlineData(24, 20, 76)]
+    [InlineData(36, 19, 121)]
+    [InlineData(48, 19, 161)]
+    [InlineData(48, 20, 153)]
+    public void TheLastPredictedUpdateFitsTheConfiguredPhysicalRange(int rangeTiles, float speed, int expected)
+    {
+        int updates = ShotGeometry.FlightUpdateLimit(rangeTiles, speed);
+        int rangePixels = rangeTiles * ShotGeometry.TileSize;
+
+        Assert.Equal(expected, updates);
+        Assert.True(updates * speed <= rangePixels);
+        Assert.True((updates + 1) * speed > rangePixels);
+    }
+
+    [Theory]
+    [InlineData(8, 40)]
+    [InlineData(24, 120)]
+    [InlineData(36, 180)]
+    [InlineData(48, 240)]
+    public void VerySlowShotsAreStillBoundedByTheSimulationBudget(int rangeTiles, int expected) =>
+        Assert.Equal(expected, ShotGeometry.FlightUpdateLimit(rangeTiles, pixelsPerUpdate: 1));
+
+    [Theory]
+    [InlineData(0.008, 1)]
+    [InlineData(0.016, 1)]
+    [InlineData(0.033, 1.98)]
+    public void FlightTimeUsesTheObservedUpdateIntervalWithoutAssumingMoreThanSixtyUpdatesPerSecond(
+        double frameSeconds, double flightSeconds) =>
+        Assert.Equal(flightSeconds, ShotGeometry.FlightSeconds(60, frameSeconds), precision: 6);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReaimAtTheSameWorldTargetFromTheActualStandingPosition(bool legacy)
+    {
+        const int targetX = 878;
+        const int targetY = 599;
+        foreach (var (originX, originY) in new[] { (100, 90), (107, 84) })
+        {
+            var (cursorX, cursorY) = ShotGeometry.CursorForTarget(originX, originY, targetX, targetY, legacy);
+            int direction = legacy ? -1 : 1;
+            int adjustedY = legacy ? cursorY - ShotGeometry.OriginLift : cursorY;
+
+            Assert.Equal((targetX - originX, targetY - originY), (direction * (cursorX - originX), direction * (adjustedY - originY)));
+        }
+    }
+
+    [Fact]
+    public void CoLinearRaysShareTheirTraceButOppositeOrNearbyRaysDoNot()
+    {
+        Assert.Equal(ShotGeometry.Heading(80, 20), ShotGeometry.Heading(16, 4));
+        Assert.NotEqual(ShotGeometry.Heading(80, 20), ShotGeometry.Heading(-80, -20));
+        Assert.NotEqual(ShotGeometry.Heading(80, 20), ShotGeometry.Heading(80, 21));
+        Assert.Equal((0, -1), ShotGeometry.Heading(0, -24));
+        Assert.Equal((0, 0), ShotGeometry.Heading(0, 0));
+    }
+
+    [Fact]
+    public void WalkingApproachesCanRepresentEverySideOfTheTarget()
+    {
+        var deltas = new[] { (2, 1), (1, 2), (2, -1), (1, -2), (-2, 1), (-1, 2), (-2, -1), (-1, -2) };
+
+        Assert.Equal(Enumerable.Range(0, 8), deltas.Select(delta => ShotGeometry.ApproachSector(delta.Item1, delta.Item2)));
+    }
+}
