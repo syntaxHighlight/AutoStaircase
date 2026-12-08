@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using Microsoft.Xna.Framework;
 using StardewValley;
+using StardewValley.Locations;
 using PixelVector = System.Numerics.Vector2;
 
 namespace AutoStaircase;
@@ -341,22 +342,25 @@ internal sealed class Loot
             if (chestRewardsOnly && !chestReward)
                 continue;
 
-            bool required = chestReward || selected.Contains(debris);
             ItemHandling? handling = policy.HandlingFor(item.QualifiedItemId);
+            bool target = MiningItemPolicy.Includes(handling, ItemHandling.Target);
+            bool required = chestReward || selected.Contains(debris)
+                || location is VolcanoDungeon && target;
             if (handling == ItemHandling.Discard && !required)
                 continue;
 
             int quantity = debris.item?.Stack ?? debris.Chunks.Count;
             double stackValue = value(item) * quantity;
-            bool special = chestReward || handling is ItemHandling.Target or ItemHandling.Priority;
-            bool nearbyPriority = policy.HasTargets && handling == ItemHandling.Priority;
+            bool priority = MiningItemPolicy.Includes(handling, ItemHandling.Priority);
+            bool special = chestReward || target || priority;
+            bool nearbyPriority = policy.HasTargets && priority;
             if (!required && !special && stackValue <= 0)
                 continue;
 
             DropGeometry geometry = GetGeometry(debris);
             float distanceHere = geometry.DistanceFrom(position);
             bool inMagnetRange = debris.isEssentialItem() || IsInRange(geometry.Center, position, radius);
-            if (nearbyPriority && !inMagnetRange && !required)
+            if (nearbyPriority && !inMagnetRange && !target && !required)
                 continue;
             var drop = new Drop(debris, item, geometry, distanceHere, stackValue, required, special, inMagnetRange);
             if (!walkAfterPullPause.Contains(debris)
@@ -397,7 +401,11 @@ internal sealed class Loot
         if (searchOptions is { } options && !elsewhere.Exists(drop => walkAfterPullPause.Contains(drop.Debris))
             && PlanRoute(farmer, routes, exitRoutes, valuePerTile, ordinaryCap, radius, nearby, elsewhere,
                 options, commit, preferExitProgress) is { } routePlan)
-            return routePlan with { Required = selected.Count > 0 };
+        {
+            bool required = hasSelected || location is VolcanoDungeon
+                && (nearby.Exists(drop => drop.Required) || elsewhere.Exists(drop => drop.Required));
+            return routePlan with { Required = required };
+        }
 
         var stops = new Dictionary<Point, PickupStop>();
         List<Drop>? unreachable = null;
@@ -470,7 +478,8 @@ internal sealed class Loot
                     group.Add(drop.Debris);
                 committedStop = (best.Tile, group);
             }
-            return plan with { Net = bestNet, Required = hasSelected || nearby.Exists(drop => drop.Special) };
+            return plan with { Net = bestNet, Required = hasSelected || nearby.Exists(drop => drop.Special)
+                || location is VolcanoDungeon && best.RequiredCount > 0 };
         }
 
         if (nearby.Count > 0)

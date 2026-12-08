@@ -155,7 +155,7 @@ internal static class Mining
         int remainingSwings, bool requireFloorThreshold, Func<Point, int?>? toExit = null,
         Func<Point, bool>? isRejectedStand = null, double? timeValueOverride = null)
     {
-        if (remainingSwings <= 0 || farmer.Stamina <= 2 || PickaxeSwing.AvailableTool(farmer) is not { } tool)
+        if (remainingSwings <= 0 || farmer.Stamina <= 2 || ToolSwing.AvailablePickaxe(farmer) is not { } tool)
             return null;
 
         double timeValue = timeValueOverride ?? TimeValuePerSecond(mine, farmer, config);
@@ -1265,7 +1265,8 @@ internal static class Mining
 
     private static bool IsPickaxeNode(string id, GameLocation mine) => id is "2" or "4" or "6" or "8" or "10" or "12" or "14" or "44"
         or "46" or "95" or "290" or "850" or "751" or "849" or "764" or "765" or "VolcanoGoldNode"
-        or "843" or "844" or "BasicCoalNode0" or "BasicCoalNode1" or "VolcanoCoalNode0" or "VolcanoCoalNode1"
+        or "BasicCoalNode0" or "BasicCoalNode1" or "VolcanoCoalNode0" or "VolcanoCoalNode1"
+        || VolcanoDrops.IsCinderShardNode(id)
         || (id == "819" && mine is VolcanoDungeon);
 
     private static bool CanBlastForExit(GameLocation mine) =>

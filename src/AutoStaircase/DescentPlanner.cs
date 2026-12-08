@@ -14,10 +14,11 @@ internal static class DescentPlanner
 
     internal static Action? Plan(MineShaft mine, Farmer farmer, Func<RouteMap> getMap, ModConfig config,
         Func<int> getUsableShaftFallLevels, bool allowPlacement, Func<Point, bool> hasRejectedPlacement,
-        Func<RouteMap, Point, bool> isRejectedWalk, Point? avoidStanding = null)
+        Func<RouteMap, Point, bool> isRejectedWalk, Point? avoidStanding = null,
+        IReadOnlyList<MineExit>? knownExits = null)
     {
         Point origin = farmer.TilePoint;
-        var exits = Stairs.GetExits(mine);
+        var exits = knownExits ?? Stairs.GetExits(mine);
         int? shaftFallLevels = null;
         Action? best = null;
         foreach (MineExit exit in exits)

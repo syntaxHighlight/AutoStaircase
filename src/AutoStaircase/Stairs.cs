@@ -22,7 +22,7 @@ internal static class Stairs
 
     internal static bool Has(Farmer farmer) => farmer.Items.ContainsId(StaircaseId);
 
-    internal static IReadOnlyList<MineExit> GetExits(MineShaft mine)
+    internal static IReadOnlyList<MineExit> GetExits(MineShaft mine, Point? near = null)
     {
         var exits = new List<MineExit>();
         if (!MineExpedition.CanDescend(mine))
@@ -33,9 +33,17 @@ internal static class Stairs
         if (layer is null)
             return exits;
 
-        for (int y = 0; y < layer.LayerHeight; y++)
+        int left = 0, top = 0, right = layer.LayerWidth, bottom = layer.LayerHeight;
+        if (near is Point center)
         {
-            for (int x = 0; x < layer.LayerWidth; x++)
+            left = Math.Max(0, center.X - 1);
+            top = Math.Max(0, center.Y - 1);
+            right = Math.Min(right, center.X + 2);
+            bottom = Math.Min(bottom, center.Y + 2);
+        }
+        for (int y = top; y < bottom; y++)
+        {
+            for (int x = left; x < right; x++)
             {
                 var tile = layer.Tiles[x, y];
                 if (tile?.TileSheet.Id == MineTileSheet && (tile.TileIndex == LadderIndex || allowShafts && tile.TileIndex == ShaftIndex))

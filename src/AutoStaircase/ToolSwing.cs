@@ -5,7 +5,7 @@ using StardewValley.Tools;
 
 namespace AutoStaircase;
 
-internal sealed class PickaxeSwing(GameLocation location, Farmer farmer, Pickaxe pickaxe, ToolControls.Selection selection,
+internal sealed class ToolSwing(GameLocation location, Farmer farmer, Tool tool, ToolControls.Selection selection,
     Func<Vector2, bool> hitsTarget)
 {
     private const int ImpactFrame = 2;
@@ -19,45 +19,54 @@ internal sealed class PickaxeSwing(GameLocation location, Farmer farmer, Pickaxe
 
     private bool Animating => OwnsSelection && (farmer.UsingTool || farmer.FarmerSprite.PauseForSingleAnimation);
 
-    internal static Pickaxe? AvailableTool(Farmer farmer) =>
+    internal static Pickaxe? AvailablePickaxe(Farmer farmer) =>
         farmer.Items.OfType<Pickaxe>().Where(tool => !tool.InstantUse).MaxBy(tool => tool.UpgradeLevel);
 
-    public static PickaxeSwing? Start(ToolControls controls, GameLocation location, Farmer farmer, Point rock)
+    public static ToolSwing? Start(ToolControls controls, GameLocation location, Farmer farmer, Point rock)
     {
-        Point delta = rock - farmer.TilePoint;
+        if (AvailablePickaxe(farmer) is not { } pickaxe)
+            return null;
+
+        return StartAdjacent(controls, location, farmer, rock, pickaxe,
+            () => location.Objects.TryGetValue(rock.ToVector2(), out var stone) && stone.IsBreakableStone());
+    }
+
+    internal static ToolSwing? StartAdjacent(ToolControls controls, GameLocation location, Farmer farmer,
+        Point target, Tool tool, Func<bool> targetIsPresent)
+    {
+        Point delta = target - farmer.TilePoint;
         if (Math.Abs(delta.X) + Math.Abs(delta.Y) != 1)
             return null;
 
         int facing = delta.X > 0 ? 1 : delta.X < 0 ? 3 : delta.Y > 0 ? 2 : 0;
-        return Start(controls, location, farmer, Navigation.TileCenter(rock).ToVector2(), [facing], aim =>
-            (int)aim.X / Game1.tileSize == rock.X && (int)aim.Y / Game1.tileSize == rock.Y
-            && location.Objects.TryGetValue(rock.ToVector2(), out var stone) && stone.IsBreakableStone());
+        return Start(controls, location, farmer, Navigation.TileCenter(target).ToVector2(), [facing], tool, aim =>
+            (int)aim.X / Game1.tileSize == target.X && (int)aim.Y / Game1.tileSize == target.Y && targetIsPresent());
     }
 
-    public static PickaxeSwing? Start(ToolControls controls, GameLocation location, Farmer farmer, RockCrab crab)
+    public static ToolSwing? Start(ToolControls controls, GameLocation location, Farmer farmer, RockCrab crab)
     {
+        if (AvailablePickaxe(farmer) is not { } pickaxe)
+            return null;
+
         Vector2 target = crab.GetBoundingBox().Center.ToVector2();
         int toward = farmer.getGeneralDirectionTowards(target, useTileCalculations: false);
-        return Start(controls, location, farmer, target, [toward, (toward + 1) % 4, (toward + 3) % 4, (toward + 2) % 4], aim =>
+        return Start(controls, location, farmer, target, [toward, (toward + 1) % 4, (toward + 3) % 4, (toward + 2) % 4], pickaxe, aim =>
             crab.Health > 0 && !crab.IsInvisible && !crab.isInvincible() && !crab.shellGone.Value
             && !crab.isStickBug.Value && crab.shellHealth.Value > 0 && location.characters.Contains(crab)
             && crab.TakesDamageFromHitbox(new Rectangle((int)aim.X - 32, (int)aim.Y - 32, 64, 64)));
     }
 
-    private static PickaxeSwing? Start(ToolControls controls, GameLocation location, Farmer farmer, Vector2 target,
-        ReadOnlySpan<int> directions, Func<Vector2, bool> hitsTarget)
+    private static ToolSwing? Start(ToolControls controls, GameLocation location, Farmer farmer, Vector2 target,
+        ReadOnlySpan<int> directions, Tool tool, Func<Vector2, bool> hitsTarget)
     {
         if (!farmer.CanMove || farmer.canOnlyWalk || farmer.UsingTool || farmer.isEating || farmer.FarmerSprite.PauseForSingleAnimation
             || farmer.TemporaryItem is not null || farmer.toolOverrideFunction is not null)
             return null;
 
-        if (AvailableTool(farmer) is not { } pickaxe)
+        if (controls.TrySelect(farmer, farmer.Items.IndexOf(tool), tool) is not { } selection)
             return null;
 
-        if (controls.TrySelect(farmer, farmer.Items.IndexOf(pickaxe), pickaxe) is not { } selection)
-            return null;
-
-        var swing = new PickaxeSwing(location, farmer, pickaxe, selection, hitsTarget);
+        var swing = new ToolSwing(location, farmer, tool, selection, hitsTarget);
         int originalFacing = farmer.FacingDirection;
         selection.PrepareUse(target);
         foreach (int facing in directions)
@@ -67,7 +76,7 @@ internal sealed class PickaxeSwing(GameLocation location, Farmer farmer, Pickaxe
                 continue;
 
             farmer.toolOverrideFunction = swing.OnImpact;
-            // Pickaxes auto-release on BeginUsingTool. The native animation schedules the hit frame.
+            // Axes and pickaxes auto-release on BeginUsingTool. The native animation schedules the hit frame.
             selection.BeginUse();
             if (swing.Animating || swing.ImpactApplied)
                 return swing;
@@ -81,7 +90,7 @@ internal sealed class PickaxeSwing(GameLocation location, Farmer farmer, Pickaxe
 
     internal void TryCancelRecovery()
     {
-        if (!ImpactApplied || !OwnsSelection || farmer.CurrentTool != pickaxe || farmer.currentLocation != location
+        if (tool is not Pickaxe || !ImpactApplied || !OwnsSelection || farmer.CurrentTool != tool || farmer.currentLocation != location
             || farmer.TilePoint != standingTile || !farmer.UsingTool || farmer.CanMove || farmer.canReleaseTool
             || farmer.health <= 0 || farmer.Stamina <= 0 || farmer.isEating || farmer.canOnlyWalk
             || farmer.xVelocity != 0 || farmer.yVelocity != 0 || farmer.toolOverrideFunction is not null
@@ -121,7 +130,7 @@ internal sealed class PickaxeSwing(GameLocation location, Farmer farmer, Pickaxe
     }
 
     private bool HasTarget() => OwnsSelection && farmer.currentLocation == location && farmer.TilePoint == standingTile
-        && farmer.CurrentTool == pickaxe && hitsTarget(farmer.GetToolLocation());
+        && farmer.CurrentTool == tool && hitsTarget(farmer.GetToolLocation());
 
     private void OnImpact(Farmer who)
     {

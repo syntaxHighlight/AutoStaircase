@@ -6,7 +6,7 @@ using StardewValley;
 namespace AutoStaircase;
 
 [JsonConverter(typeof(StringEnumConverter))]
-public enum ItemHandling { Target, Priority, Discard }
+public enum ItemHandling { Target, Priority, Discard, TargetAndPriority }
 
 public sealed class ModConfig
 {
@@ -37,9 +37,10 @@ public sealed class ModConfig
         ["(O)386"] = ItemHandling.Target,
         ["(O)384"] = ItemHandling.Target,
         ["(O)909"] = ItemHandling.Target,
-        ["(O)74"] = ItemHandling.Target,
-        ["(O)GoldenMysteryBox"] = ItemHandling.Target,
-        ["(O)72"] = ItemHandling.Target,
+        ["(O)74"] = ItemHandling.Priority,
+        ["(O)72"] = ItemHandling.Priority,
+        ["(O)70"] = ItemHandling.Priority,
+        ["(O)GoldenMysteryBox"] = ItemHandling.Priority,
         ["(O)858"] = ItemHandling.Priority,
         ["(O)GoldenAnimalCracker"] = ItemHandling.Priority,
         ["(O)896"] = ItemHandling.Priority,
@@ -61,6 +62,7 @@ public sealed class ModConfig
         ["(O)378"] = ItemHandling.Target,
         ["(O)382"] = ItemHandling.Target,
         ["(O)74"] = ItemHandling.Priority,
+        ["(O)72"] = ItemHandling.Priority,
         ["(O)858"] = ItemHandling.Priority,
         ["(O)GoldenAnimalCracker"] = ItemHandling.Priority,
         ["(O)279"] = ItemHandling.Priority,
@@ -69,9 +71,15 @@ public sealed class ModConfig
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public Dictionary<string, ItemHandling> VolcanoItems { get; set; } = new()
     {
-        ["(O)848"] = ItemHandling.Priority,
+        [VolcanoDrops.CinderShardId] = ItemHandling.Target,
+        [VolcanoDrops.DragonToothId] = ItemHandling.Target,
         ["(O)74"] = ItemHandling.Priority,
-        ["(O)GoldenMysteryBox"] = ItemHandling.Priority
+        ["(O)72"] = ItemHandling.Priority,
+        ["(O)851"] = ItemHandling.Priority,
+        ["(O)827"] = ItemHandling.Priority,
+        ["(O)857"] = ItemHandling.Priority,
+        ["(O)GoldenMysteryBox"] = ItemHandling.Priority,
+        ["(O)GoldenAnimalCracker"] = ItemHandling.Priority
     };
 
     internal MiningItemPolicy ItemPolicy(GameLocation location)
@@ -185,6 +193,7 @@ public sealed class ModConfig
     public bool PauseWhilePlanningPickup { get; set; } = true;
 
     public string[] WeaponIds { get; set; } = ["(W)58", "(W)63", "(W)62", "(W)57", "(W)4"];
+    public bool PrioritizeSpecialSlimes { get; set; } = true;
     public bool SwitchWeaponsForSpecials { get; set; } = true;
     public bool CancelMeleeRecovery { get; set; } = true;
     public bool CancelPickaxeRecovery { get; set; } = true;

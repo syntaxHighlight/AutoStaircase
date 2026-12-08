@@ -54,6 +54,8 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
 
         Section("survival");
         Items("weapon", "weapon-tip", ConfigItemKind.Weapon, c => c.WeaponIds, (c, v) => c.WeaponIds = v);
+        Toggle("prioritize-special-slimes", c => c.PrioritizeSpecialSlimes, (c, v) => c.PrioritizeSpecialSlimes = v,
+            "prioritize-special-slimes-tip");
         Toggle("weapon-special-switch", c => c.SwitchWeaponsForSpecials, (c, v) => c.SwitchWeaponsForSpecials = v,
             "weapon-special-switch-tip");
         Number("heal-below", c => c.HealBelowHealth, (c, v) => c.HealBelowHealth = v, ModConfig.MaximumHealth, min: 1);
@@ -248,7 +250,7 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
             throw new InvalidDataException(translation.Get("validation.missing-values"));
 
         if (config.SkullCavernItems.Concat(config.MinesItems).Concat(config.VolcanoItems).Any(entry =>
-            !IsQualifiedId(entry.Key) || entry.Value is not (ItemHandling.Target or ItemHandling.Priority or ItemHandling.Discard)
+            !IsQualifiedId(entry.Key) || !Enum.IsDefined(entry.Value)
             || entry.Value != ItemHandling.Priority && !ConfigItemPicker.CanTrackHarvest(entry.Key)))
             throw new InvalidDataException(translation.Get("validation.item-policy"));
 

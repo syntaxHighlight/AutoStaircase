@@ -26,18 +26,18 @@ internal sealed class RouteMap
     private readonly Dictionary<Point, Node> nodes;
     private readonly Rectangle[] characterObstacles;
     private readonly bool directed;
-    private readonly bool originIsUnintendedWarp;
+    private readonly bool originCenterBlocked;
     private Dictionary<Point, Dictionary<Point, int>>? distancesBySource;
 
     internal RouteMap(Point origin, Dictionary<Point, Node> nodes, Rectangle[] characterObstacles,
-        bool originCenterBlockedByCharacter, bool directed = false, bool originIsUnintendedWarp = false,
+        bool originCenterBlockedByCharacter, bool directed = false, bool originCenterBlocked = false,
         Point? permittedVolcanoWarp = null)
     {
         Origin = origin;
         this.nodes = nodes;
         this.characterObstacles = characterObstacles;
         this.directed = directed;
-        this.originIsUnintendedWarp = originIsUnintendedWarp;
+        this.originCenterBlocked = originCenterBlocked;
         OriginCenterBlockedByCharacter = originCenterBlockedByCharacter;
         PermittedVolcanoWarp = permittedVolcanoWarp;
     }
@@ -46,7 +46,7 @@ internal sealed class RouteMap
     public IEnumerable<Point> Tiles => OriginNeedsDeparture ? nodes.Keys.Where(tile => tile != Origin) : nodes.Keys;
     public bool HasCharacterObstacles => characterObstacles.Length > 0;
     public bool OriginCenterBlockedByCharacter { get; }
-    public bool OriginNeedsDeparture => OriginCenterBlockedByCharacter || originIsUnintendedWarp;
+    public bool OriginNeedsDeparture => OriginCenterBlockedByCharacter || originCenterBlocked;
     public Point? PermittedVolcanoWarp { get; }
 
     public int? Distance(Point tile) => !(OriginNeedsDeparture && tile == Origin)
@@ -155,7 +155,7 @@ internal sealed class RouteMap
         }
 
         return new RouteMap(Origin, filtered, characterObstacles, OriginCenterBlockedByCharacter, directed: true,
-            originIsUnintendedWarp, PermittedVolcanoWarp);
+            originCenterBlocked, PermittedVolcanoWarp);
     }
 
     public Queue<Point>? PathTo(Point target)
@@ -167,6 +167,23 @@ internal sealed class RouteMap
         for (Point tile = target; tile != Origin; tile = nodes[tile].Previous)
             path.Push(tile);
         return new Queue<Point>(path);
+    }
+
+    internal bool ContainsPath(Queue<Point> path)
+    {
+        Point from = Origin;
+        foreach (Point to in path)
+        {
+            if (to == from)
+                continue;
+
+            int direction = Array.IndexOf(Navigation.Directions, to - from);
+            if (direction < 0 || !nodes.TryGetValue(from, out Node node) || !HasEdge(node.Edges, direction))
+                return false;
+
+            from = to;
+        }
+        return true;
     }
 
     public bool MatchesCharacterObstacles(GameLocation location, Farmer farmer) =>
@@ -202,15 +219,24 @@ internal sealed class Navigation(IModHelper helper)
     private Point? destination;
     private Point? waypoint;
     private Point? edgeDepartureDirection;
+    private Queue<Point>? volcanoPath;
+    private RouteMap? volcanoPathMap;
     private bool steering;
     private Point lastPosition;
     private int stalledUpdates;
 
-    private sealed class LocationCollision(GameLocation location, Farmer farmer, Rectangle[] characterObstacles)
+    public Point? FailedWaypoint { get; private set; }
+
+    internal sealed class LocationCollision(GameLocation location, Farmer farmer, Rectangle[] characterObstacles)
     {
         private readonly Rectangle farmerBox = farmer.GetBoundingBox();
         private readonly Point standing = farmer.StandingPixel;
         private readonly xTile.Layers.Layer back = location.Map.GetLayer("Back");
+        private readonly Rectangle[] volcanoTerrain = location is VolcanoDungeon
+            ? location.resourceClumps.Select(clump => clump.getBoundingBox())
+                .Concat(location.largeTerrainFeatures.Select(feature => feature.getBoundingBox())).ToArray() : [];
+
+        private const CollisionMask SolidFeatures = CollisionMask.All & ~(CollisionMask.Characters | CollisionMask.Farmers);
 
         public bool HasFloor(Point tile) =>
             tile.X >= 0 && tile.X < back.LayerWidth && tile.Y >= 0 && tile.Y < back.LayerHeight
@@ -219,20 +245,52 @@ internal sealed class Navigation(IModHelper helper)
         public bool CanCrossAfterBreakingRock(Point tile)
         {
             Vector2 position = tile.ToVector2();
-            var floor = back.Tiles[tile.X, tile.Y];
             // The hypothetical tile lacks its stone, but retains terrain, walls, and map barriers.
-            const CollisionMask staticFeatures = CollisionMask.All
-                & ~(CollisionMask.Objects | CollisionMask.Characters | CollisionMask.Farmers);
             Point center = TileCenter(tile);
             return location.Objects.TryGetValue(position, out var stone) && stone.IsBreakableStone()
-                && !floor.Properties.ContainsKey("TemporaryBarrier")
-                && !floor.Properties.ContainsKey("Passable")
+                && !HasPersistentBlock(tile, CollisionMask.Objects)
                 && !CharacterBlocksAt(center)
                 && !(location is VolcanoDungeon volcano && VolcanoWaterBlocks(volcano, BoxAt(center)))
-                && !location.IsTileBlockedBy(position, staticFeatures, CollisionMask.All);
+                && location.isTilePassable(position);
         }
 
-        public bool CollidesAt(Point pixel) => ProbeCollision(location, farmer, BoxAt(pixel), characterObstacles, pathfinding: true);
+        internal bool CanCrossAfterClearing(Point tile, MineObstacle obstacle)
+        {
+            Vector2 position = tile.ToVector2();
+            if (!location.isTilePassable(position) || CharacterBlocksAt(TileCenter(tile)))
+                return false;
+            if (obstacle.Source is StardewValley.Object)
+                return !HasPersistentBlock(tile, CollisionMask.Objects);
+            if (HasPersistentBlock(tile, CollisionMask.TerrainFeatures))
+                return false;
+
+            // Only the selected tree or clump is removed in this hypothetical route.
+            if (location.terrainFeatures.TryGetValue(position, out var feature)
+                && !ReferenceEquals(feature, obstacle.Source) && !feature.isPassable())
+                return false;
+            if (location.resourceClumps.Any(clump => !ReferenceEquals(clump, obstacle.Source) && clump.occupiesTile(tile.X, tile.Y)))
+                return false;
+            Rectangle area = new(tile.X * TileSize, tile.Y * TileSize, TileSize, TileSize);
+            return !location.largeTerrainFeatures.Any(feature => !feature.isPassable() && feature.getBoundingBox().Intersects(area));
+        }
+
+        // Cooling can change the Buildings tile, but cannot remove objects or terrain.
+        public bool HasPersistentBlock(Point tile, CollisionMask ignored = CollisionMask.None)
+        {
+            var floor = back.Tiles[tile.X, tile.Y];
+            return floor.Properties.ContainsKey("TemporaryBarrier") || floor.Properties.ContainsKey("Passable")
+                || floor.TileIndexProperties.ContainsKey("Passable")
+                || location.IsTileOccupiedBy(tile.ToVector2(), SolidFeatures & ~ignored, CollisionMask.All);
+        }
+
+        public bool CollidesAt(Point pixel)
+        {
+            Rectangle box = BoxAt(pixel);
+            // Native collision ignores clumps that overlap the real farmer, even
+            // when testing points elsewhere in a route. Keep their full footprint.
+            return CharactersBlock(box, volcanoTerrain)
+                || ProbeCollision(location, farmer, box, characterObstacles, pathfinding: true);
+        }
 
         public bool CharacterBlocksAt(Point pixel) => CharactersBlock(BoxAt(pixel), characterObstacles);
 
@@ -252,16 +310,17 @@ internal sealed class Navigation(IModHelper helper)
     internal static Point TileCenter(Point tile) =>
         new(tile.X * TileSize + TileSize / 2, tile.Y * TileSize + TileSize / 2);
 
-    private static Point EdgeMidpoint(Point center, Point direction) =>
+    internal static Point EdgeMidpoint(Point center, Point direction) =>
         center + new Point(direction.X * (TileSize / 2), direction.Y * (TileSize / 2));
 
     internal static IEnumerable<Rectangle> DownedMummyObstacles(GameLocation location, Farmer farmer) =>
         CharacterObstacles(location, farmer, onlyDownedMummies: true);
 
-    internal static IEnumerable<Rectangle> RouteObstacles(GameLocation location, Farmer farmer) =>
-        CharacterObstacles(location, farmer, onlyDownedMummies: location is not VolcanoDungeon);
+    internal static IEnumerable<Rectangle> RouteObstacles(GameLocation location, Farmer farmer, Func<NPC, bool>? include = null) =>
+        CharacterObstacles(location, farmer, onlyDownedMummies: location is not VolcanoDungeon, include);
 
-    private static IEnumerable<Rectangle> CharacterObstacles(GameLocation location, Farmer farmer, bool onlyDownedMummies)
+    private static IEnumerable<Rectangle> CharacterObstacles(GameLocation location, Farmer farmer, bool onlyDownedMummies,
+        Func<NPC, bool>? include = null)
     {
         if (farmer.temporarilyInvincible || !farmer.TemporaryPassableTiles.IsEmpty())
             yield break;
@@ -270,7 +329,8 @@ internal sealed class Navigation(IModHelper helper)
         foreach (NPC npc in location.characters)
         {
             if (npc.IsInvisible || npc.farmerPassesThrough || npc is Monster { isGlider.Value: true }
-                || (onlyDownedMummies && npc is not Mummy { reviveTimer.Value: > 0 }))
+                || (onlyDownedMummies && npc is not Mummy { reviveTimer.Value: > 0 })
+                || (include is not null && !include(npc)))
                 continue;
 
             // Native overlap checks let the farmer move off a character already underfoot.
@@ -295,9 +355,11 @@ internal sealed class Navigation(IModHelper helper)
         HashSet<Point>? warpTiles = VolcanoWarpTiles(location);
         bool originIsUnintendedWarp = warpTiles?.Contains(start) == true && start != permittedVolcanoWarp;
         bool originCenterBlocked = collision.CharacterBlocksAt(TileCenter(start));
-        if (origin.HasValue && (originCenterBlocked || (originIsUnintendedWarp && origin != farmer.TilePoint)))
+        bool originTerrainBlocked = location is VolcanoDungeon && collision.CollidesAt(TileCenter(start));
+        bool originMustLeave = originIsUnintendedWarp || originTerrainBlocked;
+        if (origin.HasValue && (originCenterBlocked || (originMustLeave && origin != farmer.TilePoint)))
             return new RouteMap(start, nodes, characterObstacles, originCenterBlocked,
-                originIsUnintendedWarp: originIsUnintendedWarp, permittedVolcanoWarp: permittedVolcanoWarp);
+                originCenterBlocked: originMustLeave, permittedVolcanoWarp: permittedVolcanoWarp);
 
         nodes.Add(start, new RouteMap.Node(0, start));
         var frontier = new Queue<Point>();
@@ -323,7 +385,7 @@ internal sealed class Navigation(IModHelper helper)
 
             var node = nodes[current];
             Point center = TileCenter(current);
-            bool leavingObstructedOrigin = current == start && originCenterBlocked;
+            bool leavingObstructedOrigin = current == start && (originCenterBlocked || originTerrainBlocked);
             bool leavesWarpOrigin = current == start && originIsUnintendedWarp;
             for (int i = 0; i < Directions.Length; i++)
             {
@@ -359,49 +421,49 @@ internal sealed class Navigation(IModHelper helper)
             nodes[current] = node;
         }
 
-        bool directed = originIsUnintendedWarp || (permittedVolcanoWarp is Point terminal && warpTiles?.Contains(terminal) == true);
+        bool directed = originMustLeave || originCenterBlocked
+            || (permittedVolcanoWarp is Point terminal && warpTiles?.Contains(terminal) == true);
         return new RouteMap(start, nodes, characterObstacles, originCenterBlocked, directed,
-            originIsUnintendedWarp, permittedVolcanoWarp);
+            originMustLeave, permittedVolcanoWarp);
     }
 
     private static HashSet<Point>? VolcanoWarpTiles(GameLocation location) => location is VolcanoDungeon
         ? location.warps.Where(warp => !warp.npcOnly.Value).Select(warp => new Point(warp.X, warp.Y)).ToHashSet()
         : null;
 
-    internal (Point Rock, Point Standing)? FindBlockingRock(
-        GameLocation location, Farmer farmer, RouteMap currentRoutes, Func<Point, bool> isGoal,
-        Func<Point, Point, bool>? allowsCrossing = null, Func<Point, bool>? isRejectedStand = null)
+    internal MineObstacle.Approach? FindBlockingObstacle(MineShaft mine, Farmer farmer, RouteMap currentRoutes,
+        IReadOnlyDictionary<Point, MineObstacle> obstacles, Func<Point, bool> isGoal, Func<Point, bool> isRejectedStand,
+        Func<MineObstacle.Approach, bool> rejected, Func<Point, Point, bool>? allowsCrossing)
     {
         if (currentRoutes.Tiles.Any(isGoal))
             return null;
 
-        var collision = new LocationCollision(location, farmer, RouteObstacles(location, farmer).ToArray());
-        HashSet<Point>? warpTiles = VolcanoWarpTiles(location);
-        // Null denotes impassable, true denotes a tile that would require breaking its stone.
-        var breakable = new Dictionary<Point, bool?>();
-        bool? RequiresBreaking(Point tile)
+        var collision = new LocationCollision(mine, farmer, RouteObstacles(mine, farmer).ToArray());
+        // Null denotes a wall. A traversable tile can be open or occupied by one removable obstacle.
+        var cells = new Dictionary<Point, (MineObstacle? Obstacle, bool Walkable)>();
+        (MineObstacle? Obstacle, bool Walkable) Cell(Point tile)
         {
-            if (breakable.TryGetValue(tile, out bool? result))
-                return result;
+            if (cells.TryGetValue(tile, out var known))
+                return known;
 
-            if (warpTiles?.Contains(tile) != true && collision.HasFloor(tile))
+            (MineObstacle? Obstacle, bool Walkable) result = default;
+            if (collision.HasFloor(tile))
             {
                 if (!collision.CollidesAt(TileCenter(tile)))
-                    result = false;
-                else if (collision.CanCrossAfterBreakingRock(tile))
-                    result = true;
+                    result = (null, true);
+                else if (obstacles.TryGetValue(tile, out var obstacle) && collision.CanCrossAfterClearing(tile, obstacle))
+                    result = (obstacle, true);
             }
 
-            breakable.Add(tile, result);
+            cells.Add(tile, result);
             return result;
         }
 
-        var frontier = new PriorityQueue<(Point Tile, (Point Rock, Point Standing)? First), (int Rocks, int Steps)>();
-        var costs = new Dictionary<Point, (int Rocks, int Steps)>();
-        // Seed every reachable standing tile so the first stone keeps the approach that reached it.
+        var frontier = new PriorityQueue<(Point Tile, MineObstacle.Approach? First), (int Obstacles, int Steps)>();
+        var costs = new Dictionary<Point, (int Obstacles, int Steps)>();
         foreach (Point stand in currentRoutes.Tiles)
         {
-            if (isRejectedStand?.Invoke(stand) == true)
+            if (isRejectedStand(stand))
                 continue;
             var cost = (0, currentRoutes.Distance(stand)!.Value);
             frontier.Enqueue((stand, null), cost);
@@ -412,31 +474,34 @@ internal sealed class Navigation(IModHelper helper)
         {
             if (cost != costs[node.Tile])
                 continue;
-
             if (node.First is not null && isGoal(node.Tile))
                 return node.First;
 
-            bool removedStone = node.First is not null && RequiresBreaking(node.Tile) == true;
+            MineObstacle? previous = node.First is null ? null : Cell(node.Tile).Obstacle;
             Point center = TileCenter(node.Tile);
-            foreach (Point offset in Directions)
+            foreach (Point direction in Directions)
             {
-                Point next = node.Tile + offset;
-                if (RequiresBreaking(next) is not bool requiresBreaking || (node.First is null && !requiresBreaking))
+                Point next = node.Tile + direction;
+                var (obstacle, walkable) = Cell(next);
+                if (!walkable || node.First is null && obstacle is null)
                     continue;
 
-                var nextCost = (cost.Rocks + (requiresBreaking ? 1 : 0), cost.Steps + 1);
+                var nextCost = (cost.Obstacles + (obstacle is not null && !ReferenceEquals(obstacle, previous) ? 1 : 0),
+                    cost.Steps + 1);
                 if (costs.TryGetValue(next, out var best) && best.CompareTo(nextCost) <= 0)
                     continue;
 
-                Point midpoint = EdgeMidpoint(center, offset);
-                // At a centered orthogonal crossing, the player box spans only the two tested tiles.
-                if (removedStone || requiresBreaking ? collision.CharacterBlocksAt(midpoint) : collision.CollidesAt(midpoint))
+                Point midpoint = EdgeMidpoint(center, direction);
+                if (previous is not null || obstacle is not null ? collision.CharacterBlocksAt(midpoint) : collision.CollidesAt(midpoint))
                     continue;
                 if (allowsCrossing is not null && !allowsCrossing(node.Tile, next))
                     continue;
 
+                MineObstacle.Approach first = node.First ?? new MineObstacle.Approach(obstacle!, next, node.Tile);
+                if (node.First is null && rejected(first))
+                    continue;
                 costs[next] = nextCost;
-                frontier.Enqueue((next, node.First ?? (next, node.Tile)), nextCost);
+                frontier.Enqueue((next, first), nextCost);
             }
         }
 
@@ -448,6 +513,7 @@ internal sealed class Navigation(IModHelper helper)
 
     public MoveStatus Move(RouteMap routes, Farmer farmer, Point target, bool steer, Func<Point, bool>? waitBeforeMoving)
     {
+        FailedWaypoint = null;
         Point position = farmer.StandingPixel;
         if (destination != target || steering != steer)
         {
@@ -455,6 +521,18 @@ internal sealed class Navigation(IModHelper helper)
             destination = target;
             steering = steer;
             lastPosition = position;
+        }
+
+        if (!steer && farmer.currentLocation is VolcanoDungeon)
+        {
+            if (volcanoPath is { Count: > 0 } path && path.Peek() == routes.Origin && IsCentered(position, routes.Origin))
+                path.Dequeue();
+            if (volcanoPathMap != routes)
+            {
+                if (volcanoPath is null || !routes.ContainsPath(volcanoPath))
+                    volcanoPath = routes.PathTo(target);
+                volcanoPathMap = routes;
+            }
         }
 
         var movement = PlanMovement(routes, farmer, target, steer);
@@ -512,23 +590,48 @@ internal sealed class Navigation(IModHelper helper)
         Point tile = farmer.TilePoint;
         Point position = farmer.StandingPixel;
         bool blockedCenter = routes.Origin == tile && routes.OriginNeedsDeparture;
+        Point? step = routes.NextStep(target);
+        bool inVolcano = farmer.currentLocation is VolcanoDungeon;
+        if (inVolcano && !steer && destination == target && volcanoPath is { Count: > 0 } path
+            && (volcanoPathMap == routes || routes.ContainsPath(path)))
+        {
+            step = path.Peek();
+            if (step == tile && (blockedCenter || IsCentered(position, tile)))
+                step = path.Count > 1 ? path.ElementAt(1) : null;
+        }
+
         if (destination == target && steering == steer && waypoint is Point previous && !IsCentered(position, previous)
+            && (!inVolcano || steer || previous == tile || step == previous)
             && (!blockedCenter || edgeDepartureDirection is not null))
             return (previous, edgeDepartureDirection, false);
 
         if (blockedCenter || (steer && target != tile))
         {
-            Point? step = steer ? target : routes.NextStep(target);
+            if (steer)
+                step = target;
             return step is Point outward && CanLeaveOffCenter(farmer.currentLocation, farmer, outward, routes.PermittedVolcanoWarp)
                 ? (outward, outward - tile, false) : default;
         }
+
+        if (inVolcano && step is Point straight && CanContinueStraight(farmer, straight)
+            && CanLeaveOffCenter(farmer.currentLocation, farmer, straight, routes.PermittedVolcanoWarp))
+            return (straight, straight - tile, false);
 
         if (!IsCentered(position, tile))
             return (tile, null, false);
         if (tile == target)
             return (null, null, true);
 
-        return (routes.NextStep(target), null, false);
+        return (step, null, false);
+    }
+
+    private static bool CanContinueStraight(Farmer farmer, Point next)
+    {
+        Point direction = next - farmer.TilePoint;
+        Point offset = farmer.StandingPixel - TileCenter(farmer.TilePoint);
+        // Already past the tile center, with the player lined up for this edge.
+        return direction.X * offset.X + direction.Y * offset.Y > CenterTolerance
+            && Math.Abs(direction.X * offset.Y - direction.Y * offset.X) <= CenterTolerance;
     }
 
     internal static bool CanLeaveOffCenter(GameLocation location, Farmer farmer, Point neighbor, Point? permittedVolcanoWarp = null)
@@ -629,7 +732,10 @@ internal sealed class Navigation(IModHelper helper)
         destination = null;
         waypoint = null;
         edgeDepartureDirection = null;
+        volcanoPath = null;
+        volcanoPathMap = null;
         stalledUpdates = 0;
+        FailedWaypoint = null;
     }
 
     internal static bool IsCentered(Point position, Point tile)
@@ -640,7 +746,9 @@ internal sealed class Navigation(IModHelper helper)
 
     private MoveStatus Finish(MoveStatus status)
     {
+        Point? failed = status == MoveStatus.Blocked ? waypoint : null;
         Stop();
+        FailedWaypoint = failed;
         return status;
     }
 }

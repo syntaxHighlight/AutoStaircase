@@ -2,17 +2,50 @@ using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Locations;
 using StardewValley.Monsters;
+using StardewValley.Tools;
 
 namespace AutoStaircase;
 
 internal sealed partial class DescentRun
 {
-    private const string DragonToothId = "(O)852";
+    private const string DragonToothId = VolcanoDrops.DragonToothId;
+    private const int LavaLurkWaterCastLimit = 3;
+    private const int CinderShardSwingRetryUpdates = 12;
     private readonly HashSet<Point> skippedVolcanoForage = [];
+    private readonly HashSet<(Point Rock, Point Stand)> failedCinderShardSwings = [];
     private Point volcanoForageTile;
-    private VolcanoTraversal.Action? volcanoAction;
-    private bool enteringVolcanoWarp;
-    private RouteMap? volcanoWarpRoute;
+    private readonly HashSet<(VolcanoTraversal.ActionKind Kind, Point Stand, Point Tile)> failedVolcanoActions = [];
+
+    private enum VolcanoGoal { Exit, Treasure, CinderShards, LavaLurk }
+
+    private sealed class VolcanoStep(VolcanoGoal goal, VolcanoTraversal.Action action)
+        : RunAction(goal is VolcanoGoal.CinderShards or VolcanoGoal.LavaLurk)
+    {
+        public VolcanoGoal Goal { get; } = goal;
+        public VolcanoTraversal.Action Action { get; } = action;
+        public FloorTransition.Volcano? Warp { get; set; }
+        public RouteMap? WarpRoute { get; set; }
+        public ToolSwing? Swing { get; set; }
+        public bool AwaitingMapChange { get; set; }
+        public int WaitUpdates { get; set; }
+        public VolcanoTraversal.WateringCharge? Charge { get; set; }
+        public override Point? WalkTarget => Swing is not null || AwaitingMapChange ? null
+            : Warp is null ? Action.Stand : Action.Tile;
+
+        public override void Advance(DescentRun run, GameLocation mine, Farmer farmer, ModConfig config)
+        {
+            if (WalkTarget is null)
+                run.FinishVolcanoAction(this, (VolcanoDungeon)mine, farmer, config);
+            else
+                run.UseVolcanoAction(this, (VolcanoDungeon)mine, farmer, config);
+        }
+
+        public void CancelWater()
+        {
+            Charge?.Cancel();
+            Charge = null;
+        }
+    }
 
     private bool PlanVolcanoForage(VolcanoDungeon volcano, Farmer farmer, ModConfig config)
     {
@@ -27,7 +60,7 @@ internal sealed partial class DescentRun
             return false;
 
         RouteMap map = SafeRoutes(volcano, farmer);
-        int bestDistance = handling == ItemHandling.Target || (protectedItem && !policy.HasTargets)
+        int bestDistance = MiningItemPolicy.Includes(handling, ItemHandling.Target) || (protectedItem && !policy.HasTargets)
             ? int.MaxValue : config.PickupDetourLimit + 1;
         double valuePerTile = Mining.TimeValuePerSecond(volcano, farmer, config) * Navigation.SecondsPerTile(farmer);
         bool found = false;
@@ -107,41 +140,116 @@ internal sealed partial class DescentRun
 
     private bool PlanLavaLurkHunt(VolcanoDungeon volcano, Farmer farmer, ModConfig config)
     {
-        if (ItemPolicy(config).HandlingFor(DragonToothId) != ItemHandling.Target)
+        if (!ItemPolicy(config).IsHarvestTarget(DragonToothId))
             return false;
 
         RouteMap map = SafeRoutes(volcano, farmer);
-        (LavaLurk Monster, Point Stand)? best = null;
-        int bestDistance = int.MaxValue;
+        (LavaLurk Monster, FloorCombat.LavaLurkApproach Approach)? best = null;
+        var bestCost = (Waiting: true, Distance: int.MaxValue);
         foreach (LavaLurk lurk in volcano.characters.OfType<LavaLurk>())
         {
             if (lurk.Health <= 0 || attemptedFloorMonsters.Contains(lurk)
-                || FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk, map, config) is not Point approach
-                || map.Distance(approach) is not int distance || distance >= bestDistance)
+                || FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk, map, config) is not { } approach
+                || (approach.Attack ?? approach.Shore) is not Point tile || map.Distance(tile) is not int distance)
                 continue;
 
-            best = (lurk, approach);
-            bestDistance = distance;
+            var cost = (approach.Attack is null, distance);
+            if (cost.CompareTo(bestCost) < 0)
+            {
+                best = (lurk, approach);
+                bestCost = cost;
+            }
         }
 
         if (best is not { } target)
             return false;
 
         BeginFloorFight(target.Monster, usesExitAttempt: false, farmer.StandingPixel);
-        stand = target.Stand;
         ChangePhase(Phase.FightFloorMonster);
+        ApproachLavaLurk(volcano, farmer, floorCombat!, map, target.Approach);
         return true;
     }
 
-    private void RefreshLavaLurkApproach(GameLocation mine, Farmer farmer, ModConfig config, FloorCombat fight, LavaLurk lurk)
+    private bool PlanCinderShardHarvest(VolcanoDungeon volcano, Farmer farmer, ModConfig config)
     {
-        if (fight.HasApproach && fight.TargetTile == lurk.TilePoint)
+        if (!ItemPolicy(config).IsHarvestTarget(VolcanoDrops.CinderShardId)
+            || farmer.Stamina <= 2 || ToolSwing.AvailablePickaxe(farmer) is null)
+            return false;
+
+        RouteMap map = SafeRoutes(volcano, farmer);
+        var nodes = new HashSet<Point>();
+        foreach (var (tile, stone) in volcano.Objects.Pairs)
+        {
+            if (VolcanoDrops.IsCinderShardNode(stone.ItemId) && stone.IsBreakableStone())
+                nodes.Add(tile.ToPoint());
+        }
+        if (nodes.Count == 0)
+            return false;
+
+        var approaches = new HashSet<Point>();
+        (Point Rock, Point Stand)? closest = null;
+        int bestDistance = int.MaxValue;
+        foreach (Point node in nodes)
+        {
+            foreach (Point offset in Navigation.Directions)
+            {
+                Point approach = node + offset;
+                if (nodes.Contains(approach) || failedCinderShardSwings.Contains((node, approach))
+                    || DescentWalkFailed(map, approach))
+                    continue;
+
+                approaches.Add(approach);
+                if (map.Distance(approach) is int distance && distance < bestDistance)
+                {
+                    closest = (node, approach);
+                    bestDistance = distance;
+                }
+            }
+        }
+
+        if (closest is { } available)
+        {
+            HeadToStone(available.Rock, available.Stand, StonePurpose.VolcanoShard);
+            return true;
+        }
+
+        if (approaches.Count == 0 || VolcanoTraversal.PlanObstruction(volcano, farmer, map, approaches,
+            tile => DescentWalkFailed(map, tile), allowRock: searches < config.FindExitAttempts,
+            allowCombat: CanClearVolcanoMonsters(farmer, config), rejectAction: VolcanoActionFailed) is not { } action)
+            return false;
+
+        StartVolcanoAction(VolcanoGoal.CinderShards, action);
+        return true;
+    }
+
+    private void RefreshLavaLurkApproach(VolcanoDungeon volcano, Farmer farmer, ModConfig config, FloorCombat fight, LavaLurk lurk)
+    {
+        RouteMap map = SafeRoutes(volcano, farmer);
+        if (fight.HasApproach && fight.TargetTile == lurk.TilePoint && map.Distance(stand).HasValue)
             return;
 
         fight.TargetTile = lurk.TilePoint;
-        Point? approach = FloorCombat.FindLavaLurkApproach(mine, farmer, lurk, SafeRoutes(mine, farmer), config);
-        fight.HasApproach = approach.HasValue;
-        if (approach is Point tile)
+        ApproachLavaLurk(volcano, farmer, fight, map, FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk, map, config));
+    }
+
+    private void ApproachLavaLurk(VolcanoDungeon volcano, Farmer farmer, FloorCombat fight, RouteMap map,
+        FloorCombat.LavaLurkApproach? approach)
+    {
+        if (approach is { Attack: null, MeleeGoals: { Count: > 0 } goals } && fight.WaterCasts < LavaLurkWaterCastLimit)
+        {
+            goals.RemoveWhere(tile => DescentWalkFailed(map, tile));
+            if (goals.Count > 0 && VolcanoTraversal.PlanShortCoolingRoute(volcano, farmer, map, goals,
+                tile => DescentWalkFailed(map, tile), VolcanoActionFailed) is { } water)
+            {
+                fight.WaterCasts++;
+                StartVolcanoAction(VolcanoGoal.LavaLurk, water);
+                return;
+            }
+        }
+
+        Point? destination = approach?.Attack ?? approach?.Shore;
+        fight.HasApproach = destination.HasValue;
+        if (destination is Point tile)
             stand = tile;
         else
             navigation.Stop();
@@ -158,27 +266,87 @@ internal sealed partial class DescentRun
         return hasChest ? "status.mines-target-treasure" : "status.mines-target";
     }
 
-    private bool ExpectedDestination(GameLocation destination)
-    {
-        if (volcanoAction is { Destination: string name })
-            return enteringVolcanoWarp && destination.NameOrUniqueName == name;
-
-        return destination is MineShaft mine && floor is MineShaft origin
-            && mine.mineLevel == pendingDestinationFloor
-            && MineExpedition.IsSkullCavern(mine) == MineExpedition.IsSkullCavern(origin);
-    }
-
     private DescentPlanner.Action? GetVolcanoDescentPlan(VolcanoDungeon volcano, Farmer farmer, ModConfig config,
         Point? avoidStanding = null)
     {
         RouteMap map = SafeRoutes(volcano, farmer);
         VolcanoTraversal.Action? action = VolcanoTraversal.Plan(volcano, farmer, map,
-            stand => stand == avoidStanding || DescentWalkFailed(map, stand), allowRock: searches < config.FindExitAttempts);
+            stand => stand == avoidStanding || DescentWalkFailed(map, stand),
+            allowRock: searches < config.FindExitAttempts, allowCombat: CanClearVolcanoMonsters(farmer, config),
+            rejectAction: VolcanoActionFailed);
         if (action is null)
             return null;
 
         return new DescentPlanner.Action(action.Stand, action.Tile, Place: false, Shaft: false,
             WalkTiles: map.Distance(action.Stand)!.Value, Volcano: action);
+    }
+
+    private void PlanVolcanoTreasure(VolcanoDungeon volcano, Farmer farmer, ModConfig config,
+        IReadOnlyList<TreasureChest> unopened)
+    {
+        if (routes is { } previous && !previous.MatchesCharacterObstacles(volcano, farmer))
+            routes = exitRoutes = null;
+        RouteMap map = SafeRoutes(volcano, farmer);
+        var approaches = new HashSet<Point>();
+        (TreasureChest Reward, Point Stand)? nearest = null;
+        int best = int.MaxValue;
+        foreach (TreasureChest reward in unopened)
+        {
+            if (Stairs.IsWithinReach(farmer, reward.Tile))
+            {
+                StartAction(new TreasureAction(reward, farmer.TilePoint));
+                return;
+            }
+
+            foreach (Point offset in DescentPlanner.Adjacent)
+            {
+                Point candidate = reward.Tile + offset;
+                if (DescentWalkFailed(map, candidate))
+                    continue;
+
+                approaches.Add(candidate);
+                if (map.Distance(candidate) is not int distance || distance >= best)
+                    continue;
+
+                best = distance;
+                nearest = (reward, candidate);
+            }
+        }
+        if (nearest is { } selected)
+        {
+            StartAction(new TreasureAction(selected.Reward, selected.Stand));
+            return;
+        }
+
+        if (approaches.Count == 0 || VolcanoTraversal.PlanObstruction(volcano, farmer, map, approaches,
+            tile => DescentWalkFailed(map, tile), allowRock: searches < config.FindExitAttempts,
+            allowCombat: CanClearVolcanoMonsters(farmer, config), rejectAction: VolcanoActionFailed) is not { } action)
+        {
+            Handoff(farmer, helper.Translation.Get("status.treasure-unreachable"));
+            return;
+        }
+
+        StartVolcanoAction(VolcanoGoal.Treasure, action);
+    }
+
+    private bool CanClearVolcanoMonsters(Farmer farmer, ModConfig config) =>
+        !single && (farmer.Items.OfType<MeleeWeapon>().Any(weapon => weapon.maxDamage.Value > 0)
+            || SlingshotCombat.FindLoadedWeapon(farmer, config.WeaponIds) is not null);
+
+    private bool VolcanoActionFailed(VolcanoTraversal.Action action) =>
+        failedVolcanoActions.Contains((action.Kind, action.Stand, action.Tile));
+
+    private void StartVolcanoAction(VolcanoGoal goal, VolcanoTraversal.Action action) =>
+        StartAction(new VolcanoStep(goal, action));
+
+    private RouteMap VolcanoWalkRoutes(VolcanoDungeon volcano, Farmer farmer, VolcanoStep step)
+    {
+        if (step.Warp is null)
+            return Routes(volcano, farmer);
+
+        if (step.WarpRoute?.Origin != farmer.TilePoint)
+            step.WarpRoute = navigation.Scan(volcano, farmer, permittedVolcanoWarp: step.Action.Tile);
+        return step.WarpRoute;
     }
 
     private void PlanVolcanoExit(VolcanoDungeon volcano, Farmer farmer, ModConfig config)
@@ -189,71 +357,154 @@ internal sealed partial class DescentRun
             Handoff(farmer, helper.Translation.Get("status.volcano-route-blocked"));
     }
 
-    private void UseVolcanoAction(VolcanoDungeon volcano, Farmer farmer, ModConfig config)
+    private bool VolcanoGoalEnded(VolcanoStep step, VolcanoDungeon volcano, ModConfig config) => step.Goal switch
     {
-        VolcanoTraversal.Action action = volcanoAction!;
-        if (VolcanoTraversal.IsComplete(volcano, farmer, action))
+        VolcanoGoal.Treasure => !config.AutoCollectTreasure,
+        VolcanoGoal.CinderShards => !ItemPolicy(config).IsHarvestTarget(VolcanoDrops.CinderShardId),
+        VolcanoGoal.LavaLurk => floorCombat!.Target.Health <= 0 || !volcano.characters.Contains(floorCombat.Target)
+            || !ItemPolicy(config).IsHarvestTarget(DragonToothId),
+        _ => false
+    };
+
+    private void UseVolcanoAction(VolcanoStep step, VolcanoDungeon volcano, Farmer farmer, ModConfig config)
+    {
+        VolcanoTraversal.Action action = step.Action;
+        if (VolcanoGoalEnded(step, volcano, config) || VolcanoTraversal.IsComplete(volcano, farmer, action))
         {
-            ReplanVolcano();
+            ResumeVolcanoGoal(step);
             return;
         }
 
         bool exit = action.Kind == VolcanoTraversal.ActionKind.Exit;
-        if (exit && !enteringVolcanoWarp && Navigation.IsCentered(farmer.StandingPixel, action.Stand))
+        if (exit && step.Warp is null && Navigation.IsCentered(farmer.StandingPixel, action.Stand))
         {
-            if (!PickupFinishedBeforeLeaving(volcano, farmer, config, atExit: true))
+            if (!PrepareToLeave(volcano, farmer, config, atExit: true))
                 return;
-            enteringVolcanoWarp = true;
-            stand = action.Tile;
+            step.Warp = new FloorTransition.Volcano(action.Destination!);
         }
 
-        RouteMap? approach = null;
-        if (enteringVolcanoWarp)
-        {
-            if (volcanoWarpRoute?.Origin != farmer.TilePoint)
-                volcanoWarpRoute = navigation.Scan(volcano, farmer, permittedVolcanoWarp: action.Tile);
-            approach = volcanoWarpRoute;
-        }
-
-        MoveStatus move = Walk(volcano, farmer, stand, approach);
+        Point destination = step.Warp is null ? action.Stand : action.Tile;
+        MoveStatus move = Walk(volcano, farmer, destination, VolcanoWalkRoutes(volcano, farmer, step));
         if (MovementPending(move))
             return;
         if (move != MoveStatus.Arrived)
         {
-            RecordFailedWalk(volcano, farmer, action.Stand);
-            ReplanVolcano();
+            if (step.Warp is not null)
+                FailVolcanoAction(step);
+            else
+            {
+                RetryVolcanoWalk(volcano, farmer, action.Stand);
+                ResumeVolcanoGoal(step);
+            }
             return;
         }
 
-        if (exit)
+        switch (action.Kind)
         {
-            if (enteringVolcanoWarp)
-                ChangePhase(Phase.AwaitFloor);
-            return;
+            case VolcanoTraversal.ActionKind.Exit:
+                if (step.Warp is { } warp)
+                    StartAction(warp);
+                return;
+            case VolcanoTraversal.ActionKind.ClearMonster:
+                if (++step.WaitUpdates >= MapChangeTimeout)
+                    FailVolcanoAction(step);
+                return;
+            case VolcanoTraversal.ActionKind.BreakRock:
+                if (farmer.Stamina <= 2 || (step.Swing = StartStoneSwing(volcano, farmer, config, action.Tile)) is null)
+                    FailVolcanoAction(step);
+                return;
+            case VolcanoTraversal.ActionKind.GateSwitch:
+                VolcanoTraversal.PressSwitch(volcano, farmer, action);
+                break;
+            case VolcanoTraversal.ActionKind.CoolLava:
+            case VolcanoTraversal.ActionKind.RefillWater:
+                if (step.Goal == VolcanoGoal.LavaLurk && floorCombat!.Target is LavaLurk lurk
+                    && lurk.TilePoint != floorCombat.TargetTile && FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk,
+                        SafeRoutes(volcano, farmer), config) is { Attack: not null })
+                {
+                    ResumeVolcanoGoal(step);
+                    return;
+                }
+                if (!VolcanoTraversal.TryWater(volcano, farmer, tools, action, out var charge))
+                {
+                    FailVolcanoAction(step);
+                    return;
+                }
+                step.Charge = charge;
+                break;
         }
 
-        if (action.Kind is VolcanoTraversal.ActionKind.CoolLava or VolcanoTraversal.ActionKind.RefillWater
-            && !VolcanoTraversal.TryWater(volcano, farmer, tools, action))
-        {
-            Handoff(farmer, helper.Translation.Get("status.volcano-watering"));
-            return;
-        }
-        ChangePhase(Phase.AwaitVolcanoAction);
+        step.AwaitingMapChange = true;
+        ResetMovement();
     }
 
-    private void FinishVolcanoAction(VolcanoDungeon volcano, Farmer farmer)
+    private void FinishVolcanoAction(VolcanoStep step, VolcanoDungeon volcano, Farmer farmer, ModConfig config)
     {
-        if (VolcanoTraversal.IsComplete(volcano, farmer, volcanoAction!))
-            ReplanVolcano();
-        else if (++ticksInPhase >= MapChangeTimeout)
-            Handoff(farmer, helper.Translation.Get("status.volcano-route-blocked"));
+        if (step.Action.Kind == VolcanoTraversal.ActionKind.BreakRock)
+        {
+            ToolSwing swing = step.Swing!;
+            if (!swing.ReleaseIfComplete())
+                return;
+            step.Swing = null;
+            if (swing.ImpactApplied)
+                searches++;
+            if (!swing.ImpactApplied && HasStone(volcano, step.Action.Tile))
+                FailVolcanoAction(step);
+            else
+                ResumeVolcanoGoal(step);
+            return;
+        }
+
+        if (VolcanoGoalEnded(step, volcano, config) || VolcanoTraversal.IsComplete(volcano, farmer, step.Action))
+        {
+            ResumeVolcanoGoal(step);
+            return;
+        }
+
+        if (step.Charge is { } charge)
+        {
+            if (charge.Hold())
+                return;
+            step.Charge = null;
+        }
+
+        if (++step.WaitUpdates >= MapChangeTimeout)
+            FailVolcanoAction(step);
     }
 
-    private void ReplanVolcano()
+    private void FailVolcanoAction(VolcanoStep step)
     {
-        volcanoAction = null;
-        enteringVolcanoWarp = false;
-        volcanoWarpRoute = null;
-        ReplanFloor();
+        failedVolcanoActions.Add((step.Action.Kind, step.Action.Stand, step.Action.Tile));
+        ResumeVolcanoGoal(step);
+    }
+
+    private void ResumeVolcanoGoal(VolcanoStep step)
+    {
+        routes = exitRoutes = null;
+        switch (step.Goal)
+        {
+            case VolcanoGoal.LavaLurk:
+                floorCombat!.HasApproach = false;
+                updatesUntilCombatExitScan = 0;
+                ChangePhase(Phase.FightFloorMonster);
+                break;
+            case VolcanoGoal.Treasure:
+                ChangePhase(Phase.FindTreasure);
+                break;
+            default:
+                ReplanFloor();
+                break;
+        }
+    }
+
+    private void RetryVolcanoWalk(VolcanoDungeon volcano, Farmer farmer, Point failedStand)
+    {
+        // An enemy may have invalidated the old path. Exclude the stand only if it
+        // still had a route in the snapshot used for the failed move.
+        if (routes is { } previous && previous.Distance(failedStand) is not null
+            && previous.MatchesCharacterObstacles(volcano, farmer))
+            RecordFailedWalk(volcano, farmer, failedStand, navigation.FailedWaypoint);
+
+        routes = exitRoutes = null;
     }
 }

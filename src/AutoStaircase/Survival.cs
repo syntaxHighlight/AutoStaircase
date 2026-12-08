@@ -15,6 +15,7 @@ internal enum SurvivalStatus
     Ready,
     Busy,
     Evading,
+    RouteBlocked,
     Halt
 }
 
@@ -77,7 +78,7 @@ internal sealed class Survival(ToolControls controls)
             && (!LastSwing.WithinHitbox || ManhattanDistance(threat.Center, LastSwing.Target) >= RetryMovementPixels);
     }
 
-    private PickaxeSwing? shellSwing;
+    private ToolSwing? shellSwing;
     private readonly SlingshotCombat slingshot = new(controls);
     private (Buff? Food, Buff? Drink, bool BeforeRisk)? buffsBeforeHealing;
     private HealingBuff? healingFoodBuff;
@@ -153,7 +154,7 @@ internal sealed class Survival(ToolControls controls)
         bool allowWeaponSpecials,
         ProjectileDefense? projectiles,
         Func<Point, bool> tryProjectileStep,
-        LavaLurk? huntedLurk)
+        Monster? focus)
     {
         ReleaseFinishedShellSwing();
         controls.ReleaseFinished(player);
@@ -252,8 +253,8 @@ internal sealed class Survival(ToolControls controls)
             projectileSidestep = null;
         }
 
-        var combat = TryDefend(location, player, nextRouteTile, config.WeaponIds, config.SwitchWeaponsForSpecials,
-            allowWeaponSpecials && !player.onBridge.Value, huntedLurk);
+        var combat = TryDefend(location, player, nextRouteTile, config,
+            allowWeaponSpecials && !player.onBridge.Value, focus);
         if (combat.Status != SurvivalStatus.Ready)
             return combat;
 
@@ -557,14 +558,15 @@ internal sealed class Survival(ToolControls controls)
     }
 
     private (SurvivalStatus Status, string? ReasonKey) TryDefend(GameLocation location, Farmer player, Point? nextRouteTile,
-        IReadOnlyList<string> weaponIds, bool switchWeaponsForSpecials, bool allowWeaponSpecials, LavaLurk? huntedLurk)
+        ModConfig config, bool allowWeaponSpecials, Monster? focus)
     {
-        var (foundThreat, weapon) = FindThreat(location, player, nextRouteTile, allowWeaponSpecials, huntedLurk);
+        var (foundThreat, weapon) = FindThreat(location, player, nextRouteTile, allowWeaponSpecials,
+            config.PrioritizeSpecialSlimes, focus);
         if (foundThreat is { Target: RockCrab crab } blocked && HasClosedShell(crab) && !crab.isStickBug.Value
             && !crab.isInvincible() && player.Stamina > 2 && CanReachMonster(location, player.TilePoint, crab))
         {
             TrackTarget(crab, player.StandingPixel);
-            if (fight.Misses < MaximumIneffectiveSwings && PickaxeSwing.Start(controls, location, player, crab) is { } swing)
+            if (fight.Misses < MaximumIneffectiveSwings && ToolSwing.Start(controls, location, player, crab) is { } swing)
             {
                 shellSwing = swing;
                 fight.LastSwing = new SwingPosition(player.StandingPixel, blocked.Center, WithinHitbox: true);
@@ -575,12 +577,13 @@ internal sealed class Survival(ToolControls controls)
         }
 
         bool slingshotReady = slingshot.IsReady(location);
-        if (weaponIds.Count > 0 && TryPreferredWeapon(location, player, nextRouteTile, weaponIds,
-            switchWeaponsForSpecials, allowWeaponSpecials, slingshotReady, huntedLurk))
+        if (config.WeaponIds.Length > 0 && TryPreferredWeapon(location, player, nextRouteTile, config,
+            allowWeaponSpecials, slingshotReady, focus))
             return (SurvivalStatus.Busy, null);
 
-        if (weaponIds.Count == 0 && slingshotReady && player.CurrentTool is Slingshot held
-            && SlingshotCombat.IsLoaded(held) && slingshot.TryShoot(location, player, held, player.CurrentToolIndex, huntedLurk))
+        if (config.WeaponIds.Length == 0 && slingshotReady && player.CurrentTool is Slingshot held
+            && SlingshotCombat.IsLoaded(held)
+            && slingshot.TryShoot(location, player, held, player.CurrentToolIndex, config.PrioritizeSpecialSlimes, focus))
             return (SurvivalStatus.Busy, null);
 
         if (foundThreat is not { } threat)
@@ -622,22 +625,29 @@ internal sealed class Survival(ToolControls controls)
 
         if (++obstructedTicks >= ObstructionGraceTicks)
         {
+            if (threat.Kind == ThreatKind.RouteObstruction)
+            {
+                obstructedTicks = 0;
+                return (SurvivalStatus.RouteBlocked, "status.monster-blocked");
+            }
+
             return (SurvivalStatus.Halt, "status.monster-blocked");
         }
 
         return (waitingForVulnerability ? SurvivalStatus.Busy : SurvivalStatus.Ready, null);
     }
 
-    private bool TryPreferredWeapon(GameLocation location, Farmer player, Point? nextRouteTile, IReadOnlyList<string> weaponIds,
-        bool switchWeaponsForSpecials, bool allowWeaponSpecials, bool slingshotReady, LavaLurk? huntedLurk)
+    private bool TryPreferredWeapon(GameLocation location, Farmer player, Point? nextRouteTile, ModConfig config,
+        bool allowWeaponSpecials, bool slingshotReady, Monster? focus)
     {
-        for (int priority = 0; priority < weaponIds.Count; priority++)
+        string[] weaponIds = config.WeaponIds;
+        for (int priority = 0; priority < weaponIds.Length; priority++)
         {
             string id = weaponIds[priority];
             if (slingshotReady && player.CurrentTool is Slingshot held
                 && ModConfig.ItemMatches(id, held.QualifiedItemId) && SlingshotCombat.IsLoaded(held))
             {
-                if (slingshot.TryShoot(location, player, held, player.CurrentToolIndex, huntedLurk))
+                if (slingshot.TryShoot(location, player, held, player.CurrentToolIndex, config.PrioritizeSpecialSlimes, focus))
                     return true;
 
                 slingshotReady = false;
@@ -650,7 +660,7 @@ internal sealed class Survival(ToolControls controls)
 
                 if (tool is Slingshot ranged && slingshotReady && SlingshotCombat.IsLoaded(ranged))
                 {
-                    if (slingshot.TryShoot(location, player, ranged, slot, huntedLurk))
+                    if (slingshot.TryShoot(location, player, ranged, slot, config.PrioritizeSpecialSlimes, focus))
                         return true;
 
                     // Supported slingshots share the same shot geometry and flight limits.
@@ -661,7 +671,8 @@ internal sealed class Survival(ToolControls controls)
                     continue;
 
                 var weapon = new Weapon(slot, melee);
-                var (target, _) = FindThreat(location, player, nextRouteTile, allowWeaponSpecials, huntedLurk, weapon);
+                var (target, _) = FindThreat(location, player, nextRouteTile, allowWeaponSpecials,
+                    config.PrioritizeSpecialSlimes, focus, weapon);
                 if (target is not { Facing: int facing } threat)
                     continue;
 
@@ -669,7 +680,7 @@ internal sealed class Survival(ToolControls controls)
                 RetryChangedHitbox(threat);
                 if (allowWeaponSpecials && SpecialCooldown(melee) is int cooldown
                     && (cooldown <= 0 ? TrySpecial(location, player, weapon, threat)
-                        : switchWeaponsForSpecials && TryBackupSpecial(location, player, weaponIds, priority + 1, weapon, threat)))
+                        : config.SwitchWeaponsForSpecials && TryBackupSpecial(location, player, weaponIds, priority + 1, weapon, threat)))
                     return true;
 
                 if (threat.WithinHitbox && TrySwing(player, weapon, facing, threat, special: false))
@@ -791,7 +802,7 @@ internal sealed class Survival(ToolControls controls)
     }
 
     private (Threat? Target, Weapon? Weapon) FindThreat(GameLocation location, Farmer player, Point? nextRouteTile,
-        bool allowWeaponSpecials, LavaLurk? huntedLurk, Weapon? preferred = null)
+        bool allowWeaponSpecials, bool prioritizeSpecialSlimes, Monster? focus, Weapon? preferred = null)
     {
         Rectangle playerBox = player.GetBoundingBox();
         Point playerTile = player.TilePoint;
@@ -814,6 +825,8 @@ internal sealed class Survival(ToolControls controls)
         Threat? closest = null;
         Weapon? closestWeapon = null;
         float closestDistance = float.PositiveInfinity;
+        int closestPriority = 0;
+        int pursuitPriority = prioritizeSpecialSlimes && focus is not null ? FloorCombat.SpecialSlimePriority(focus) : 0;
         foreach (NPC npc in location.characters)
         {
             if (npc is not Monster { Health: > 0, IsMonster: true, IsInvisible: false } monster
@@ -825,7 +838,8 @@ internal sealed class Survival(ToolControls controls)
             bool contact = dangerous && monster.OverlapsFarmerForDamage(player);
             bool blocksRoute = routeStep is Rectangle step && step.Intersects(monsterBox) && !playerBox.Intersects(monsterBox)
                 && !monster.isGlider.Value && !monster.farmerPassesThrough;
-            if (!contact && !blocksRoute && !dangerous)
+            int priority = monster == focus ? int.MaxValue : prioritizeSpecialSlimes ? FloorCombat.SpecialSlimePriority(monster) : 0;
+            if (!contact && !blocksRoute && (priority < pursuitPriority || !dangerous && priority == 0))
                 continue;
 
             bool needsBugKiller = RequiresBugKiller(monster);
@@ -887,16 +901,18 @@ internal sealed class Survival(ToolControls controls)
                 continue;
 
             float distance = Vector2.DistanceSquared(Utility.PointToVector2(playerBox.Center), Utility.PointToVector2(monsterBox.Center));
-            if (monster == huntedLurk)
+            if (monster == focus)
                 distance = -1;
             // Keep a real obstruction in view, but let targets we can attack take priority.
             if (closest is not { } best || (threat.Facing.HasValue != best.Facing.HasValue
                 ? threat.Facing.HasValue
-                : kind < best.Kind || (kind == best.Kind && distance < closestDistance)))
+                : kind < best.Kind || (kind == best.Kind && (priority > closestPriority
+                    || priority == closestPriority && distance < closestDistance))))
             {
                 closest = threat;
                 closestWeapon = weapon;
                 closestDistance = distance;
+                closestPriority = priority;
             }
         }
 

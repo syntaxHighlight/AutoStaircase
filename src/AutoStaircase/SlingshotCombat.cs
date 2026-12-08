@@ -44,9 +44,9 @@ internal sealed class SlingshotCombat(ToolControls controls)
         return !Game1.isTimePaused && ObserveShot(location) && Game1.ticks >= nextShotTick;
     }
 
-    internal bool TryShoot(GameLocation location, Farmer farmer, Slingshot tool, int slot, LavaLurk? huntedLurk)
+    internal bool TryShoot(GameLocation location, Farmer farmer, Slingshot tool, int slot, bool prioritizeSpecialSlimes, Monster? focus)
     {
-        if (FindAim(location, farmer, tool, huntedLurk) is not { } aim)
+        if (FindAim(location, farmer, tool, prioritizeSpecialSlimes, focus) is not { } aim)
             return false;
 
         using var selection = controls.TrySelect(farmer, slot, tool);
@@ -89,14 +89,14 @@ internal sealed class SlingshotCombat(ToolControls controls)
         : farmer.Items.OfType<Slingshot>().FirstOrDefault(tool => IsLoaded(tool)
             && weapons.Any(id => ModConfig.ItemMatches(id, tool.QualifiedItemId)));
 
-    internal static bool CanAimFrom(GameLocation location, Farmer farmer, Slingshot tool, LavaLurk lurk, Point offset)
+    internal static bool CanAimFrom(GameLocation location, Farmer farmer, Slingshot tool, Monster monster, Point offset)
     {
         Vector2 origin = tool.GetShootOrigin(farmer) + offset.ToVector2();
-        return AimAt(location, farmer, tool, lurk, origin, lurk.GetBoundingBox(),
+        return AimAt(location, farmer, tool, monster, origin, monster.GetBoundingBox(),
             1f + farmer.buffs.WeaponSpeedMultiplier) is not null;
     }
 
-    private Aim? FindAim(GameLocation location, Farmer farmer, Slingshot tool, LavaLurk? huntedLurk)
+    private Aim? FindAim(GameLocation location, Farmer farmer, Slingshot tool, bool prioritizeSpecialSlimes, Monster? focus)
     {
         Vector2 origin = tool.GetShootOrigin(farmer);
         float speedMultiplier = 1f + farmer.buffs.WeaponSpeedMultiplier;
@@ -105,10 +105,11 @@ internal sealed class SlingshotCombat(ToolControls controls)
 
         float distanceLimit = MaxTargetDistance * MaxTargetDistance;
         Aim? best = null;
+        int bestPriority = 0;
 
         foreach (NPC npc in location.characters)
         {
-            if (npc is not Monster { Health: > 0, IsMonster: true, IsInvisible: false, DamageToFarmer: > 0 } monster
+            if (npc is not Monster { Health: > 0, IsMonster: true, IsInvisible: false } monster
                 || (monster is Bug bug && bug.isArmoredBug.Value)
                 || Survival.HasClosedShell(monster)
                 || (monster is Mummy mummy && mummy.reviveTimer.Value > 0)
@@ -117,16 +118,20 @@ internal sealed class SlingshotCombat(ToolControls controls)
                 continue;
 
             Rectangle box = monster.GetBoundingBox();
+            int priority = prioritizeSpecialSlimes ? FloorCombat.SpecialSlimePriority(monster) : 0;
+            if (monster.DamageToFarmer <= 0 && priority == 0 && monster != focus)
+                continue;
             float distanceSquared = Vector2.DistanceSquared(origin, box.Center.ToVector2());
-            if ((monster != huntedLurk && distanceSquared >= distanceLimit)
+            if ((monster != focus && (priority < bestPriority || priority == bestPriority && distanceSquared >= distanceLimit))
                 || AimAt(location, farmer, tool, monster, origin, box, speedMultiplier) is not { } aim)
                 continue;
 
-            if (monster == huntedLurk)
+            if (monster == focus)
                 return aim;
 
             best = aim;
             distanceLimit = distanceSquared;
+            bestPriority = priority;
         }
 
         return best;

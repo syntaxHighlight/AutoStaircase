@@ -1,16 +1,53 @@
 using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewValley;
+using StardewValley.Enchantments;
 using StardewValley.Locations;
+using StardewValley.Monsters;
 using StardewValley.Tools;
 
 namespace AutoStaircase;
 
 internal static class VolcanoTraversal
 {
-    internal enum ActionKind { Exit, GateSwitch, CoolLava, RefillWater, BreakRock }
+    internal enum ActionKind { Exit, GateSwitch, CoolLava, RefillWater, BreakRock, ClearMonster }
 
-    internal sealed record Action(ActionKind Kind, Point Stand, Point Tile, string? Destination = null, DwarfGate? Gate = null);
+    internal sealed record Action(ActionKind Kind, Point Stand, Point Tile, string? Destination = null, DwarfGate? Gate = null,
+        int WaterPower = 0);
+
+    internal sealed class WateringCharge(ToolControls.Selection selection, int power)
+    {
+        private const int ChargeMilliseconds = 600;
+        private double elapsed;
+
+        internal bool Hold()
+        {
+            Farmer farmer = selection.Farmer;
+            if (!selection.OwnsSelection || !farmer.UsingTool || !farmer.canReleaseTool)
+                return false;
+            if (!Game1.shouldTimePass() || Stairs.IsInputLocked(farmer))
+                return true;
+
+            elapsed += Game1.currentGameTime.ElapsedGameTime.TotalMilliseconds;
+            if (elapsed < ChargeMilliseconds * selection.Tool.AnimationSpeedModifier)
+                return true;
+
+            elapsed = 0;
+            farmer.toolPowerIncrease();
+            if (farmer.toolPower.Value < power)
+                return true;
+
+            farmer.EndUsingTool();
+            return false;
+        }
+
+        internal void Cancel()
+        {
+            if (selection.OwnsSelection && selection.Farmer.UsingTool && selection.Farmer.canReleaseTool)
+                selection.Farmer.completelyStopAnimatingOrDoingAction();
+            selection.Dispose();
+        }
+    }
 
     private enum Cell { Wall, Open, Lava, Rock, Gate }
 
@@ -22,27 +59,26 @@ internal static class VolcanoTraversal
     };
 
     internal static Action? Plan(VolcanoDungeon dungeon, Farmer farmer, RouteMap routes,
-        Func<Point, bool>? rejectStand = null, bool allowRock = true)
+        Func<Point, bool> rejectStand, bool allowRock, bool allowCombat, Func<Action, bool> rejectAction)
     {
         if (ForwardDestination(dungeon) is not string destination)
             return null;
 
         var exits = new Dictionary<Point, Action>();
-        var warpTiles = new HashSet<Point>();
         foreach (Warp warp in dungeon.warps)
         {
             if (warp.npcOnly.Value)
                 continue;
 
             var tile = new Point(warp.X, warp.Y);
-            warpTiles.Add(tile);
             if (warp.TargetName == destination)
             {
                 // The generated stairs approach the warp from the south. Arm the expected
                 // destination while still outside the warp, before pressing forward.
                 Point stand = tile + new Point(0, 1);
-                if (rejectStand?.Invoke(stand) != true)
-                    exits.TryAdd(stand, new Action(ActionKind.Exit, stand, tile, destination));
+                var exit = new Action(ActionKind.Exit, stand, tile, destination);
+                if (!rejectStand(stand) && !rejectAction(exit))
+                    exits.TryAdd(stand, exit);
             }
         }
         if (exits.Count == 0)
@@ -51,13 +87,21 @@ internal static class VolcanoTraversal
         if (Closest(exits.Values) is { } direct)
             return direct;
 
-        var search = new Search(dungeon, farmer, routes, warpTiles, rejectStand, allowRock);
-        return search.FirstAction(exits.Keys.ToHashSet(), gatesAllowed: true);
+        return PlanObstruction(dungeon, farmer, routes, exits.Keys.ToHashSet(), rejectStand, allowRock, allowCombat, rejectAction);
 
         Action? Closest(IEnumerable<Action> actions) => actions
             .Where(action => routes.Distance(action.Stand).HasValue)
             .MinBy(action => routes.Distance(action.Stand));
     }
+
+    internal static Action? PlanObstruction(VolcanoDungeon dungeon, Farmer farmer, RouteMap routes,
+        HashSet<Point> goals, Func<Point, bool> rejectStand, bool allowRock, bool allowCombat, Func<Action, bool> rejectAction) =>
+        new Search(dungeon, farmer, routes, rejectStand, allowRock, allowCombat, rejectAction).Plan(goals);
+
+    internal static Action? PlanShortCoolingRoute(VolcanoDungeon dungeon, Farmer farmer, RouteMap routes,
+        HashSet<Point> goals, Func<Point, bool> rejectStand, Func<Action, bool> rejectAction) =>
+        new Search(dungeon, farmer, routes, rejectStand, allowRock: false, allowCombat: false, rejectAction)
+            .PlanCooling(goals, lavaLimit: 3);
 
     internal static bool IsComplete(VolcanoDungeon dungeon, Farmer farmer, Action action) => action.Kind switch
     {
@@ -67,11 +111,38 @@ internal static class VolcanoTraversal
         ActionKind.CoolLava => dungeon.IsCooledLava(action.Tile.X, action.Tile.Y),
         ActionKind.RefillWater => FindCan(farmer, refill: false) is not null,
         ActionKind.BreakRock => !dungeon.Objects.TryGetValue(action.Tile.ToVector2(), out var stone) || !stone.IsBreakableStone(),
+        ActionKind.ClearMonster => !Navigation.RouteObstacles(dungeon, farmer, CanFight)
+            .Any(box => MonsterBlocks(box, farmer, action.Stand, action.Tile)),
         _ => false
     };
 
-    internal static bool TryWater(VolcanoDungeon dungeon, Farmer farmer, ToolControls tools, Action action)
+    internal static void PressSwitch(VolcanoDungeon dungeon, Farmer farmer, Action action)
     {
+        Point tile = action.Tile;
+        if (farmer.TilePoint == tile && action.Gate!.localSwitches.TryGetValue(tile, out bool pressed) && !pressed
+            && dungeon.doesTileHaveProperty(tile.X, tile.Y, "TouchAction", "Back") == "DwarfSwitch")
+        {
+            // Vanilla's last-touch marker can already be on this tile when a run starts.
+            dungeon.performTouchAction("DwarfSwitch", tile.ToVector2());
+        }
+    }
+
+    private static bool CanFight(NPC npc) =>
+        npc is Monster { Health: > 0, IsMonster: true } monster && FloorCombat.CanDamageNow(monster);
+
+    private static bool MonsterBlocks(Rectangle obstacle, Farmer farmer, Point from, Point to)
+    {
+        Rectangle destination = farmer.GetBoundingBox();
+        destination.Offset(Navigation.TileCenter(to) - farmer.StandingPixel);
+        Rectangle midpoint = destination;
+        midpoint.Offset((from - to) * new Point(Game1.tileSize / 2));
+        return obstacle.Intersects(Rectangle.Union(midpoint, destination));
+    }
+
+    internal static bool TryWater(VolcanoDungeon dungeon, Farmer farmer, ToolControls tools, Action action,
+        out WateringCharge? charge)
+    {
+        charge = null;
         bool refill = action.Kind == ActionKind.RefillWater;
         if ((!refill && action.Kind != ActionKind.CoolLava) || !farmer.IsLocalPlayer
             || !ReferenceEquals(dungeon, farmer.currentLocation) || !Context.CanPlayerMove
@@ -79,7 +150,7 @@ internal static class VolcanoTraversal
             || !Navigation.IsCentered(farmer.StandingPixel, action.Stand)
             || !Utility.tileWithinRadiusOfPlayer(action.Tile.X, action.Tile.Y, 1, farmer)
             || (refill ? !dungeon.CanRefillWateringCanOnTile(action.Tile.X, action.Tile.Y) : !IsUncooledLava(dungeon, action.Tile))
-            || FindCan(farmer, refill) is not { } choice)
+            || FindCan(farmer, refill, action.WaterPower) is not { } choice)
             return false;
 
         int direction = Array.IndexOf(Navigation.Directions, action.Tile - action.Stand);
@@ -89,21 +160,24 @@ internal static class VolcanoTraversal
         farmer.faceDirection(direction);
         selected.PrepareUse(Navigation.TileCenter(action.Tile).ToVector2());
         selected.BeginUse();
-        // Upgraded cans otherwise wait for a human to release a charged use.
-        if (farmer.canReleaseTool)
+        if (action.WaterPower > 0)
+            charge = new WateringCharge(selected, action.WaterPower);
+        else if (farmer.canReleaseTool)
             farmer.EndUsingTool();
         return true;
     }
 
-    private static (int Slot, WateringCan Can)? FindCan(Farmer farmer, bool refill)
+    private static (int Slot, WateringCan Can)? FindCan(Farmer farmer, bool refill, int power = 0)
     {
         for (int slot = 0; slot < Math.Min(farmer.MaxItems, farmer.Items.Count); slot++)
         {
-            if (farmer.Items[slot] is not WateringCan can
-                || (!can.isEfficient.Value && farmer.Stamina <= Math.Max(0, 2 - farmer.FarmingLevel * 0.1f)))
+            if (farmer.Items[slot] is not WateringCan { InstantUse: false } can
+                || (!can.isEfficient.Value && farmer.Stamina <= Math.Max(0, 2 * (power + 1) - farmer.FarmingLevel * 0.1f)))
                 continue;
             if (refill ? !can.IsBottomless && can.WaterLeft < can.waterCanMax
-                : can.WaterLeft > 0)
+                : (can.IsBottomless || can.WaterLeft > power)
+                    && (power == 0 || farmer.Stamina >= 1
+                        && power <= can.UpgradeLevel + (can.hasEnchantmentOfType<ReachingToolEnchantment>() ? 1 : 0)))
                 return (slot, can);
         }
 
@@ -117,67 +191,129 @@ internal static class VolcanoTraversal
 
     private sealed class Search
     {
+        private readonly record struct Step((int Lava, int Cost) Cost, Point? Previous);
+
         private readonly VolcanoDungeon dungeon;
-        private readonly Farmer farmer;
         private readonly RouteMap routes;
         private readonly HashSet<Point> warpTiles;
-        private readonly Func<Point, bool>? rejectStand;
+        private readonly Func<Point, bool> rejectStand;
+        private readonly Func<Action, bool> rejectAction;
         private readonly Dictionary<Point, DwarfGate> gates = [];
         private readonly Dictionary<Point, Cell> cells = [];
-        private readonly Dictionary<DwarfGate, Action?> gateActions = [];
-        private readonly Rectangle body;
-        private readonly Point standing;
+        private readonly Dictionary<DwarfGate, Action> gateActions = [];
+        private readonly HashSet<DwarfGate> openingGates = [];
+        private readonly Navigation.LocationCollision collision;
+        private readonly Navigation.LocationCollision monsters;
         private readonly bool canBreak;
         private readonly bool hasWater;
+        private readonly int maxWaterPower;
         private readonly Action? refill;
 
-        internal Search(VolcanoDungeon dungeon, Farmer farmer, RouteMap routes, HashSet<Point> warpTiles,
-            Func<Point, bool>? rejectStand, bool allowRock)
+        internal Search(VolcanoDungeon dungeon, Farmer farmer, RouteMap routes,
+            Func<Point, bool> rejectStand, bool allowRock, bool allowCombat, Func<Action, bool> rejectAction)
         {
             this.dungeon = dungeon;
-            this.farmer = farmer;
             this.routes = routes;
-            this.warpTiles = warpTiles;
+            warpTiles = dungeon.warps.Where(warp => !warp.npcOnly.Value)
+                .Select(warp => new Point(warp.X, warp.Y)).ToHashSet();
             this.rejectStand = rejectStand;
+            this.rejectAction = rejectAction;
             foreach (DwarfGate gate in dungeon.dwarfGates)
             {
-                if (!gate.localOpened)
-                    gates[gate.tilePosition.Value + new Point(0, 1)] = gate;
+                if (gate.localOpened)
+                    continue;
+
+                gates[gate.tilePosition.Value + new Point(0, 1)] = gate;
+                if (gate.switches.Pairs.All(pair => pair.Value))
+                    openingGates.Add(gate);
             }
-            body = farmer.GetBoundingBox();
-            standing = farmer.StandingPixel;
-            canBreak = allowRock && farmer.Stamina > 2 && PickaxeSwing.AvailableTool(farmer) is not null;
+            collision = new Navigation.LocationCollision(dungeon, farmer,
+                Navigation.RouteObstacles(dungeon, farmer, npc => !allowCombat || !CanFight(npc)).ToArray());
+            monsters = new Navigation.LocationCollision(dungeon, farmer,
+                allowCombat ? Navigation.RouteObstacles(dungeon, farmer, CanFight).ToArray() : []);
+            canBreak = allowRock && farmer.Stamina > 2 && ToolSwing.AvailablePickaxe(farmer) is not null;
             hasWater = FindCan(farmer, refill: false) is not null;
-            if (!hasWater && FindCan(farmer, refill: true) is not null)
+            if (hasWater)
+            {
+                for (int power = 5; power > 0; power--)
+                {
+                    if (FindCan(farmer, refill: false, power) is not null)
+                    {
+                        maxWaterPower = power;
+                        break;
+                    }
+                }
+            }
+            else if (FindCan(farmer, refill: true) is not null)
                 refill = FindRefill();
         }
 
-        internal Action? FirstAction(HashSet<Point> goals, bool gatesAllowed)
+        internal Action? Plan(HashSet<Point> goals)
         {
-            var queue = new PriorityQueue<(Point Tile, Action? First), int>();
-            var costs = new Dictionary<Point, int>();
+            // Each pass makes more gates available. A switch can depend on an earlier gate,
+            // but the approach to its switch cannot go through its own still-closed gate.
+            bool discovered;
+            do
+            {
+                discovered = false;
+                foreach (DwarfGate gate in gates.Values)
+                {
+                    if (openingGates.Contains(gate) || gateActions.ContainsKey(gate) || OpenGate(gate) is not { } action)
+                        continue;
+                    gateActions.Add(gate, action);
+                    discovered = true;
+                }
+            } while (discovered);
+
+            return FirstAction(goals);
+        }
+
+        internal Action? PlanCooling(HashSet<Point> goals, int lavaLimit) =>
+            hasWater ? FirstAction(goals, lavaLimit) : null;
+
+        private Action? FirstAction(HashSet<Point> goals, int? lavaLimit = null)
+        {
+            var queue = new PriorityQueue<(Point Tile, Action? First), (int Lava, int Cost)>();
+            var costs = new Dictionary<Point, Step>();
             foreach (Point stand in routes.Tiles)
             {
-                if (warpTiles.Contains(stand) || rejectStand?.Invoke(stand) == true)
+                if (warpTiles.Contains(stand) || rejectStand(stand))
                     continue;
 
                 int distance = routes.Distance(stand)!.Value;
-                queue.Enqueue((stand, null), distance);
-                costs.Add(stand, distance);
+                var startCost = (0, distance);
+                queue.Enqueue((stand, null), startCost);
+                costs.Add(stand, new Step(startCost, null));
             }
 
-            while (queue.TryDequeue(out var current, out int cost))
+            while (queue.TryDequeue(out var current, out var cost))
             {
-                if (costs[current.Tile] != cost)
+                if (costs[current.Tile].Cost != cost)
                     continue;
                 if (goals.Contains(current.Tile) && current.First is { } action)
-                    return action;
+                    return action.Kind == ActionKind.CoolLava && maxWaterPower > 0
+                        ? ChargeForRoute(action, current.Tile, costs) : action;
 
                 foreach (Point step in Navigation.Directions)
                 {
                     Point neighbor = current.Tile + step;
                     Cell kind = KindAt(neighbor);
-                    if (kind == Cell.Wall || (!gatesAllowed && kind == Cell.Gate))
+                    if (kind == Cell.Wall || lavaLimit.HasValue && kind == Cell.Gate)
+                        continue;
+                    int lava = cost.Lava;
+                    if (lavaLimit is int limit && kind == Cell.Lava && ++lava > limit)
+                        continue;
+
+                    Point midpoint = Navigation.EdgeMidpoint(Navigation.TileCenter(current.Tile), step);
+                    Cell previous = KindAt(current.Tile);
+                    if (previous == Cell.Open && kind == Cell.Open
+                        ? collision.CollidesAt(midpoint) : collision.CharacterBlocksAt(midpoint))
+                        continue;
+
+                    bool blockedByMonster = monsters.CharacterBlocksAt(midpoint)
+                        || monsters.CharacterBlocksAt(Navigation.TileCenter(neighbor));
+                    Action? gateAction = kind == Cell.Gate ? GateAction(current.Tile, neighbor) : null;
+                    if (kind == Cell.Gate && gateAction is null)
                         continue;
 
                     var first = current.First;
@@ -189,22 +325,21 @@ internal static class VolcanoTraversal
                             Cell.Lava when hasWater => new Action(ActionKind.CoolLava, current.Tile, neighbor),
                             Cell.Lava => refill,
                             Cell.Rock => new Action(ActionKind.BreakRock, current.Tile, neighbor),
-                            Cell.Gate => OpenGate(gates[neighbor]),
+                            Cell.Gate => gateAction,
+                            Cell.Open when blockedByMonster => new Action(ActionKind.ClearMonster, current.Tile, neighbor),
                             _ => null
                         };
-                        if (first is null)
+                        if (first is null || rejectAction(first))
                             continue;
                     }
-                    else if (kind == Cell.Gate && OpenGate(gates[neighbor]) is null)
-                        continue;
 
                     // Estimate future work only. Movement starts with a confirmed real edge,
                     // and the dungeon is rescanned once the obstacle change is confirmed.
-                    int next = cost + (kind == Cell.Open ? 1 : 9);
-                    if (costs.TryGetValue(neighbor, out int old) && old <= next)
+                    var next = (lava, cost.Cost + (kind == Cell.Open ? 1 : 9) + (blockedByMonster ? 12 : 0));
+                    if (costs.TryGetValue(neighbor, out var old) && old.Cost.CompareTo(next) <= 0)
                         continue;
 
-                    costs[neighbor] = next;
+                    costs[neighbor] = new Step(next, current.Tile);
                     queue.Enqueue((neighbor, first), next);
                 }
             }
@@ -212,19 +347,84 @@ internal static class VolcanoTraversal
             return null;
         }
 
+        private Action ChargeForRoute(Action action, Point goal, Dictionary<Point, Step> costs)
+        {
+            var lava = new List<Point>();
+            for (Point? tile = goal; tile is Point step; tile = costs[step].Previous)
+            {
+                if (KindAt(step) == Cell.Lava)
+                    lava.Add(step);
+            }
+            // An action obtained from a gate already has a charge for the route to its switch.
+            if (!lava.Contains(action.Tile))
+                return action;
+
+            int bestPower = action.WaterPower;
+            int bestCoverage = lava.Count(tile => Covers(action, tile, bestPower));
+            for (int power = bestPower + 1; power <= maxWaterPower; power++)
+            {
+                int coverage = lava.Count(tile => Covers(action, tile, power));
+                if (coverage > bestCoverage)
+                {
+                    bestPower = power;
+                    bestCoverage = coverage;
+                }
+            }
+            return action with { WaterPower = bestPower };
+        }
+
+        private static bool Covers(Action action, Point tile, int power)
+        {
+            // Native Tool.tilesAffected starts at the selected tile in front of the farmer.
+            (int length, int halfWidth) = power switch
+            {
+                0 => (1, 0),
+                1 => (3, 0),
+                2 => (5, 0),
+                3 => (3, 1),
+                4 => (6, 1),
+                _ => (5, 2)
+            };
+            Point direction = action.Tile - action.Stand;
+            Point offset = tile - action.Tile;
+            int depth = direction.X * offset.X + direction.Y * offset.Y;
+            int width = Math.Abs(direction.X * offset.Y - direction.Y * offset.X);
+            return depth >= 0 && depth < length && width <= halfWidth;
+        }
+
+        private Action? GateAction(Point from, Point tile)
+        {
+            DwarfGate gate = gates[tile];
+            if (!openingGates.Contains(gate))
+                return gateActions.GetValueOrDefault(gate);
+
+            var action = new Action(ActionKind.GateSwitch, from, tile, Gate: gate);
+            return rejectAction(action) ? null : action;
+        }
+
         private Action? OpenGate(DwarfGate gate)
         {
-            if (gateActions.TryGetValue(gate, out Action? cached))
-                return cached;
+            Action? best = null;
+            int bestCost = int.MaxValue;
+            foreach (var (tile, pressed) in gate.switches.Pairs)
+            {
+                if (pressed)
+                    continue;
+                if (rejectStand(tile))
+                    return null;
+                bool reachable = CanStand(tile);
+                Action? action = reachable ? new Action(ActionKind.GateSwitch, tile, tile, Gate: gate) : FirstAction([tile]);
+                if (action is null || reachable && rejectAction(action))
+                    return null;
 
-            var targets = gate.switches.Pairs.Where(pair => !pair.Value && rejectStand?.Invoke(pair.Key) != true)
-                .Select(pair => pair.Key).ToHashSet();
-            Point? nearest = targets.Where(CanStand)
-                .OrderBy(tile => routes.Distance(tile)).Select(tile => (Point?)tile).FirstOrDefault();
-            Action? action = nearest is Point button ? new Action(ActionKind.GateSwitch, button, button, Gate: gate)
-                : targets.Count == 0 ? null : FirstAction(targets, gatesAllowed: false);
-            gateActions.Add(gate, action);
-            return action;
+                int cost = routes.Distance(action.Stand)!.Value + (reachable ? 0 : 9);
+                if (cost < bestCost)
+                {
+                    best = action;
+                    bestCost = cost;
+                }
+            }
+            return best;
         }
 
         private Action? FindRefill()
@@ -234,15 +434,18 @@ internal static class VolcanoTraversal
                 foreach (Point direction in Navigation.Directions)
                 {
                     Point target = stand + direction;
-                    if (dungeon.CanRefillWateringCanOnTile(target.X, target.Y))
-                        return new Action(ActionKind.RefillWater, stand, target);
+                    if (!dungeon.CanRefillWateringCanOnTile(target.X, target.Y))
+                        continue;
+                    var action = new Action(ActionKind.RefillWater, stand, target);
+                    if (!rejectAction(action))
+                        return action;
                 }
             }
 
             return null;
         }
 
-        private bool CanStand(Point tile) => routes.Distance(tile).HasValue && !warpTiles.Contains(tile) && rejectStand?.Invoke(tile) != true;
+        private bool CanStand(Point tile) => routes.Distance(tile).HasValue && !warpTiles.Contains(tile) && !rejectStand(tile);
 
         private Cell KindAt(Point tile)
         {
@@ -250,28 +453,23 @@ internal static class VolcanoTraversal
                 return known;
 
             Cell kind = Cell.Wall;
-            var back = dungeon.Map.GetLayer("Back");
-            if (!warpTiles.Contains(tile) && tile.X >= 0 && tile.Y >= 0 && tile.X < back.LayerWidth && tile.Y < back.LayerHeight
-                && back.Tiles[tile.X, tile.Y] is not null)
+            if (!warpTiles.Contains(tile) && collision.HasFloor(tile))
             {
                 if (gates.ContainsKey(tile))
-                    kind = Cell.Gate;
+                {
+                    if (!collision.HasPersistentBlock(tile))
+                        kind = Cell.Gate;
+                }
                 else if (dungeon.isWaterTile(tile.X, tile.Y) && !dungeon.IsCooledLava(tile.X, tile.Y))
                 {
-                    if ((hasWater || refill is not null) && IsUncooledLava(dungeon, tile))
+                    if ((hasWater || refill is not null) && IsUncooledLava(dungeon, tile) && !collision.HasPersistentBlock(tile))
                         kind = Cell.Lava;
                 }
                 else
                 {
-                    Vector2 vector = tile.ToVector2();
-                    Rectangle centered = body;
-                    centered.Offset(Navigation.TileCenter(tile) - standing);
-                    if (!dungeon.isCollidingPosition(centered, Game1.viewport, isFarmer: true, 0, glider: false,
-                        farmer, pathfinding: true, skipCollisionEffects: true))
+                    if (!collision.CollidesAt(Navigation.TileCenter(tile)))
                         kind = Cell.Open;
-                    else if (canBreak && dungeon.Objects.TryGetValue(vector, out var rock) && rock.IsBreakableStone()
-                        && !dungeon.IsTileBlockedBy(vector, CollisionMask.All & ~(CollisionMask.Objects | CollisionMask.Characters | CollisionMask.Farmers),
-                            CollisionMask.All))
+                    else if (canBreak && collision.CanCrossAfterBreakingRock(tile))
                         kind = Cell.Rock;
                 }
             }

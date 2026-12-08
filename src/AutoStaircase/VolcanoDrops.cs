@@ -5,6 +5,11 @@ namespace AutoStaircase;
 // VolcanoDungeon.breakStone adds a bat roll before the shared GameLocation.breakStone node drops.
 internal readonly record struct VolcanoDrops(MineStoneRolls Rolls, bool QiBeans = false)
 {
+    internal const string CinderShardId = "(O)848";
+    internal const string DragonToothId = "(O)852";
+
+    internal static bool IsCinderShardNode(string stoneId) => stoneId is "843" or "844";
+
     internal double ValueOf(string stoneId, Func<string, double> price)
     {
         double value = Rolls.NodeValue(stoneId, price).GetValueOrDefault();

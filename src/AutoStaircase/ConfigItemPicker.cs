@@ -28,10 +28,37 @@ internal sealed class ConfigItemPicker : IClickableMenu
     {
         internal LootCatalogScene Scene { get; } = scene;
         internal readonly Dictionary<ItemHandling, List<string>> Items = PolicyRoles.ToDictionary(role => role,
-            role => current.Where(entry => entry.Value == role).Select(entry => entry.Key).ToList());
+            role => current.Where(entry => MiningItemPolicy.Includes(entry.Value, role)).Select(entry => entry.Key).ToList());
 
-        internal void Apply() => apply(PolicyRoles.SelectMany(role => Items[role].Select(id => (id, role)))
-            .ToDictionary(entry => entry.id, entry => entry.role, StringComparer.Ordinal));
+        internal void Add(string id, ItemHandling role)
+        {
+            if (role == ItemHandling.Discard)
+            {
+                Items[ItemHandling.Target].Remove(id);
+                Items[ItemHandling.Priority].Remove(id);
+            }
+            else
+                Items[ItemHandling.Discard].Remove(id);
+            Items[role].Add(id);
+        }
+
+        internal bool CanAddInBulk(string id, ItemHandling role) => !Items[role].Contains(id)
+            && (role == ItemHandling.Discard
+                ? !Items[ItemHandling.Target].Contains(id) && !Items[ItemHandling.Priority].Contains(id)
+                : !Items[ItemHandling.Discard].Contains(id));
+
+        internal void Apply()
+        {
+            var changed = Items[ItemHandling.Target].ToDictionary(id => id, _ => ItemHandling.Target, StringComparer.Ordinal);
+            foreach (string id in Items[ItemHandling.Priority])
+            {
+                if (!changed.TryAdd(id, ItemHandling.Priority))
+                    changed[id] = ItemHandling.TargetAndPriority;
+            }
+            foreach (string id in Items[ItemHandling.Discard])
+                changed.Add(id, ItemHandling.Discard);
+            apply(changed);
+        }
     }
 
     private readonly string title;
@@ -136,7 +163,8 @@ internal sealed class ConfigItemPicker : IClickableMenu
             .ToArray();
         categories = [ConfigItemCategory.All, .. catalog.Select(entry => entry.Category).Distinct()];
         categoryTabs = categories.Length > 1 ? new CategoryTab[categories.Length] : [];
-        category = policy is not null && categoryTabs.Length > 0 ? categories[1] : ConfigItemCategory.All;
+        category = policy is { Scene: not LootCatalogScene.Volcano } && categoryTabs.Length > 0
+            ? categories[1] : ConfigItemCategory.All;
         matches = catalog;
         FilterResults();
         search = new TextBox(Game1.content.Load<Texture2D>("LooseSprites\\textBox"), null, Game1.smallFont, Game1.textColor)
@@ -329,8 +357,11 @@ internal sealed class ConfigItemPicker : IClickableMenu
             {
                 ItemHandling role = PolicyRoles[i];
                 Rectangle tab = RoleTab(i);
-                string label = Fit($"{RoleName(role)} ({policy.Items[role].Count})", tab.Width - 16);
+                string fullLabel = $"{RoleName(role)} ({policy.Items[role].Count})";
+                string label = Fit(fullLabel, tab.Width - 16);
                 DrawButton(batch, tab, label, selected: activeRole == role);
+                if (label != fullLabel && tab.Contains(mouse))
+                    hover = fullLabel;
             }
         }
         if (!fixedPrices)
@@ -519,22 +550,22 @@ internal sealed class ConfigItemPicker : IClickableMenu
         int selectedAnchor = focused >= 0 ? focused : SelectedStart;
         viewport = new Point(Game1.uiViewport.Width, Game1.uiViewport.Height);
         int width = Math.Min(896, viewport.X - 16);
-        int tabsSpace = policy is null ? 0 : PolicyTabsHeight;
+        int policySpace = policy is null ? 0 : PolicyTabsHeight;
         int priceSpacing = prices is not null ? 8 : 0;
         int categorySpace = LayoutCategoryTabs(width - 64);
-        int menuSpace = 302 + priceSpacing + tabsSpace + categorySpace;
+        int menuSpace = 302 + priceSpacing + policySpace + categorySpace;
         rows = fixedPrices ? 0 : Math.Clamp((viewport.Y - 16 - menuSpace) / SlotStep, 1, 6);
         int height = fixedPrices ? 279 : rows * SlotStep + menuSpace;
         panel = new Rectangle((viewport.X - width) / 2, (viewport.Y - height) / 2, width, height);
         columns = Math.Max(1, (width - 124) / SlotStep);
         selectedPage = Math.Min(selectedAnchor / columns, LastSelectedPage);
         int controlsX = panel.Right - 76;
-        searchBounds = new Rectangle(panel.X + 32, panel.Y + 184 + priceSpacing + tabsSpace, panel.Width - 64, 40);
+        searchBounds = new Rectangle(panel.X + 32, panel.Y + 184 + priceSpacing + policySpace, panel.Width - 64, 40);
         search.X = searchBounds.X;
         search.Y = searchBounds.Y;
         search.Width = searchBounds.Width;
         search.Height = searchBounds.Height;
-        selectedPrev = new Rectangle(controlsX, panel.Y + (fixedPrices ? 100 : 96 + tabsSpace), 44, SlotSize / 2);
+        selectedPrev = new Rectangle(controlsX, panel.Y + (fixedPrices ? 100 : 96 + policySpace), 44, SlotSize / 2);
         selectedNext = selectedPrev with { Y = selectedPrev.Bottom };
         selectedArea = new Rectangle(panel.X + 32, selectedPrev.Y - 30, panel.Width - 64, SlotSize + 30);
         resultPrev = new Rectangle(controlsX, searchBounds.Bottom + CategoryTabGap + categorySpace, 44, 28);
@@ -653,7 +684,7 @@ internal sealed class ConfigItemPicker : IClickableMenu
         {
             string id = entry.Data.QualifiedItemId;
             if (entry.Category == category && CanChoose(entry)
-                && (policy is null ? FindSelected(id) < 0 : !policy.Items.Values.Any(items => items.Contains(id))))
+                && (policy is null ? FindSelected(id) < 0 : policy.CanAddInBulk(id, activeRole)))
                 selected.Add(id);
         }
         if (selected.Count > firstAdded)
@@ -668,16 +699,11 @@ internal sealed class ConfigItemPicker : IClickableMenu
         int index = FindSelected(id);
         if (index < 0)
         {
-            if (policy is not null)
-            {
-                foreach (ItemHandling role in PolicyRoles)
-                {
-                    if (role != activeRole)
-                        policy.Items[role].Remove(id);
-                }
-            }
             index = selected.Count;
-            selected.Add(id);
+            if (policy is not null)
+                policy.Add(id, activeRole);
+            else
+                selected.Add(id);
             prices?.Add(id, null);
             Game1.playSound("coin");
         }
@@ -761,16 +787,9 @@ internal sealed class ConfigItemPicker : IClickableMenu
     {
         if (policy is not null)
         {
-            string roleLabel = translate("policy.normal");
-            foreach (ItemHandling role in PolicyRoles)
-            {
-                if (!policy.Items[role].Contains(id))
-                    continue;
-                roleLabel = RoleName(role);
-                break;
-            }
+            string roleLabels = string.Join(" · ", PolicyRoles.Where(role => policy.Items[role].Contains(id)).Select(RoleName));
             string label = data is null ? id : $"{data.DisplayName}\n{data.QualifiedItemId}";
-            return $"{label}\n{roleLabel}";
+            return $"{label}\n{(roleLabels.Length == 0 ? translate("policy.normal") : roleLabels)}";
         }
         if (prices is null)
             return data is null ? id : $"{data.DisplayName}\n{data.QualifiedItemId}";
