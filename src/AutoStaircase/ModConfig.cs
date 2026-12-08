@@ -203,6 +203,10 @@ public sealed class ModConfig
     public int HealBelowHealth { get; set; } = 40;
     public bool HealBeforeRiskyActions { get; set; } = true;
     public string[] HealingItemIds { get; set; } = ["(O)424", "(O)78", "(O)196", "(O)832"];
+    public bool ClearNauseaForHealing { get; set; } = true;
+    public bool ClearNauseaForBuffs { get; set; }
+    public bool ClearCurableDebuffs { get; set; }
+    public string[] DebuffRemedyItemIds { get; set; } = ["(O)829", "(O)903"];
     public string[] FoodBuffItemIds { get; set; } = ["(O)279", "(O)236", "(O)226", "(O)243"];
     public string[] DrinkBuffItemIds { get; set; } = ["(O)903", "(O)253"];
     public int BuffRefreshSeconds { get; set; } = 2;

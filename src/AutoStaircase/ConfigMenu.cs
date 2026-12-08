@@ -64,6 +64,14 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Items("drink-buff", "buff-items-tip", ConfigItemKind.BuffDrink, c => c.DrinkBuffItemIds, (c, v) => c.DrinkBuffItemIds = v);
         Number("buff-refresh", c => c.BuffRefreshSeconds, (c, v) => c.BuffRefreshSeconds = v, max: 600);
         Toggle("restore-buff", c => c.RestoreBuffAfterHealing, (c, v) => c.RestoreBuffAfterHealing = v);
+        Toggle("clear-nausea-for-healing", c => c.ClearNauseaForHealing, (c, v) => c.ClearNauseaForHealing = v,
+            "clear-nausea-for-healing-tip");
+        Toggle("clear-nausea-for-buffs", c => c.ClearNauseaForBuffs, (c, v) => c.ClearNauseaForBuffs = v,
+            "clear-nausea-for-buffs-tip");
+        Toggle("clear-curable-debuffs", c => c.ClearCurableDebuffs, (c, v) => c.ClearCurableDebuffs = v,
+            "clear-curable-debuffs-tip");
+        Items("debuff-remedies", "debuff-remedies-tip", ConfigItemKind.DebuffRemedy,
+            c => c.DebuffRemedyItemIds, (c, v) => c.DebuffRemedyItemIds = v);
 
         Section("loot");
         Toggle("auto-switch-mining-rings", c => c.AutoSwitchMiningRings, (c, v) => c.AutoSwitchMiningRings = v,
@@ -246,7 +254,8 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         if (config.SingleDescent is null || config.ContinuousDescent is null
             || config.ItemValues is null || config.BombCosts is null || config.BombMinimumNet is null
             || config.SkullCavernItems is null || config.MinesItems is null || config.VolcanoItems is null || config.HealingItemIds is null
-            || config.WeaponIds is null || config.FoodBuffItemIds is null || config.DrinkBuffItemIds is null)
+            || config.WeaponIds is null || config.FoodBuffItemIds is null || config.DrinkBuffItemIds is null
+            || config.DebuffRemedyItemIds is null)
             throw new InvalidDataException(translation.Get("validation.missing-values"));
 
         if (config.SkullCavernItems.Concat(config.MinesItems).Concat(config.VolcanoItems).Any(entry =>

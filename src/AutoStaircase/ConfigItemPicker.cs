@@ -10,7 +10,7 @@ using StardewValley.Menus;
 
 namespace AutoStaircase;
 
-internal enum ConfigItemKind { Loot, Healing, BuffFood, BuffDrink, Weapon }
+internal enum ConfigItemKind { Loot, Healing, BuffFood, BuffDrink, Weapon, DebuffRemedy }
 
 internal sealed class ConfigItemPicker : IClickableMenu
 {
@@ -516,6 +516,8 @@ internal sealed class ConfigItemPicker : IClickableMenu
 
         if (kind == ConfigItemKind.Healing)
             return ItemRegistry.Create(data.QualifiedItemId).healthRecoveredOnConsumption() > 0;
+        if (kind == ConfigItemKind.DebuffRemedy)
+            return ItemContextTagManager.GetBaseContextTags(data.QualifiedItemId).Contains(Survival.NauseaRemedyTag);
 
         bool drink = kind == ConfigItemKind.BuffDrink;
         return obj.IsDrink == drink && obj.Buffs is { Count: > 0 }
