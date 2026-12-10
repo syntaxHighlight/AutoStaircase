@@ -32,10 +32,10 @@ internal static class InventoryCleanup
         foreach (string id in policy.DiscardOrder)
         {
             if (incomingItemIds.Contains(id) || Mining.BlastItemIds.Contains(id)
-                || config.HealingItemIds.Concat(config.FoodBuffItemIds).Concat(config.DrinkBuffItemIds)
-                    .Any(preferred => ModConfig.ItemMatches(preferred, id)))
+                || IsProtectedByConfig(config, id))
                 continue;
 
+            StardewObject? best = null;
             for (int slot = farmer.MaxItems - 1; slot >= 0; slot--)
             {
                 if (farmer.Items[slot] is not StardewObject item || item.GetType() != typeof(StardewObject)
@@ -43,10 +43,37 @@ internal static class InventoryCleanup
                     || farmer.specialItems.Contains(item.ItemId))
                     continue;
 
-                return item;
+                if (best is null
+                    || item.Quality < best.Quality
+                    || (item.Quality == best.Quality && item.Stack < best.Stack))
+                {
+                    best = item;
+                    if (best.Quality == 0 && best.Stack <= 1)
+                        break;
+                }
             }
+
+            if (best is not null)
+                return best;
         }
 
         return null;
+    }
+
+    private static bool IsProtectedByConfig(ModConfig config, string id) =>
+        MatchesAny(config.HealingItemIds, id)
+        || MatchesAny(config.FoodBuffItemIds, id)
+        || MatchesAny(config.DrinkBuffItemIds, id)
+        || MatchesAny(config.DebuffRemedyItemIds, id);
+
+    private static bool MatchesAny(string[] configuredIds, string qualifiedId)
+    {
+        for (int i = 0; i < configuredIds.Length; i++)
+        {
+            if (ModConfig.ItemMatches(configuredIds[i], qualifiedId))
+                return true;
+        }
+
+        return false;
     }
 }

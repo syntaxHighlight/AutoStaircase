@@ -18,8 +18,9 @@ internal sealed class AutomaticInventory
 
     internal bool TryPausePickup(Farmer farmer, InventoryPauseReason reason)
     {
-        if (!Context.CanPlayerMove || Game1.isWarping || Game1.locationRequest is not null || Game1.fadeToBlack
+        if (Context.IsMultiplayer || !Context.CanPlayerMove || Game1.isWarping || Game1.locationRequest is not null || Game1.fadeToBlack
             || Game1.currentMinigame is not null || Game1.messagePause || Game1.pauseTime > 0f
+            || Game1.overlayMenu is not null || Game1.textEntry is not null
             || Stairs.IsInputLocked(farmer) || Game1.newDay || Game1.timeOfDay >= 2600
             || farmer.passedOut || farmer.health <= 0 || farmer.UsingTool || farmer.isEating
             || farmer.FarmerSprite.PauseForSingleAnimation)
@@ -30,7 +31,7 @@ internal sealed class AutomaticInventory
 
     internal void BufferStaircaseFade(Farmer farmer)
     {
-        if (Game1.fadeToBlack && CanBufferFade(farmer))
+        if (!Context.IsMultiplayer && Game1.fadeToBlack && CanBufferFade(farmer))
             TryOpen(InventoryPauseReason.StaircaseFade);
     }
 
@@ -75,7 +76,7 @@ internal sealed class AutomaticInventory
         return true;
     }
 
-    private static bool CanBufferFade(Farmer farmer) => !Game1.isWarping && Game1.locationRequest is null
+    private static bool CanBufferFade(Farmer farmer) => !Context.IsMultiplayer && !Game1.isWarping && Game1.locationRequest is null
         && Game1.pauseTime <= 0f && !Game1.eventUp && !Game1.messagePause && !Game1.dialogueUp
         && Game1.overlayMenu is null && Game1.textEntry is null && Game1.currentMinigame is null
         && !Game1.newDay && !farmer.passedOut && Game1.timeOfDay < 2600;

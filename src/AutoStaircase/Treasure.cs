@@ -59,11 +59,13 @@ internal static class Treasure
             return TreasureOpenResult.Unavailable;
 
         // Each native mine reward chest holds one stack, even on floors with several chests.
-        Item item = chest.Items[0];
+        Item? item = FirstItem(chest);
+        if (item is null)
+            return TreasureOpenResult.Unavailable;
         if (!dropsContents && !CanFit(farmer, item))
             return TreasureOpenResult.InventoryFull;
 
-        TreasureReceipt expected = dropsContents ? new TreasureReceipt([], DroppedItems: chest.Items.ToArray())
+        TreasureReceipt expected = dropsContents ? new TreasureReceipt([], DroppedItems: CollectItems(chest))
             : item.QualifiedItemId == "(O)434" ? StardropReceipt(farmer)
             : new TreasureReceipt([GetReceiptText(item, item.Stack)]);
         if (!chest.checkForAction(farmer))
@@ -78,11 +80,69 @@ internal static class Treasure
     internal static bool TryDismissReceipt(TreasureReceipt receipt)
     {
         if (Game1.eventUp || Game1.activeClickableMenu is not DialogueBox dialogue
-            || dialogue.dialogues.Count != 1 || !receipt.Messages.Contains(dialogue.dialogues[0], StringComparer.Ordinal))
+            || dialogue.dialogues.Count == 0 || !MatchesReceipt(dialogue.dialogues, receipt.Messages))
             return false;
 
         dialogue.closeDialogue();
         return true;
+    }
+
+    private static bool MatchesReceipt(IReadOnlyList<string> pages, string[] messages)
+    {
+        for (int i = 0; i < messages.Length; i++)
+        {
+            string expected = messages[i];
+            if (pages.Count == 1 && string.Equals(pages[0], expected, StringComparison.Ordinal))
+                return true;
+            if (MatchesSplitPages(pages, expected, '#') || MatchesSplitPages(pages, expected, '^'))
+                return true;
+            if (pages.Count > 1 && string.Equals(string.Concat(pages), expected, StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesSplitPages(IReadOnlyList<string> pages, string expected, char separator)
+    {
+        if (!expected.Contains(separator))
+            return false;
+
+        string[] expectedPages = expected.Split(separator);
+        if (pages.Count > expectedPages.Length)
+            return false;
+
+        int offset = expectedPages.Length - pages.Count;
+        for (int i = 0; i < pages.Count; i++)
+        {
+            if (!string.Equals(pages[i], expectedPages[offset + i], StringComparison.Ordinal))
+                return false;
+        }
+
+        return true;
+    }
+
+    internal static Item? FirstItem(Chest chest)
+    {
+        for (int i = 0; i < chest.Items.Count; i++)
+        {
+            if (chest.Items[i] is { } item)
+                return item;
+        }
+
+        return null;
+    }
+
+    private static Item[] CollectItems(Chest chest)
+    {
+        var items = new List<Item>(chest.Items.Count);
+        for (int i = 0; i < chest.Items.Count; i++)
+        {
+            if (chest.Items[i] is { } item)
+                items.Add(item);
+        }
+
+        return items.ToArray();
     }
 
     private static TreasureReceipt StardropReceipt(Farmer farmer)
@@ -91,9 +151,9 @@ internal static class Treasure
         // dialogue from Farmer.doneEating without drawing from the game's random stream.
         const string prefix = "Strings\\StringsFromCSFiles:Game1.cs.";
         string? favorite = farmer.favoriteThing.Value;
-        string[] text = favorite?.Contains("Stardew", StringComparison.Ordinal) == true
+        string[] text = favorite?.Contains("Stardew", StringComparison.OrdinalIgnoreCase) == true
             ? [Game1.content.LoadString(prefix + "3097")]
-            : favorite is not null && farmer.favoriteThing.Equals("ConcernedApe")
+            : string.Equals(favorite, "ConcernedApe", StringComparison.OrdinalIgnoreCase)
                 ? [Game1.content.LoadString(prefix + "3099")]
                 : [Game1.content.LoadString(prefix + "3094") + favorite, Game1.content.LoadString(prefix + "3095") + favorite];
         string start = Game1.content.LoadString(prefix + "3100");
@@ -130,18 +190,26 @@ internal static class Treasure
         if (!needsInventorySpace)
             return true;
 
+        if (farmer.Items.Count < farmer.MaxItems)
+            return true;
+
         int remaining = reward.Stack;
-        for (int slot = 0; slot < farmer.Items.Count; slot++)
+        int limit = Math.Min(farmer.Items.Count, farmer.MaxItems);
+        for (int slot = 0; slot < limit; slot++)
         {
             Item? existing = farmer.Items[slot];
-            if (existing is null && slot < farmer.MaxItems)
+            if (existing is null)
                 return true;
 
-            if (existing is not null && reward.canStackWith(existing))
+            if (reward.canStackWith(existing))
             {
-                remaining -= existing.maximumStackSize() - existing.Stack;
-                if (remaining <= 0)
-                    return true;
+                int space = existing.maximumStackSize() - existing.Stack;
+                if (space > 0)
+                {
+                    remaining -= space;
+                    if (remaining <= 0)
+                        return true;
+                }
             }
         }
 
