@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Locations;
@@ -24,14 +23,13 @@ internal static class Stairs
 
     internal static IReadOnlyList<MineExit> GetExits(MineShaft mine, Point? near = null)
     {
-        var exits = new List<MineExit>();
         if (!MineExpedition.CanDescend(mine))
-            return exits;
+            return [];
 
         bool allowShafts = MineExpedition.IsSkullCavern(mine);
         var layer = mine.Map?.GetLayer(BuildingsLayer);
         if (layer is null)
-            return exits;
+            return [];
 
         int left = 0, top = 0, right = layer.LayerWidth, bottom = layer.LayerHeight;
         if (near is Point center)
@@ -41,16 +39,24 @@ internal static class Stairs
             right = Math.Min(right, center.X + 2);
             bottom = Math.Min(bottom, center.Y + 2);
         }
+
+        List<MineExit>? exits = null;
+        var tiles = layer.Tiles;
         for (int y = top; y < bottom; y++)
         {
             for (int x = left; x < right; x++)
             {
-                var tile = layer.Tiles[x, y];
-                if (tile?.TileSheet.Id == MineTileSheet && (tile.TileIndex == LadderIndex || allowShafts && tile.TileIndex == ShaftIndex))
-                    exits.Add(new MineExit(new Point(x, y), tile.TileIndex == ShaftIndex));
+                var tile = tiles[x, y];
+                if (tile is null)
+                    continue;
+                int index = tile.TileIndex;
+                if ((index == LadderIndex || (allowShafts && index == ShaftIndex)) && tile.TileSheet.Id == MineTileSheet)
+                    (exits ??= []).Add(new MineExit(new Point(x, y), index == ShaftIndex));
             }
         }
 
+        if (exits is null)
+            return [];
         return exits;
     }
 
@@ -136,12 +142,20 @@ internal static class Stairs
 
     private static StardewObject? FindStair(Farmer farmer)
     {
+        var items = farmer.Items;
+        int count = items.Count;
         int selected = farmer.CurrentToolIndex;
-        if (selected >= 0 && selected < farmer.Items.Count
-            && farmer.Items[selected] is StardewObject { QualifiedItemId: StaircaseId } activeStair)
+        if (selected >= 0 && selected < count
+            && items[selected] is StardewObject { QualifiedItemId: StaircaseId } activeStair)
             return activeStair;
 
-        return farmer.Items.GetById(StaircaseId).OfType<StardewObject>().FirstOrDefault();
+        for (int i = 0; i < count; i++)
+        {
+            if (items[i] is StardewObject { QualifiedItemId: StaircaseId } stair)
+                return stair;
+        }
+
+        return null;
     }
 
     private static bool CanPlace(MineShaft mine, Farmer farmer, Point tile, StardewObject stair)
