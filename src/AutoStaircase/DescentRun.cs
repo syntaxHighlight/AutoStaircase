@@ -31,6 +31,7 @@ internal sealed partial class DescentRun
     private readonly IModHelper helper;
     private readonly IMonitor monitor;
     private readonly Navigation navigation;
+    private readonly RouteCache routeCache = new(CombatExitScanInterval);
     private readonly ToolControls tools = new();
     private readonly Loot loot = new();
     private readonly AutomaticInventory automaticInventory = new();
@@ -39,61 +40,22 @@ internal sealed partial class DescentRun
     private readonly HarvestRate harvestRate = new();
     private OpeningThresholdHistory? openingHistory;
     private Survival survival;
-    private readonly HashSet<Point> testedPlacements = [];
-    private readonly HashSet<Debris> chestRewards = [];
-    private readonly Dictionary<(Point From, Point Stand), HashSet<Point?>> failedDescentWalks = [];
-    private readonly HashSet<Monster> attemptedFloorMonsters = [];
-    private GameLocation? floor;
+    private FloorState? floor;
     private MineShaft? shaftOrigin;
-    private RouteMap? routes;
-    private RouteMap? exitRoutes;
     private ProjectileDefense? projectileDefense;
+    private ProjectileDefense? activeProjectileDefense;
     private bool checkedProjectileDefense;
+    private int mayInterruptCheckedTick = int.MinValue;
+    private Rectangle mayInterruptCheckedBox;
+    private int mayInterruptExplosionsCount;
+    private bool mayInterruptResult;
     private Phase phase;
     private bool single;
     private bool pauseOnAutomaticStop;
-    private bool allowProfitMining;
-    private bool searchingTreasureShaft;
-    private bool findingExitWithBlast;
-    private bool overlapAttempted;
-    private bool blastLootNeedsReview;
-    private bool holdForBlastLoot;
-    private bool preferExitMonster;
-    private bool infestedClearFinished;
-    private bool replannedMummyBlast;
-    private bool pickupExitScanned;
-    private bool pickupCanLeave;
-    private bool leadingPullsToExit;
-    private bool pickupDirectStep;
-    private bool pickupPauseUsed;
-    private Point? pickupPlanningPosition;
-    private (Dictionary<string, int?> Prices, MiningItemPolicy Policy, MiningValue Value)? miningValuation;
     private (int Base, OpeningThresholdOptions Options) openingHistoryConfig;
-    private double? floorOpeningThreshold;
     private (MiningItemPolicy Policy, Dictionary<string, int?> Prices, Dictionary<string, int> Stock, double Seconds)? harvestFloorEntry;
-    private int bombsUsed;
-    private int searches;
-    private int treasureSearches;
-    private int profitPickaxeSwings;
-    private int failedPlans;
-    private int ticksInPhase;
-    private int blastLootGrace;
-    private int updatesUntilCombatExitScan;
-    private Point stand;
-    private Point target;
-    private Point? lastBugReplanOrigin;
-    private Point? pickupDestination;
-    private MineExit targetExit;
-    private FloorCombat? floorCombat;
-    private Mining.Candidate? blast;
-    private readonly Queue<Mining.Candidate> profitBlasts = [];
-    private Point? blastRetreat;
-    private Mining.Pending? harvestBomb;
-    private Point? harvestStand;
-    private readonly List<Mining.Pending> explosions = [];
     // A floor can stop updating its projectiles when empty. Keep their tracking only as long as the floor exists.
     private ConditionalWeakTable<GameLocation, List<Mining.Pending>>? abandonedExplosions;
-    private (RouteMap Source, RouteMap Safe)? overlapRoutes;
     private Mining.ShotRelease? lastBlastShot;
 
     internal DescentRun(IModHelper helper, IMonitor monitor)
@@ -109,13 +71,14 @@ internal sealed partial class DescentRun
     internal bool? MiningActivity => phase switch
     {
         Phase.Idle => null,
-        Phase.WalkToBlast or Phase.AwaitBlast or Phase.Collect or Phase.ClearInfested or Phase.FightFloorMonster => true,
-        Phase.PlanFloor when explosions.Count > 0 || blastLootGrace > 0 || loot.IsPlanning => true,
+        Phase.WalkToBlast or Phase.AwaitBlast or Phase.Collect or Phase.WalkToVolcanoForage
+            or Phase.ClearInfested or Phase.FightFloorMonster => true,
+        Phase.PlanFloor when floor is { Explosions.Count: > 0 } or { BlastLootGrace: > 0 } || loot.IsPlanning => true,
         Phase.PerformAction => currentAction!.IsMining,
         _ => false
     };
 
-    private bool CanPlanFloorBlasts => failedPlans < BlastPlanFailureLimit;
+    private bool CanPlanFloorBlasts => floor!.FailedPlans < BlastPlanFailureLimit;
     private bool CanBePlanningPickup => phase is Phase.PlanFloor or Phase.Collect;
 
     internal void Start(GameLocation mine, Farmer farmer, bool singleDescent)
@@ -148,12 +111,18 @@ internal sealed partial class DescentRun
         ReleaseAction();
         ReleaseCompletedPickaxe();
         survival.Reset(farmer);
-        ringLoadouts.Restore(farmer);
-        if (explosions.Count > 0)
-            (abandonedExplosions ??= new()).GetOrCreateValue(floor!).AddRange(explosions);
+        RestoreRings(farmer);
+        if (floor is { Explosions.Count: > 0 } currentFloor)
+            (abandonedExplosions ??= new()).GetOrCreateValue(currentFloor.Location).AddRange(currentFloor.Explosions);
         ClearRun();
         if (message is not null)
             Notify(message);
+    }
+
+    private void RestoreRings(Farmer farmer)
+    {
+        if (!ringLoadouts.TryRestore(farmer))
+            Notify(helper.Translation.Get("status.ring-restore-failed"));
     }
 
     internal void ResumeManually(Farmer farmer)
@@ -210,22 +179,21 @@ internal sealed partial class DescentRun
     {
         automaticInventory.Close();
         loot.Reset();
-        chestRewards.Clear();
-        miningValuation = null;
-        harvestFloorEntry = null;
-        floor = null;
-        shaftOrigin = null;
-        explosions.Clear();
-        overlapRoutes = null;
-        profitBlasts.Clear();
-        attemptedFloorMonsters.Clear();
-        floorCombat = null;
+        routeCache.InvalidateAll();
+        navigation.InvalidateTopologyCache();
         ChangePhase(Phase.Idle);
+        floor = null;
+        harvestFloorEntry = null;
+        shaftOrigin = null;
+        projectileDefense = null;
+        activeProjectileDefense = null;
+        checkedProjectileDefense = false;
+        mayInterruptCheckedTick = int.MinValue;
     }
 
     internal void Update(Farmer farmer, ModConfig config)
     {
-        projectileDefense = null;
+        activeProjectileDefense = null;
         checkedProjectileDefense = false;
         UpdateAbandonedExplosions();
         ReleaseCompletedPickaxe();
@@ -242,17 +210,20 @@ internal sealed partial class DescentRun
             return;
         }
 
-        if (harvestFloorEntry is { } harvest && (!ItemPolicy(config).HasTargets
-            || !ReferenceEquals(harvest.Prices, config.ItemValues) || !ReferenceEquals(harvest.Policy, ItemPolicy(config))))
+        MiningItemPolicy policy = ItemPolicy(config);
+        if (harvestFloorEntry is { } harvest && (!policy.HasTargets
+            || !ReferenceEquals(harvest.Prices, config.ItemValues) || !ReferenceEquals(harvest.Policy, policy)))
         {
             harvestRate.Reset();
             harvestFloorEntry = null;
         }
 
         GameLocation mine = farmer.currentLocation;
+        FloorState currentFloor = floor!;
+        GameLocation floorLocation = currentFloor.Location;
         if (!MineExpedition.IsSupported(mine))
         {
-            Stop(farmer, helper.Translation.Get(DepartureStatus(floor!)));
+            Stop(farmer, helper.Translation.Get(DepartureStatus(floorLocation)));
             return;
         }
         if (MineExpedition.IsVolcano(mine))
@@ -264,17 +235,17 @@ internal sealed partial class DescentRun
 
         FloorTransition? pendingDescent = PendingDescent;
         if (pendingDescent is FloorTransition.Mine mineTransition)
-            mineTransition.ObserveRequest(floor!);
+            mineTransition.ObserveRequest(floorLocation);
 
         bool awaitingDescent = pendingDescent is not null;
 
         // Multiplayer can replace the origin map before it synchronizes the destination.
-        if (mine != floor && (!awaitingDescent || MineExpedition.IsVolcano(mine) != MineExpedition.IsVolcano(floor!)
-            || MineExpedition.Level(mine) != MineExpedition.Level(floor!)))
+        if (mine != floorLocation && (!awaitingDescent || MineExpedition.IsVolcano(mine) != MineExpedition.IsVolcano(floorLocation)
+            || MineExpedition.Level(mine) != MineExpedition.Level(floorLocation)))
         {
-            if (pendingDescent?.Matches(floor!, mine) != true)
+            if (pendingDescent?.Matches(floorLocation, mine) != true)
             {
-                monitor.Log($"Mine changed from level {MineExpedition.Level(floor!)} to {MineExpedition.Level(mine)} during {phase}. "
+                monitor.Log($"Mine changed from level {MineExpedition.Level(floorLocation)} to {MineExpedition.Level(mine)} during {phase}. "
                     + $"Expected: {pendingDescent}.", LogLevel.Trace);
                 Stop(farmer, helper.Translation.Get("status.unexpected-floor-change"));
                 return;
@@ -293,14 +264,15 @@ internal sealed partial class DescentRun
             }
             bool viaShaft = pendingDescent is FloorTransition.Mine { IsShaft: true };
             if (viaShaft)
-                shaftOrigin = (MineShaft)floor!;
-            if (!single && ItemPolicy(config).HasTargets)
+                shaftOrigin = (MineShaft)floorLocation;
+            if (!single && policy.HasTargets)
                 ObserveHarvestFloor(mine, farmer, config, completedFloor: true);
             BeginFloor(mine);
+            currentFloor = floor!;
             if (fastStaircases && !viaShaft)
                 automaticInventory.BufferStaircaseFade(farmer);
         }
-        else if (!single && ItemPolicy(config).HasTargets && harvestFloorEntry is null)
+        else if (!single && policy.HasTargets && harvestFloorEntry is null)
             ObserveHarvestFloor(mine, farmer, config, completedFloor: false);
 
         if (automaticInventory.HoldStaircaseFade(farmer))
@@ -336,7 +308,7 @@ internal sealed partial class DescentRun
         }
 
         if (!config.AutoSwitchMiningRings)
-            ringLoadouts.Restore(farmer);
+            RestoreRings(farmer);
 
         if (automaticInventory.IsPickupPause)
         {
@@ -352,8 +324,8 @@ internal sealed partial class DescentRun
             return;
         }
 
-        if (blastLootGrace > 0 && Game1.shouldTimePass())
-            blastLootGrace--;
+        if (currentFloor.BlastLootGrace > 0 && Game1.shouldTimePass())
+            currentFloor.BlastLootGrace--;
         if (!UpdateExplosions(farmer, config))
             return;
 
@@ -363,10 +335,10 @@ internal sealed partial class DescentRun
             survival.TryCancelPickaxeRecovery();
         }
 
-        if (overlapAttempted && phase != Phase.AwaitBlast && explosions.Count > 0
-            && !DecisionRules.CanAcceptDamage(Mining.OverlapHealth(farmer, explosions), 0, config.MinimumBombHealth))
+        if (currentFloor.OverlapAttempted && phase != Phase.AwaitBlast && currentFloor.Explosions.Count > 0
+            && !DecisionRules.CanAcceptDamage(Mining.OverlapHealth(farmer, currentFloor.Explosions), 0, config.MinimumBombHealth))
         {
-            profitBlasts.Clear();
+            currentFloor.ProfitBlasts.Clear();
             ChangePhase(Phase.AwaitBlast);
         }
 
@@ -392,8 +364,8 @@ internal sealed partial class DescentRun
                 CancelPickupPlanning();
             if (!single)
                 survival.TryRecoverOrRepeatMelee(mine, farmer, config.HealBelowHealth, config.CancelMeleeRecovery,
-                    canRepeat: explosions.Count == 0 && !armoredBugEvasion.NeedsAttention
-                        && !(phase == Phase.FightFloorMonster && FloorCombat.NeedsSeparation(farmer, floorCombat!.Target)));
+                    canRepeat: currentFloor.Explosions.Count == 0 && !armoredBugEvasion.NeedsAttention
+                        && !(phase == Phase.FightFloorMonster && FloorCombat.NeedsSeparation(farmer, currentFloor.FloorCombat!.Target)));
             return;
         }
 
@@ -406,14 +378,14 @@ internal sealed partial class DescentRun
         }
 
         if (config.AutoSwitchMiningRings)
-            ringLoadouts.SetScene(farmer, magnetism: explosions.Count == 0
-                && (phase == Phase.Collect || phase == Phase.WalkToExit && leadingPullsToExit));
+            ringLoadouts.SetScene(farmer, magnetism: currentFloor.Explosions.Count == 0
+                && (phase == Phase.Collect || phase == Phase.WalkToExit && currentFloor.LeadingPullsToExit));
 
         if (phase == Phase.AwaitLadder)
         {
-            if (!Stairs.HasExitAt((MineShaft)mine, targetExit))
+            if (!Stairs.HasExitAt((MineShaft)mine, currentFloor.TargetExit))
             {
-                if (++ticksInPhase >= MapChangeTimeout)
+                if (++currentFloor.TicksInPhase >= MapChangeTimeout)
                     Handoff(farmer, helper.Translation.Get("status.placed-exit-missing"));
                 return;
             }
@@ -421,7 +393,7 @@ internal sealed partial class DescentRun
             PreparePlacedLadderExit(farmer, fastStaircases);
         }
 
-        ticksInPhase++;
+        currentFloor.TicksInPhase++;
         if (phase == Phase.Inspect)
         {
             if (fastStaircases)
@@ -439,7 +411,7 @@ internal sealed partial class DescentRun
             }
             else
                 PlanTreasure(mine, farmer, config);
-            if (!fastStaircases || phase != Phase.PlanFloor)
+            if (phase is not (Phase.PlanFloor or Phase.PerformAction))
                 return;
         }
 
@@ -447,10 +419,10 @@ internal sealed partial class DescentRun
         {
             Point? destination = phase switch
             {
-                Phase.WalkToBlast or Phase.WalkToExit or Phase.WalkToPlace or Phase.WalkToVolcanoForage => stand,
+                Phase.WalkToBlast or Phase.WalkToExit or Phase.WalkToPlace or Phase.WalkToVolcanoForage => currentFloor.Stand,
                 Phase.PerformAction => currentAction!.WalkTarget,
-                Phase.FightFloorMonster when floorCombat!.HasApproach => stand,
-                Phase.Collect => pickupDestination,
+                Phase.FightFloorMonster when currentFloor.FloorCombat!.HasApproach => currentFloor.Stand,
+                Phase.Collect => currentFloor.PickupDestination,
                 _ => null
             };
             armoredBugEvasion.Observe(mine, farmer);
@@ -461,30 +433,30 @@ internal sealed partial class DescentRun
             Point? movementStep = armoredBugEvasion.HasThreats && movementMap is not null
                 ? armoredBugEvasion.NextCombatTile(movementMap, farmer, destination)
                 : destination is Point goal ? navigation.NextWaypoint(movementMap!, farmer, goal) : null;
-            Point? nextTile = phase == Phase.Collect && pickupDirectStep ? destination : movementStep;
+            Point? nextTile = phase == Phase.Collect && currentFloor.PickupDirectStep ? destination : movementStep;
             if (currentAction is VolcanoStep { Action: { Kind: VolcanoTraversal.ActionKind.ClearMonster } obstruction }
                 && Navigation.IsCentered(farmer.StandingPixel, obstruction.Stand))
                 nextTile = obstruction.Tile;
             Point? projectileStep = phase == Phase.Collect ? null : movementStep;
-            if (floorCombat?.Target is RockCrab crab && phase == Phase.FightFloorMonster && nextTile is null)
+            if (currentFloor.FloorCombat?.Target is RockCrab crab && phase == Phase.FightFloorMonster && nextTile is null)
                 nextTile = crab.TilePoint;
             Phase beforeSurvival = phase;
-            if (!ContinueAfterSurvival(mine, farmer, config, nextTile, maintainBuffs: explosions.Count == 0, projectileStep))
+            if (!ContinueAfterSurvival(mine, farmer, config, nextTile, maintainBuffs: currentFloor.Explosions.Count == 0, projectileStep))
             {
                 if (CanBePlanningPickup)
                     CancelPickupPlanning();
-                if (phase == beforeSurvival)
-                    ticksInPhase--;
+                if (phase == beforeSurvival && currentFloor.TicksInPhase > 0)
+                    currentFloor.TicksInPhase--;
                 return;
             }
 
-            if (destination is null && explosions.Count == 0 && armoredBugEvasion.NeedsAttention
+            if (destination is null && currentFloor.Explosions.Count == 0 && armoredBugEvasion.NeedsAttention
                 && FollowArmoredBugPlan(mine, farmer, Routes(mine, farmer), target: null) is MoveStatus.Moving or MoveStatus.Waiting)
             {
                 if (CanBePlanningPickup)
                     CancelPickupPlanning();
-                if (Active)
-                    ticksInPhase--;
+                if (Active && currentFloor.TicksInPhase > 0)
+                    currentFloor.TicksInPhase--;
                 return;
             }
         }
@@ -503,7 +475,7 @@ internal sealed partial class DescentRun
                 PlanFloor(mine, farmer, config);
                 if (advanceStaircase && phase == Phase.Collect)
                     goto case Phase.Collect;
-                if (advanceStaircase && phase == Phase.WalkToPlace && stand == farmer.TilePoint)
+                if (advanceStaircase && phase == Phase.WalkToPlace && currentFloor.Stand == farmer.TilePoint)
                     goto case Phase.WalkToPlace;
                 break;
             case Phase.WalkToBlast:
@@ -519,15 +491,15 @@ internal sealed partial class DescentRun
                 ClearInfested((MineShaft)mine, farmer, config);
                 break;
             case Phase.FightFloorMonster:
-                if (floorCombat!.HasApproach && Walk(mine, farmer, stand) is MoveStatus.Blocked or MoveStatus.TimedOut)
+                if (currentFloor.FloorCombat!.HasApproach && Walk(mine, farmer, currentFloor.Stand) is MoveStatus.Blocked or MoveStatus.TimedOut)
                 {
-                    floorCombat.HasApproach = false;
-                    routes = null;
+                    currentFloor.FloorCombat.HasApproach = false;
+                    routeCache.InvalidateAll();
                 }
                 break;
             case Phase.WalkToPlace:
                 PlaceStaircase((MineShaft)mine, farmer, config);
-                if (advanceStaircase && phase == Phase.AwaitLadder && Stairs.HasExitAt((MineShaft)mine, targetExit))
+                if (advanceStaircase && phase == Phase.AwaitLadder && Stairs.HasExitAt((MineShaft)mine, currentFloor.TargetExit))
                 {
                     PreparePlacedLadderExit(farmer, fastStaircases);
                     goto case Phase.WalkToExit;
@@ -541,33 +513,9 @@ internal sealed partial class DescentRun
 
     private void BeginFloor(GameLocation mine)
     {
-        floor = mine;
-        chestRewards.Clear();
-        floorOpeningThreshold = null;
-        leadingPullsToExit = pickupCanLeave = false;
-        bombsUsed = searches = treasureSearches = profitPickaxeSwings = failedPlans = 0;
-        allowProfitMining = searchingTreasureShaft = false;
-        profitBlasts.Clear();
-        overlapAttempted = false;
-        blastLootNeedsReview = true;
-        holdForBlastLoot = false;
-        blastRetreat = null;
-        harvestBomb = null;
-        harvestStand = null;
-        blastLootGrace = 0;
-        preferExitMonster = true;
-        infestedClearFinished = false;
-        attemptedFloorMonsters.Clear();
-        skippedVolcanoForage.Clear();
-        failedCinderShardSwings.Clear();
-        failedVolcanoActions.Clear();
-        floorCombat = null;
-        testedPlacements.Clear();
-        failedDescentWalks.Clear();
-        failedMineObstacleHits.Clear();
+        floor = new FloorState(mine);
         loot.Reset();
-        miningValuation = null;
-        routes = exitRoutes = null;
+        routeCache.InvalidateAll();
         ChangePhase(Phase.Inspect);
     }
 
@@ -579,11 +527,12 @@ internal sealed partial class DescentRun
             return;
         }
 
+        FloorState currentFloor = floor!;
         var unopened = Treasure.GetUnopened(mine);
         bool reachedTarget = MineExpedition.ReachedTarget(mine, config);
         if (reachedTarget && (unopened.Count == 0 || !config.AutoCollectTreasure))
         {
-            if (chestRewards.Count > 0 && PlanLoot(mine, farmer, config, null, commit: false).Status != LootStatus.Complete)
+            if (currentFloor.ChestRewards.Count > 0 && PlanLoot(mine, farmer, config, null, commit: false).Status != LootStatus.Complete)
             {
                 StartPickup(farmer, config, null, canLeave: false);
                 return;
@@ -603,9 +552,9 @@ internal sealed partial class DescentRun
 
         if (unopened.Count == 0 || (MineExpedition.IsVolcano(mine) && !config.AutoCollectTreasure))
         {
-            searchingTreasureShaft = !MustClearMonsters(mine)
+            currentFloor.SearchingTreasureShaft = !MustClearMonsters(mine)
                 && config.SearchTreasureShafts && config.AutoShafts && Treasure.IsRewardFloor(mine);
-            allowProfitMining = !MustClearMonsters(mine) && !searchingTreasureShaft;
+            currentFloor.AllowProfitMining = !MustClearMonsters(mine) && !currentFloor.SearchingTreasureShaft;
             ChangePhase(Phase.PlanFloor);
             return;
         }
@@ -642,79 +591,78 @@ internal sealed partial class DescentRun
 
     private void PlanFloor(GameLocation mine, Farmer farmer, ModConfig config)
     {
-        if (explosions.Count == 0 && MineExpedition.ReachedTarget(mine, config))
+        FloorState currentFloor = floor!;
+        if (currentFloor.Explosions.Count == 0 && MineExpedition.ReachedTarget(mine, config))
         {
             PlanTreasure(mine, farmer, config);
             return;
         }
 
-        if (overlapAttempted)
+        bool descentComputed = false;
+        DescentPlanner.Action? cachedDescent = null;
+        DescentPlanner.Action? GetDescent()
         {
-            if (Mining.CanPlanOverlap(config, explosions) && (!RefillsBlastQueue(config) || blastLootGrace == 0)
-                && !armoredBugEvasion.NeedsAttention
-                && EvaluateOverlapMining(mine, farmer, config) is { } overlap)
-                StartMining(overlap);
-            else
+            if (!descentComputed)
             {
-                if (RefillsBlastQueue(config) && blastLootGrace > 0)
-                    overlapAttempted = false;
-                ChangePhase(Phase.AwaitBlast);
+                descentComputed = true;
+                cachedDescent = GetDescentPlan(mine, farmer, config);
             }
-            return;
+            return cachedDescent;
         }
 
-        DescentPlanner.Action? descent = GetDescentPlan(mine, farmer, config);
         if (ShouldDescendFirst(mine, config))
         {
             if (TryPursuePriorityMonster(mine, farmer, config))
                 return;
 
-            if (descent is not null)
-                StartDescent(descent);
+            if (GetDescent() is { } priorityDescent)
+                StartDescent(priorityDescent);
             else
                 PlanExitSearch(mine, farmer, config);
             return;
         }
 
         bool hasDebris = mine.debris.Count > 0;
-        RouteMap? lootExit = hasDebris ? ScanPickupExit(mine, farmer, descent) : null;
+        DescentPlanner.Action? lootDescent = hasDebris || currentFloor.BlastLootGrace > 0 ? GetDescent() : null;
+        RouteMap? lootExit = hasDebris ? ScanPickupExit(mine, farmer, lootDescent) : null;
         LootPlan pickup = hasDebris ? PlanLoot(mine, farmer, config, lootExit,
-            PickupSearchOptions(mine, farmer), commit: false, canLeave: descent is not null) : default;
+            PickupSearchOptions(mine, farmer), commit: false, canLeave: lootDescent is not null) : default;
         if (pickup.Status == LootStatus.Planning)
         {
             WaitForPickupPlan(mine, farmer, config);
             return;
         }
 
-        if (pickup.Status == LootStatus.Waiting && TryLeadPickupsToExit(mine, farmer, config, descent))
+        if (pickup.Status == LootStatus.Waiting && mine is MineShaft && !armoredBugEvasion.HasThreats
+            && TryLeadPickupsToExit(mine, farmer, config, lootDescent))
             return;
 
-        if (pickup.Required || blastLootGrace > 0)
+        if (pickup.Required || currentFloor.BlastLootGrace > 0)
         {
-            StartPickup(farmer, config, lootExit, descent is not null);
+            StartPickup(farmer, config, lootExit, lootDescent is not null);
             return;
         }
 
         if (TryPursuePriorityMonster(mine, farmer, config))
             return;
 
-        if (mine is VolcanoDungeon volcano && explosions.Count == 0
+        if (mine is VolcanoDungeon volcano && currentFloor.Explosions.Count == 0
             && (PlanCinderShardHarvest(volcano, farmer, config)
                 || PlanVolcanoForage(volcano, farmer, config)
                 || pickup.Status == LootStatus.Complete && TryPursuePriorityMonster(volcano, farmer, config, dragonToothOnly: true)))
             return;
 
-        MiningOpportunity? mining = allowProfitMining && !MustClearMonsters(mine)
-            ? EvaluateMining(mine, farmer, config, descent) : null;
+        MiningOpportunity? mining = currentFloor.AllowProfitMining && !MustClearMonsters(mine)
+            ? EvaluateMining(mine, farmer, config, GetDescent()) : null;
         if (pickup.Status != LootStatus.Complete && (mining is null || pickup.Net >= mining.Net))
-            StartPickup(farmer, config, lootExit, descent is not null);
+            StartPickup(farmer, config, lootExit, GetDescent() is not null);
         else if (mining is not null)
             StartMining(mining);
-        else if (searchingTreasureShaft && descent is not { Shaft: true }
+        else if (currentFloor.SearchingTreasureShaft && GetDescent() is not { Shaft: true }
             && CanContinueTreasureShaftSearch(mine, farmer, config) && ToolSwing.AvailablePickaxe(farmer) is not null
             && PlanNearbyStone(mine, SafeRoutes(mine, farmer), StonePurpose.TreasureShaft, config.StairDetourLimit))
             return;
-        else if (descent is not null)
+        else if (GetDescent() is { } descent)
             StartDescent(descent);
         else
             PlanExitSearch(mine, farmer, config);
@@ -722,23 +670,31 @@ internal sealed partial class DescentRun
 
     private MiningOpportunity? EvaluateOverlapMining(GameLocation mine, Farmer farmer, ModConfig config)
     {
-        int remaining = config.BombsPerFloor - bombsUsed;
-        Rectangle playerBox = farmer.GetBoundingBox();
-        if (remaining <= 0 || explosions.Any(blast => Mining.RequiresBlastClearance(blast) && blast.IntersectsDamage(playerBox)))
+        FloorState currentFloor = floor!;
+        int remaining = config.BombsPerFloor - currentFloor.BombsUsed;
+        if (remaining <= 0)
             return null;
 
+        Rectangle playerBox = farmer.GetBoundingBox();
+        var explosions = currentFloor.Explosions;
+        for (int i = 0; i < explosions.Count; i++)
+        {
+            if (Mining.RequiresBlastClearance(explosions[i]) && explosions[i].IntersectsDamage(playerBox))
+                return null;
+        }
+
         RouteMap map = OverlapRoutes(SafeRoutes(mine, farmer), farmer);
-        if (profitBlasts.TryPeek(out Mining.Candidate? planned)
+        if (currentFloor.ProfitBlasts.TryPeek(out Mining.Candidate? planned)
             && Mining.RefreshShotTool(farmer, planned) is { } refreshed && IsViable(refreshed))
         {
             IReadOnlyList<Mining.Candidate> actions = RefillsBlastQueue(config)
-                ? [refreshed, .. profitBlasts.Skip(1)] : [refreshed];
+                ? [refreshed, .. currentFloor.ProfitBlasts.Skip(1)] : [refreshed];
             return new MiningOpportunity(0, null, actions);
         }
 
         var plan = Mining.Plan(mine, farmer, map, config, remaining, farmer.health, pending: explosions,
             isRejectedStand: tile => DescentWalkFailed(map, tile), timeValueOverride: HarvestTimeValue(mine, farmer, config),
-            lastShot: lastBlastShot);
+            lastShot: lastBlastShot, valuation: GetMiningValue(farmer, config));
         return plan.Actions.Count > 0 && IsViable(plan.Actions[0]) ? new MiningOpportunity(plan.Net, null, plan.Actions) : null;
 
         bool IsViable(Mining.Candidate action) => !DescentWalkFailed(map, action.Stand)
@@ -746,37 +702,33 @@ internal sealed partial class DescentRun
             && Mining.CanOverlap(farmer, action, config, explosions, lastBlastShot, distance);
     }
 
-    private RouteMap OverlapRoutes(RouteMap map, Farmer farmer)
-    {
-        if (!explosions.Any(Mining.RequiresBlastClearance))
-            return map;
-        if (overlapRoutes is { } routes && routes.Source == map)
-            return routes.Safe;
-
-        RouteMap safe = Mining.KeepOutsideBlast(map, farmer, explosions);
-        overlapRoutes = (map, safe);
-        return safe;
-    }
+    private RouteMap OverlapRoutes(RouteMap map, Farmer farmer) =>
+        routeCache.GetOverlapRoutes(map, farmer, floor!.Explosions);
 
     private MiningOpportunity? EvaluateMining(GameLocation mine, Farmer farmer, ModConfig config, DescentPlanner.Action? descent)
     {
         SetLuckRings(farmer, config);
-        int remaining = config.BombsPerFloor - bombsUsed;
+        FloorState currentFloor = floor!;
+        int remaining = config.BombsPerFloor - currentFloor.BombsUsed;
         RouteMap map = SafeRoutes(mine, farmer);
-        bool opening = !ItemPolicy(config).HasTargets && bombsUsed == 0 && profitPickaxeSwings == 0;
+        MiningItemPolicy policy = ItemPolicy(config);
+        bool opening = !policy.HasTargets && currentFloor.BombsUsed == 0 && currentFloor.ProfitPickaxeSwings == 0;
         double? timeValue = HarvestTimeValue(mine, farmer, config);
         var exitDistances = descent is { Place: false } ? map.DistancesTo(descent.Stand) : null;
         Func<Point, int?>? toExit = exitDistances is null ? null
             : tile => exitDistances.TryGetValue(tile, out int distance) ? distance : null;
         int health = survival.HealthAfterAvailableRiskHealing(farmer, config);
+        MiningValue valuation = GetMiningValue(farmer, config);
+        Dictionary<Point, double> stones = Mining.ScanStoneValues(mine, farmer, config, valuation: valuation);
         var plan = CanPlanFloorBlasts
             ? Mining.Plan(mine, farmer, map, config, remaining, health, requireFloorThreshold: opening,
-                toExit: toExit, isRejectedStand: tile => DescentWalkFailed(map, tile), timeValueOverride: timeValue)
+                toExit: toExit, isRejectedStand: tile => DescentWalkFailed(map, tile), timeValueOverride: timeValue,
+                valuation: valuation, precomputedStones: stones)
             : new BlastPlanner.Plan<Mining.Candidate>([], 0);
         MiningOpportunity? opportunity;
-        if (Mining.PlanPickaxe(mine, farmer, map, config, ProfitPickaxeLimit - profitPickaxeSwings,
+        if (Mining.PlanPickaxe(mine, farmer, map, config, ProfitPickaxeLimit - currentFloor.ProfitPickaxeSwings,
                 requireFloorThreshold: opening, toExit: toExit, isRejectedStand: tile => DescentWalkFailed(map, tile),
-                timeValueOverride: timeValue) is { } ore
+                timeValueOverride: timeValue, valuation: valuation, precomputedStones: stones) is { } ore
             && ore.Net >= plan.Net)
             opportunity = new MiningOpportunity(ore.Net, ore, []);
         else
@@ -793,13 +745,13 @@ internal sealed partial class DescentRun
         {
             openingHistoryConfig = settings;
             openingHistory = new OpeningThresholdHistory(settings.Options);
-            floorOpeningThreshold = null;
+            currentFloor.FloorOpeningThreshold = null;
         }
 
-        if (floorOpeningThreshold is null)
+        if (currentFloor.FloorOpeningThreshold is null)
         {
-            floorOpeningThreshold = openingHistory.Threshold(settings.Base);
-            if (searches == 0 && (opportunity is not null
+            currentFloor.FloorOpeningThreshold = openingHistory.Threshold(settings.Base);
+            if (currentFloor.Searches == 0 && (opportunity is not null
                 || CanPlanFloorBlasts && Mining.HasUsableExplosive(mine, farmer, config, remaining, health)
                 || farmer.Stamina > 2 && ToolSwing.AvailablePickaxe(farmer) is not null))
             {
@@ -808,7 +760,7 @@ internal sealed partial class DescentRun
             }
         }
 
-        return opportunity is { } qualified && qualified.Net >= floorOpeningThreshold.Value ? qualified : null;
+        return opportunity is { } qualified && qualified.Net >= currentFloor.FloorOpeningThreshold.Value ? qualified : null;
     }
 
     private double? HarvestTimeValue(GameLocation mine, Farmer farmer, ModConfig config) => ItemPolicy(config).HasTargets
@@ -830,7 +782,8 @@ internal sealed partial class DescentRun
 
     private void StartMining(MiningOpportunity opportunity)
     {
-        profitBlasts.Clear();
+        FloorState currentFloor = floor!;
+        currentFloor.ProfitBlasts.Clear();
         if (opportunity.Pickaxe is { } ore)
         {
             HeadToStone(ore.Rock, ore.Stand, StonePurpose.Profit);
@@ -838,28 +791,39 @@ internal sealed partial class DescentRun
         }
 
         foreach (Mining.Candidate action in opportunity.Blasts)
-            profitBlasts.Enqueue(action);
-        blast = profitBlasts.Peek();
-        findingExitWithBlast = false;
-        stand = blast.Stand;
+            currentFloor.ProfitBlasts.Enqueue(action);
+        currentFloor.Blast = currentFloor.ProfitBlasts.Peek();
+        currentFloor.FindingExitWithBlast = false;
+        currentFloor.Stand = currentFloor.Blast.Stand;
         ChangePhase(Phase.WalkToBlast);
     }
 
     private void WalkToBlast(GameLocation mine, Farmer farmer, ModConfig config)
     {
-        Mining.Candidate plan = blast!;
-        bool waitForNewLoot = RefillsBlastQueue(config) && blastLootGrace > 0;
-        if (overlapAttempted && (waitForNewLoot || !Mining.CanPlanOverlap(config, explosions)))
+        FloorState currentFloor = floor!;
+        Mining.Candidate plan = currentFloor.Blast!;
+        var explosions = currentFloor.Explosions;
+        bool waitForNewLoot = RefillsBlastQueue(config) && currentFloor.BlastLootGrace > 0;
+        if (currentFloor.OverlapAttempted && (waitForNewLoot || !Mining.CanPlanOverlap(config, explosions)))
         {
             if (waitForNewLoot)
-                overlapAttempted = false;
+                currentFloor.OverlapAttempted = false;
             ChangePhase(Phase.AwaitBlast);
             return;
         }
 
         RouteMap? safeApproach = null;
         Func<Rectangle, bool>? permitsSweep = null;
-        if (explosions.Any(Mining.RequiresBlastClearance))
+        bool hasClearanceBlast = false;
+        for (int i = 0; i < explosions.Count; i++)
+        {
+            if (Mining.RequiresBlastClearance(explosions[i]))
+            {
+                hasClearanceBlast = true;
+                break;
+            }
+        }
+        if (hasClearanceBlast)
         {
             Rectangle playerBox = farmer.GetBoundingBox();
             if (!KeepsBlastClearance(playerBox))
@@ -872,47 +836,50 @@ internal sealed partial class DescentRun
         }
 
         bool finishingMummy = plan.DownedMummy is not null;
-        if (findingExitWithBlast || finishingMummy)
+        if (currentFloor.FindingExitWithBlast || finishingMummy)
         {
-            bool rescan = --updatesUntilCombatExitScan <= 0;
+            bool rescan = --currentFloor.UpdatesUntilCombatExitScan <= 0;
             if (rescan)
-                updatesUntilCombatExitScan = CombatExitScanInterval;
+                currentFloor.UpdatesUntilCombatExitScan = CombatExitScanInterval;
             if (TryLeaveDuringFloorFight(mine, farmer, config, nearbyOnly: !rescan))
                 return;
         }
         if (explosions.Count > 0 && ItemPolicy(config).HasTargets
-            && !KeepsBlastPulls(mine, farmer, config, safeApproach ?? Routes(mine, farmer), stand))
+            && !KeepsBlastPulls(mine, farmer, config, safeApproach ?? Routes(mine, farmer), currentFloor.Stand))
         {
-            holdForBlastLoot = true;
+            currentFloor.HoldForBlastLoot = true;
             ChangePhase(Phase.AwaitBlast);
             return;
         }
-        MoveStatus move = Walk(mine, farmer, stand, safeApproach, permitsSweep);
+        MoveStatus move = Walk(mine, farmer, currentFloor.Stand, safeApproach, permitsSweep);
         if (MovementPending(move))
             return;
         if (move is MoveStatus.Blocked or MoveStatus.TimedOut)
         {
-            RecordFailedWalk(mine, farmer, stand);
+            RecordFailedWalk(mine, farmer, currentFloor.Stand);
             RecheckBlastPlan(mine, farmer, config, "The planned standing tile could not be reached.");
             return;
         }
 
-        routes = null;
-        if ((findingExitWithBlast || finishingMummy) && TryLeaveDuringFloorFight(mine, farmer, config))
+        routeCache.InvalidateAll();
+        if ((currentFloor.FindingExitWithBlast || finishingMummy) && TryLeaveDuringFloorFight(mine, farmer, config))
             return;
 
         // Native monster damage ignores even blast hits during the melee invincibility window.
         if (finishingMummy && Mining.WaitForMummyShot(plan))
             return;
 
-        if (bombsUsed >= config.BombsPerFloor)
+        if (currentFloor.BombsUsed >= config.BombsPerFloor)
         {
             RecheckBlastPlan(mine, farmer, config, "The explosive limit for this floor was reached.");
             return;
         }
 
+        RouteMap retreatRoutes = Routes(mine, farmer);
+        MiningValue? valuation = currentFloor.FindingExitWithBlast || finishingMummy ? null : GetMiningValue(farmer, config);
         Mining.BlastStart result = Mining.TryStart(tools, mine, farmer, plan, config,
-            point => Routes(mine, farmer).Distance(point), findingExitWithBlast, explosions, lastBlastShot);
+            retreatRoutes.Distance, currentFloor.FindingExitWithBlast, explosions, lastBlastShot,
+            valuation: valuation, retreatRoutes: retreatRoutes);
         if (result.Explosion is not { } explosion)
         {
             if (result.AwaitingShotCharge)
@@ -924,40 +891,48 @@ internal sealed partial class DescentRun
                 RecheckBlastPlan(mine, farmer, config, result.Failure);
             return;
         }
-        failedPlans = 0;
-        bombsUsed++;
-        if (!findingExitWithBlast && !finishingMummy)
-            profitBlasts.Dequeue();
+        currentFloor.FailedPlans = 0;
+        currentFloor.BombsUsed++;
+        if (!currentFloor.FindingExitWithBlast && !finishingMummy)
+            currentFloor.ProfitBlasts.Dequeue();
         if (!explosion.IsPlacedBomb)
             lastBlastShot = new Mining.ShotRelease(Game1.ticks, Game1.currentGameTime.TotalGameTime.TotalSeconds);
         bool wasOverlapping = explosions.Count > 0;
         explosions.Add(explosion);
-        overlapRoutes = null;
-        overlapAttempted = explosions.Count >= config.MaxPendingExplosions;
-        blastRetreat = plan.Retreat;
+        routeCache.InvalidateOverlap();
+        currentFloor.OverlapAttempted = explosions.Count >= config.MaxPendingExplosions;
+        currentFloor.BlastRetreat = result.Retreat ?? plan.Retreat;
         monitor.Log($"Used {plan.ItemId} on mine level {MineExpedition.Level(mine)} for "
             + (finishingMummy ? "finishing a downed Mummy" : plan.RouteRock.HasValue ? "opening a route"
-                : findingExitWithBlast ? "finding an exit" : "mining for profit")
+                : currentFloor.FindingExitWithBlast ? "finding an exit" : "mining for profit")
             + (wasOverlapping ? " while the previous blast was pending." : "."), LogLevel.Trace);
-        if (findingExitWithBlast)
-            searches++;
+        if (currentFloor.FindingExitWithBlast)
+            currentFloor.Searches++;
         ChangePhase(Phase.AwaitBlast);
 
-        bool KeepsBlastClearance(Rectangle box) =>
-            explosions.All(blast => !Mining.RequiresBlastClearance(blast) || !blast.IntersectsDamage(box));
+        bool KeepsBlastClearance(Rectangle box)
+        {
+            for (int i = 0; i < explosions.Count; i++)
+            {
+                if (Mining.RequiresBlastClearance(explosions[i]) && explosions[i].IntersectsDamage(box))
+                    return false;
+            }
+            return true;
+        }
     }
 
     private void RecheckBlastPlan(GameLocation mine, Farmer farmer, ModConfig config, string reason)
     {
-        Mining.Candidate plan = blast!;
+        FloorState currentFloor = floor!;
+        Mining.Candidate plan = currentFloor.Blast!;
         monitor.Log($"Could not start {plan.ItemId} on mine level {MineExpedition.Level(mine)} from {plan.Stand} toward {plan.Center}. {reason}",
             LogLevel.Trace);
         if (plan.DownedMummy is { } mummy)
         {
-            if (!replannedMummyBlast && bombsUsed < config.BombsPerFloor)
+            if (!currentFloor.ReplannedMummyBlast && currentFloor.BombsUsed < config.BombsPerFloor)
             {
-                replannedMummyBlast = true;
-                routes = null;
+                currentFloor.ReplannedMummyBlast = true;
+                routeCache.InvalidateAll();
                 if (Mining.PlanMummyBlast(mine, farmer, Routes(mine, farmer), config, mummy,
                     survival.HealthAfterAvailableRiskHealing(farmer, config)) is { } replacement)
                 {
@@ -970,27 +945,29 @@ internal sealed partial class DescentRun
             return;
         }
 
-        if (!findingExitWithBlast)
-            profitBlasts.Clear();
+        if (!currentFloor.FindingExitWithBlast)
+            currentFloor.ProfitBlasts.Clear();
 
-        if (overlapAttempted)
+        if (currentFloor.OverlapAttempted)
         {
             ChangePhase(Phase.AwaitBlast);
             return;
         }
 
-        if (++failedPlans == BlastPlanFailureLimit)
+        if (++currentFloor.FailedPlans == BlastPlanFailureLimit)
         {
-            monitor.Log($"Skipping further explosives on mine level {MineExpedition.Level(mine)} after {failedPlans} attempts. "
+            monitor.Log($"Skipping further explosives on mine level {MineExpedition.Level(mine)} after {currentFloor.FailedPlans} attempts. "
                 + $"Last plan used {plan.ItemId} from {plan.Stand} toward {plan.Center}. {reason}", LogLevel.Info);
             Game1.chatBox.addInfoMessage(helper.Translation.Get("status.blast-plan-skipped"));
         }
-        routes = null;
+        routeCache.InvalidateAll();
         ChangePhase(Phase.PlanFloor);
     }
 
     private bool UpdateExplosions(Farmer farmer, ModConfig config)
     {
+        FloorState currentFloor = floor!;
+        var explosions = currentFloor.Explosions;
         int priorCount = explosions.Count;
         for (int i = explosions.Count - 1; i >= 0; i--)
         {
@@ -1005,29 +982,30 @@ internal sealed partial class DescentRun
                 return false;
             }
 
-            blastLootGrace = Context.IsMultiplayer ? MultiplayerBlastLootGrace : LocalBlastLootGrace;
-            blastLootNeedsReview = true;
-            overlapRoutes = null;
-            routes = exitRoutes = null;
+            currentFloor.BlastLootGrace = Context.IsMultiplayer ? MultiplayerBlastLootGrace : LocalBlastLootGrace;
+            currentFloor.BlastLootNeedsReview = true;
+            routeCache.InvalidateAll();
         }
 
         // A confirmed detonation frees one slot. A failed plan leaves the slot idle until
         // another detonation or floor change, rather than scanning the whole map every update.
         if (RefillsBlastQueue(config) && phase == Phase.AwaitBlast && explosions.Count < priorCount)
-            overlapAttempted = false;
+            currentFloor.OverlapAttempted = false;
         return true;
     }
 
     private void WaitForBlast(GameLocation mine, Farmer farmer, ModConfig config)
     {
+        FloorState currentFloor = floor!;
+        var explosions = currentFloor.Explosions;
         if (explosions.Count == 0)
         {
-            overlapAttempted = false;
-            holdForBlastLoot = false;
-            blastRetreat = null;
-            overlapRoutes = null;
-            profitBlasts.Clear();
-            if (floorCombat is not null)
+            currentFloor.OverlapAttempted = false;
+            currentFloor.HoldForBlastLoot = false;
+            currentFloor.BlastRetreat = null;
+            routeCache.InvalidateOverlap();
+            currentFloor.ProfitBlasts.Clear();
+            if (currentFloor.FloorCombat is not null)
                 FinishFloorFight();
             else
                 ChangePhase(Phase.PlanFloor);
@@ -1045,14 +1023,14 @@ internal sealed partial class DescentRun
         armoredBugEvasion.Observe(mine, farmer);
         Func<Rectangle, Rectangle, Rectangle, bool>? permitsMove = armoredBugEvasion.NeedsAttention
             ? armoredBugEvasion.AllowsCrossing : null;
-        if (blastRetreat is Point retreat)
+        if (currentFloor.BlastRetreat is Point retreat)
         {
             if (permitsMove is not null && armoredBugEvasion.BlocksMove(farmer, navigation.NextWaypoint(route, farmer, retreat)))
             {
                 if (BlastEvasion.Find(mine, farmer, route, explosions, permitsMove, requireDamageAvoided: true) is Point alternate)
                 {
                     armoredBugEvasion.Reset();
-                    blastRetreat = retreat = alternate;
+                    currentFloor.BlastRetreat = retreat = alternate;
                 }
                 else
                 {
@@ -1075,43 +1053,58 @@ internal sealed partial class DescentRun
                 Handoff(farmer, helper.Translation.Get("status.blast-retreat-blocked"));
                 return;
             }
-            blastRetreat = null;
+            currentFloor.BlastRetreat = null;
         }
 
-        if (RefillsBlastQueue(config) && blastLootGrace == 0 && blastLootNeedsReview)
+        MiningItemPolicy policy = ItemPolicy(config);
+        bool refillsQueue = policy.HasTargets || config.MaxPendingExplosions > 2;
+        if (refillsQueue && currentFloor.BlastLootGrace == 0 && currentFloor.BlastLootNeedsReview)
         {
-            holdForBlastLoot = mine.debris.Count > 0 && PlanLoot(mine, farmer, config, destination: null, commit: false).Required;
-            blastLootNeedsReview = false;
+            currentFloor.HoldForBlastLoot = mine.debris.Count > 0 && PlanLoot(mine, farmer, config, destination: null, commit: false).Required;
+            currentFloor.BlastLootNeedsReview = false;
         }
-        else if (ItemPolicy(config).HasTargets && holdForBlastLoot
-            && !loot.HasPullToProtect(mine, farmer, GetMiningValue(farmer, config).HarvestScore))
+        else if (policy.HasTargets && currentFloor.HoldForBlastLoot)
         {
-            holdForBlastLoot = false;
-            overlapAttempted = false;
+            MiningValue valuation = GetMiningValue(farmer, config);
+            if (!loot.HasPullToProtect(mine, farmer, (id, _, _) => valuation.HarvestScore(id)))
+            {
+                currentFloor.HoldForBlastLoot = false;
+                currentFloor.OverlapAttempted = false;
+            }
         }
 
-        if (!overlapAttempted && allowProfitMining && CanPlanFloorBlasts && !findingExitWithBlast && floorCombat is null
-            && (!RefillsBlastQueue(config) || (blastLootGrace == 0 && !holdForBlastLoot))
-            && DecisionRules.CanScheduleBlast(explosions.Count, config.MaxPendingExplosions, bombsUsed, config.BombsPerFloor)
+        if (!currentFloor.OverlapAttempted && currentFloor.AllowProfitMining && CanPlanFloorBlasts
+            && !currentFloor.FindingExitWithBlast && currentFloor.FloorCombat is null
+            && (!refillsQueue || (currentFloor.BlastLootGrace == 0 && !currentFloor.HoldForBlastLoot))
+            && DecisionRules.CanScheduleBlast(explosions.Count, config.MaxPendingExplosions, currentFloor.BombsUsed, config.BombsPerFloor)
             && !armoredBugEvasion.NeedsAttention
             && Mining.CanPlanOverlap(config, explosions))
         {
             navigation.Stop();
             if (ContinueAfterSurvival(mine, farmer, config, nextTile: null, maintainBuffs: false))
             {
-                overlapAttempted = true;
-                ChangePhase(Phase.PlanFloor);
+                currentFloor.OverlapAttempted = true;
+                if (EvaluateOverlapMining(mine, farmer, config) is { } overlap)
+                    StartMining(overlap);
             }
             return;
         }
 
-        bool avoidBlastDamage = !config.AllowTankBombs || !CanTankPendingBlasts(farmer, config)
-            || explosions.Any(blast => blast.RequiresRetreat);
+        bool anyRequiresRetreat = false;
+        for (int i = 0; i < explosions.Count; i++)
+        {
+            if (explosions[i].RequiresRetreat)
+            {
+                anyRequiresRetreat = true;
+                break;
+            }
+        }
+        bool avoidBlastDamage = !config.AllowTankBombs || !CanTankPendingBlasts(farmer, config) || anyRequiresRetreat;
         if (BlastEvasion.Find(mine, farmer, route, explosions, permitsMove, avoidBlastDamage: avoidBlastDamage) is Point destination
             && MovementPending(SubmitMovement(mine, farmer, route, destination, allowProjectileWait: !avoidBlastDamage)))
             return;
 
-        if (ItemPolicy(config).HasTargets && !avoidBlastDamage && !holdForBlastLoot && blastLootGrace == 0
+        if (policy.HasTargets && !avoidBlastDamage && !currentFloor.HoldForBlastLoot && currentFloor.BlastLootGrace == 0
             && TryPrepositionForHarvest(mine, farmer, config))
             return;
 
@@ -1121,29 +1114,46 @@ internal sealed partial class DescentRun
         bool PreserveBlastClearance(Rectangle sweep)
         {
             Rectangle current = farmer.GetBoundingBox();
-            return explosions.All(blast => blast.HasDetonated || !blast.IntersectsDamage(sweep) || blast.IntersectsDamage(current));
+            for (int i = 0; i < explosions.Count; i++)
+            {
+                Mining.Pending pendingBlast = explosions[i];
+                if (!pendingBlast.HasDetonated && pendingBlast.IntersectsDamage(sweep) && !pendingBlast.IntersectsDamage(current))
+                    return false;
+            }
+            return true;
         }
     }
 
-    private bool CanTankPendingBlasts(Farmer farmer, ModConfig config) =>
-        DecisionRules.CanAcceptDamage(farmer.health,
-            explosions.Sum(blast => blast.HasDetonated ? 0 : blast.PotentialDamage(farmer)), config.MinimumBombHealth);
+    private bool CanTankPendingBlasts(Farmer farmer, ModConfig config)
+    {
+        var explosions = floor!.Explosions;
+        int totalDamage = 0;
+        for (int i = 0; i < explosions.Count; i++)
+        {
+            if (!explosions[i].HasDetonated)
+                totalDamage += explosions[i].PotentialDamage(farmer);
+        }
+        return DecisionRules.CanAcceptDamage(farmer.health, totalDamage, config.MinimumBombHealth);
+    }
 
     private bool RefillsBlastQueue(ModConfig config) => ItemPolicy(config).HasTargets || config.MaxPendingExplosions > 2;
 
     private bool TryPrepositionForHarvest(GameLocation mine, Farmer farmer, ModConfig config)
     {
+        FloorState currentFloor = floor!;
         Mining.Pending? pending = null;
         double fuse = double.PositiveInfinity;
-        foreach (Mining.Pending blast in explosions)
+        var explosions = currentFloor.Explosions;
+        for (int i = 0; i < explosions.Count; i++)
         {
-            if (blast.HasDetonated)
+            Mining.Pending activeBlast = explosions[i];
+            if (activeBlast.HasDetonated)
                 continue;
-            if (!blast.IsPlacedBomb)
+            if (!activeBlast.IsPlacedBomb)
                 return false;
-            if (!blast.RequiresRetreat && blast.FuseRemainingMilliseconds is double remaining && remaining < fuse)
+            if (!activeBlast.RequiresRetreat && activeBlast.FuseRemainingMilliseconds is double remaining && remaining < fuse)
             {
-                pending = blast;
+                pending = activeBlast;
                 fuse = remaining;
             }
         }
@@ -1153,13 +1163,13 @@ internal sealed partial class DescentRun
         RouteMap map = SafeRoutes(mine, farmer);
         double availableSeconds = fuse / 1000 - 0.15;
         double walkSeconds = Navigation.SecondsPerTile(farmer);
-        if (harvestBomb != pending)
+        if (currentFloor.HarvestBomb != pending)
         {
-            harvestBomb = pending;
-            harvestStand = FindHarvestStand();
+            currentFloor.HarvestBomb = pending;
+            currentFloor.HarvestStand = FindHarvestStand();
         }
 
-        if (harvestStand is Point destination && map.Distance(destination) is int distance
+        if (currentFloor.HarvestStand is Point destination && map.Distance(destination) is int distance
             && distance * walkSeconds <= availableSeconds)
         {
             if (!KeepsBlastPulls(mine, farmer, config, map, destination))
@@ -1168,7 +1178,7 @@ internal sealed partial class DescentRun
                 return true;
         }
 
-        harvestStand = null;
+        currentFloor.HarvestStand = null;
         return false;
 
         Point? FindHarvestStand()
@@ -1224,21 +1234,23 @@ internal sealed partial class DescentRun
         if (mine.debris.Count == 0 || navigation.NextWaypoint(map, farmer, destination) is not Point next)
             return true;
 
-        var valuation = GetMiningValue(farmer, config);
-        return !loot.HasPullToProtect(mine, farmer, valuation.HarvestScore)
-            || loot.CanLeadPullsTowards(mine, farmer, next, valuation.HarvestScore);
+        MiningValue valuation = GetMiningValue(farmer, config);
+        Func<string, int, Item?, double> score = (id, _, _) => valuation.HarvestScore(id);
+        return !loot.HasPullToProtect(mine, farmer, score)
+            || loot.CanLeadPullsTowards(mine, farmer, next, score);
     }
 
     private bool ContinueAfterSurvival(GameLocation mine, Farmer farmer, ModConfig config, Point? nextTile, bool maintainBuffs,
         Point? projectileStep = null)
     {
+        FloorState currentFloor = floor!;
         Rectangle playerBox = farmer.GetBoundingBox();
         ProjectileDefense? defense = MayInterruptMovement(mine, playerBox) ? PredictProjectiles(mine, farmer) : null;
-        Monster? focus = phase == Phase.FightFloorMonster && floorCombat is { } pursuit
+        Monster? focus = phase == Phase.FightFloorMonster && currentFloor.FloorCombat is { } pursuit
             && (pursuit.PriorityPursuit || pursuit.Target is Duggy)
             ? pursuit.Target : null;
         var support = survival.Tick(mine, farmer, nextTile, projectileStep, config, maintainBuffs,
-            allowWeaponSpecials: explosions.Count == 0, defense, TryProjectileStep, focus);
+            allowWeaponSpecials: currentFloor.Explosions.Count == 0, defense, TryProjectileStep, focus);
         if (support.Status == SurvivalStatus.Ready)
             return true;
         if (support.Status == SurvivalStatus.Evading)
@@ -1269,9 +1281,10 @@ internal sealed partial class DescentRun
             if (CrossesArmedBlast(sweep))
                 return false;
 
-            foreach (NPC npc in mine.characters)
+            var characters = mine.characters;
+            for (int i = 0; i < characters.Count; i++)
             {
-                if (npc is not Monster { Health: > 0, IsInvisible: false, DamageToFarmer: > 0 } monster
+                if (characters[i] is not Monster { Health: > 0, IsInvisible: false, DamageToFarmer: > 0 } monster
                     || monster is Mummy { reviveTimer.Value: > 0 })
                     continue;
 
@@ -1284,8 +1297,17 @@ internal sealed partial class DescentRun
         }
     }
 
-    private bool CrossesArmedBlast(Rectangle box) =>
-        explosions.Any(blast => !blast.HasDetonated && blast.IntersectsDamage(box));
+    private bool CrossesArmedBlast(Rectangle box)
+    {
+        var explosions = floor!.Explosions;
+        for (int i = 0; i < explosions.Count; i++)
+        {
+            Mining.Pending pendingBlast = explosions[i];
+            if (!pendingBlast.HasDetonated && pendingBlast.IntersectsDamage(box))
+                return true;
+        }
+        return false;
+    }
 
     private bool HasAbandonedExplosions(GameLocation mine) => abandonedExplosions?.TryGetValue(mine, out _) == true;
 
@@ -1307,42 +1329,66 @@ internal sealed partial class DescentRun
             abandonedExplosions = null;
     }
 
-    private bool MayInterruptMovement(GameLocation mine, Rectangle playerBox) =>
-        !single && !HasAbandonedExplosions(mine) && !CrossesArmedBlast(playerBox)
-        && !mine.temporarySprites.Any(sprite => sprite.bombRadius > 0 && !explosions.Any(blast => blast.TracksFuse(sprite)));
+    private bool MayInterruptMovement(GameLocation mine, Rectangle playerBox)
+    {
+        var explosions = floor!.Explosions;
+        int tick = Game1.ticks;
+        if (mayInterruptCheckedTick == tick && mayInterruptCheckedBox == playerBox
+            && mayInterruptExplosionsCount == explosions.Count)
+            return mayInterruptResult;
+
+        bool result = !single && !HasAbandonedExplosions(mine) && !CrossesArmedBlast(playerBox);
+        if (result)
+        {
+            var sprites = mine.temporarySprites;
+            for (int i = 0; i < sprites.Count; i++)
+            {
+                TemporaryAnimatedSprite sprite = sprites[i];
+                if (sprite.bombRadius <= 0)
+                    continue;
+
+                bool tracked = false;
+                for (int j = 0; j < explosions.Count; j++)
+                {
+                    if (explosions[j].TracksFuse(sprite))
+                    {
+                        tracked = true;
+                        break;
+                    }
+                }
+                if (!tracked)
+                {
+                    result = false;
+                    break;
+                }
+            }
+        }
+
+        mayInterruptCheckedTick = tick;
+        mayInterruptCheckedBox = playerBox;
+        mayInterruptExplosionsCount = explosions.Count;
+        mayInterruptResult = result;
+        return result;
+    }
 
     private void StartPickup(Farmer farmer, ModConfig config, RouteMap? plannedExit, bool canLeave)
     {
         SetPickupRings(farmer, config);
-        exitRoutes = plannedExit;
-        pickupCanLeave = canLeave;
-        pickupExitScanned = true;
+        routeCache.SetPickupExit(plannedExit, canLeave);
         ChangePhase(Phase.Collect);
     }
 
     private void Collect(GameLocation mine, Farmer farmer, ModConfig config)
     {
-        if (exitRoutes is { } previousExitRoutes && !previousExitRoutes.MatchesCharacterObstacles(mine, farmer))
-        {
-            exitRoutes = null;
-            pickupExitScanned = false;
-        }
-
-        if (!pickupExitScanned)
-        {
-            pickupExitScanned = true;
-            DescentPlanner.Action? departure = GetDescentPlan(mine, farmer, config);
-            exitRoutes = ScanPickupExit(mine, farmer, departure);
-            pickupCanLeave = departure is not null;
-        }
-
-        LootPlan plan = PlanLoot(mine, farmer, config, exitRoutes, PickupSearchOptions(mine, farmer), canLeave: pickupCanLeave);
-        pickupDestination = plan.Status == LootStatus.Move ? plan.StandingTile : null;
-        pickupDirectStep = plan.DirectStep;
+        FloorState currentFloor = floor!;
+        RouteMap? exitRoutes = routeCache.EnsureExitRoutes(mine, farmer, navigation, () => GetDescentPlan(mine, farmer, config));
+        LootPlan plan = PlanLoot(mine, farmer, config, exitRoutes, PickupSearchOptions(mine, farmer), canLeave: routeCache.PickupCanLeave);
+        currentFloor.PickupDestination = plan.Status == LootStatus.Move ? plan.StandingTile : null;
+        currentFloor.PickupDirectStep = plan.DirectStep;
         if (plan.Status != LootStatus.Planning)
         {
-            pickupPauseUsed = false;
-            pickupPlanningPosition = null;
+            currentFloor.PickupPauseUsed = false;
+            currentFloor.PickupPlanningPosition = null;
         }
 
         switch (plan.Status)
@@ -1351,7 +1397,7 @@ internal sealed partial class DescentRun
                 WaitForPickupPlan(mine, farmer, config);
                 break;
             case LootStatus.Complete:
-                if (blastLootGrace == 0)
+                if (currentFloor.BlastLootGrace == 0)
                     ChangePhase(Phase.PlanFloor);
                 break;
             case LootStatus.Move:
@@ -1360,11 +1406,12 @@ internal sealed partial class DescentRun
                 else if (Walk(mine, farmer, plan.StandingTile) is MoveStatus.Blocked or MoveStatus.TimedOut)
                     RejectPickupStop(farmer, plan.StandingTile);
                 else
-                    ticksInPhase = 0;
+                    currentFloor.TicksInPhase = 0;
                 break;
             case LootStatus.Waiting:
-                if (ItemPolicy(config).HasTargets && pickupCanLeave && blastLootGrace == 0
-                    && TryLeadPickupsToExit(mine, farmer, config, GetDescentPlan(mine, farmer, config)))
+                if (mine is MineShaft shaft && !armoredBugEvasion.HasThreats
+                    && ItemPolicy(config).HasTargets && routeCache.PickupCanLeave && currentFloor.BlastLootGrace == 0
+                    && TryLeadPickupsToExit(shaft, farmer, config, PlanMineDescent(shaft, farmer, config, allowPlacement: false)))
                     break;
                 navigation.Stop();
                 if (config.PauseWhilePullingLoot && !armoredBugEvasion.NeedsAttention
@@ -1385,9 +1432,10 @@ internal sealed partial class DescentRun
 
     private void HandlePickupCapacity(GameLocation mine, Farmer farmer, ModConfig config, LootPlan plan)
     {
+        FloorState currentFloor = floor!;
         LootInventoryBlock blocked = plan.InventoryBlock!;
         MiningItemPolicy policy = ItemPolicy(config);
-        if (policy.ShouldMakeRoom(blocked.Item.QualifiedItemId) || chestRewards.Contains(blocked.Drop))
+        if (policy.ShouldMakeRoom(blocked.Item.QualifiedItemId) || currentFloor.ChestRewards.Contains(blocked.Drop))
         {
             if (blocked.InMagnetRange)
             {
@@ -1396,11 +1444,11 @@ internal sealed partial class DescentRun
             }
             else if (InventoryCleanup.CanFreeSlot(farmer, config, policy, blocked.ProtectedIds))
             {
-                pickupDestination = plan.StandingTile;
+                currentFloor.PickupDestination = plan.StandingTile;
                 if (plan.DirectStep)
                     SteerPickup(mine, farmer, plan.StandingTile);
                 else if (MovementPending(Walk(mine, farmer, plan.StandingTile)))
-                    ticksInPhase = 0;
+                    currentFloor.TicksInPhase = 0;
                 else
                     RejectPickupStop(farmer, plan.StandingTile);
                 return;
@@ -1443,7 +1491,7 @@ internal sealed partial class DescentRun
         if (canFollow && armoredBugEvasion.AllowsTileCrossing(route, farmer, origin, destination)
             && SubmitMovement(mine, farmer, route, destination, steer: true) != MoveStatus.Blocked)
         {
-            ticksInPhase = 0;
+            floor!.TicksInPhase = 0;
             return;
         }
 
@@ -1454,26 +1502,44 @@ internal sealed partial class DescentRun
     private void RefreshPickupRoutes()
     {
         navigation.Stop();
-        routes = exitRoutes = null;
-        pickupExitScanned = false;
-        pickupDestination = null;
-        pickupDirectStep = false;
-        ticksInPhase = 0;
+        routeCache.InvalidateAll();
+        FloorState currentFloor = floor!;
+        currentFloor.PickupDestination = null;
+        currentFloor.PickupDirectStep = false;
+        currentFloor.TicksInPhase = 0;
     }
 
     private bool CanPausePickup(GameLocation mine, Farmer farmer)
     {
-        if (explosions.Count > 0 || HasAbandonedExplosions(mine)
-            || mine.temporarySprites.Any(sprite => sprite.bombRadius > 0))
+        if (floor!.Explosions.Count > 0 || HasAbandonedExplosions(mine))
             return false;
+
+        var sprites = mine.temporarySprites;
+        for (int i = 0; i < sprites.Count; i++)
+        {
+            if (sprites[i].bombRadius > 0)
+                return false;
+        }
 
         Rectangle nearby = farmer.GetBoundingBox();
         nearby.Inflate(128, 128);
-        return !mine.characters.Any(npc => npc is Monster { Health: > 0, IsInvisible: false, DamageToFarmer: > 0 } monster
+        var characters = mine.characters;
+        for (int i = 0; i < characters.Count; i++)
+        {
+            if (characters[i] is Monster { Health: > 0, IsInvisible: false, DamageToFarmer: > 0 } monster
                 && monster is not Mummy { reviveTimer.Value: > 0 } && nearby.Intersects(monster.GetBoundingBox()))
-            && !mine.projectiles.Any(shot => !shot.destroyMe
+                return false;
+        }
+
+        foreach (Projectile shot in mine.projectiles)
+        {
+            if (!shot.destroyMe
                 && (shot is BasicProjectile basic && basic.collisionBehavior == BasicProjectile.explodeOnImpact
-                    || !shot.damagesMonsters.Value && nearby.Intersects(shot.getBoundingBox())));
+                    || !shot.damagesMonsters.Value && nearby.Intersects(shot.getBoundingBox())))
+                return false;
+        }
+
+        return true;
     }
 
     private LootSearchOptions PickupSearchOptions(GameLocation mine, Farmer farmer) =>
@@ -1481,85 +1547,96 @@ internal sealed partial class DescentRun
 
     private void WaitForPickupPlan(GameLocation mine, Farmer farmer, ModConfig config)
     {
+        FloorState currentFloor = floor!;
         navigation.Stop();
-        if (ticksInPhase > 0)
-            ticksInPhase--;
+        if (currentFloor.TicksInPhase > 0)
+            currentFloor.TicksInPhase--;
         Point position = farmer.StandingPixel;
-        if (config.PauseWhilePlanningPickup && !pickupPauseUsed && pickupPlanningPosition == position
+        if (config.PauseWhilePlanningPickup && !currentFloor.PickupPauseUsed && currentFloor.PickupPlanningPosition == position
             && loot.PlanningElapsedMilliseconds >= PickupPauseThresholdMilliseconds
             && !armoredBugEvasion.NeedsAttention && !survival.IsHandlingObstruction && CanPausePickup(mine, farmer)
             && automaticInventory.TryPausePickup(farmer, InventoryPauseReason.PickupPlanning))
-            pickupPauseUsed = true;
-        pickupPlanningPosition = position;
+            currentFloor.PickupPauseUsed = true;
+        currentFloor.PickupPlanningPosition = position;
     }
 
     private void CancelPickupPlanning()
     {
         if (automaticInventory.IsPickupPause)
             automaticInventory.Close();
-        pickupPauseUsed = false;
-        pickupPlanningPosition = null;
-        if (pickupDirectStep)
-            pickupDestination = null;
-        pickupDirectStep = false;
+        if (floor is { } currentFloor)
+        {
+            currentFloor.PickupPauseUsed = false;
+            currentFloor.PickupPlanningPosition = null;
+            if (currentFloor.PickupDirectStep)
+                currentFloor.PickupDestination = null;
+            currentFloor.PickupDirectStep = false;
+        }
         loot.CancelRoutePlanning();
     }
 
-    private RouteMap? ScanPickupExit(GameLocation mine, Farmer farmer, DescentPlanner.Action? descent)
-    {
-        if (descent is not { Place: false })
-            return null;
-        if (exitRoutes is { } cached && cached.Origin == descent.Stand && (mine is not MineShaft || cached.MatchesCharacterObstacles(mine, farmer)))
-            return cached;
-
-        return exitRoutes = navigation.Scan(mine, farmer, descent.Stand);
-    }
+    private RouteMap? ScanPickupExit(GameLocation mine, Farmer farmer, DescentPlanner.Action? descent) =>
+        routeCache.ScanPickupExit(mine, farmer, navigation, descent);
 
     private LootPlan PlanLoot(GameLocation mine, Farmer farmer, ModConfig config, RouteMap? destination,
         LootSearchOptions? searchOptions = null, bool commit = true, bool canLeave = false)
     {
+        FloorState currentFloor = floor!;
         MiningItemPolicy policy = ItemPolicy(config);
-        var valuation = GetMiningValue(farmer, config);
+        MiningValue valuation = GetMiningValue(farmer, config);
         double timeValue = HarvestTimeValue(mine, farmer, config) ?? Mining.TimeValuePerSecond(mine, farmer, config);
         RouteMap map = Routes(mine, farmer);
         bool throughput = policy.HasTargets;
-        int? magneticRadius = !commit && config.AutoSwitchMiningRings && explosions.Count == 0
+        int? magneticRadius = !commit && config.AutoSwitchMiningRings && currentFloor.Explosions.Count == 0
             ? ringLoadouts.PickupRadius(farmer) : null;
-        return loot.Plan(mine, farmer, map, destination, throughput ? valuation.HarvestScore : valuation.Get,
+        Func<string, int, Item?, double> value = throughput
+            ? (id, _, _) => valuation.HarvestScore(id)
+            : valuation.Get;
+        Func<string, bool>? canFreeSlotFor = policy.DiscardOrder.Length > 0
+            ? id => InventoryCleanup.CanFreeSlot(farmer, config, policy, [id])
+            : null;
+        return loot.Plan(mine, farmer, map, destination, value,
             timeValue * Navigation.SecondsPerTile(farmer), timeValue * Mining.PickupSettleSeconds,
-            config.PickupDetourLimit, policy, chestRewards, nextWaypoint: tile => armoredBugEvasion.HasThreats
+            config.PickupDetourLimit, policy, currentFloor.ChestRewards, nextWaypoint: tile => armoredBugEvasion.HasThreats
                 ? armoredBugEvasion.NextCombatTile(map, farmer, tile) : navigation.NextWaypoint(map, farmer, tile),
             searchOptions: searchOptions, commit: commit, preferExitProgress: throughput && canLeave && mine is not VolcanoDungeon,
-            magneticRadius: magneticRadius, chestRewardsOnly: MineExpedition.ReachedTarget(mine, config));
+            magneticRadius: magneticRadius, chestRewardsOnly: MineExpedition.ReachedTarget(mine, config),
+            canFreeSlotFor: canFreeSlotFor);
     }
 
-    private MiningItemPolicy ItemPolicy(ModConfig config) => config.ItemPolicy(floor!);
+    private MiningItemPolicy ItemPolicy(ModConfig config) => config.ItemPolicy(floor!.Location);
 
     private MiningValue GetMiningValue(Farmer farmer, ModConfig config)
     {
+        FloorState currentFloor = floor!;
         MiningItemPolicy policy = ItemPolicy(config);
-        if (miningValuation is not { } valuation || !ReferenceEquals(valuation.Prices, config.ItemValues)
+        if (currentFloor.MiningValuation is not { } valuation || !ReferenceEquals(valuation.Prices, config.ItemValues)
             || !ReferenceEquals(valuation.Policy, policy))
-            miningValuation = valuation = (config.ItemValues, policy, new MiningValue(farmer, config, policy));
+            currentFloor.MiningValuation = valuation = (config.ItemValues, policy, new MiningValue(farmer, config, policy));
         return valuation.Value;
     }
 
     private bool TryLeadPickupsToExit(GameLocation mine, Farmer farmer, ModConfig config, DescentPlanner.Action? descent)
     {
-        if (!ItemPolicy(config).HasTargets || blastLootGrace > 0 || armoredBugEvasion.HasThreats
+        if (!ItemPolicy(config).HasTargets || floor!.BlastLootGrace > 0 || armoredBugEvasion.HasThreats
             || descent is not { Place: false, Volcano: null } || Stairs.IsWithinReach(farmer, descent.Tile)
             || !CanContinueLeadingPulls(mine, farmer, config, descent.Stand))
             return false;
 
         StartDescent(descent);
-        leadingPullsToExit = true;
+        floor.LeadingPullsToExit = true;
         SetPickupRings(farmer, config);
         return true;
     }
 
-    private bool CanContinueLeadingPulls(GameLocation mine, Farmer farmer, ModConfig config, Point destination) =>
-        !armoredBugEvasion.HasThreats && navigation.NextWaypoint(Routes(mine, farmer), farmer, destination) is Point step
-        && loot.CanLeadPullsTowards(mine, farmer, step, GetMiningValue(farmer, config).HarvestScore);
+    private bool CanContinueLeadingPulls(GameLocation mine, Farmer farmer, ModConfig config, Point destination)
+    {
+        if (armoredBugEvasion.HasThreats || navigation.NextWaypoint(Routes(mine, farmer), farmer, destination) is not Point step)
+            return false;
+
+        MiningValue valuation = GetMiningValue(farmer, config);
+        return loot.CanLeadPullsTowards(mine, farmer, step, (id, _, _) => valuation.HarvestScore(id));
+    }
 
     private bool PrepareToLeave(GameLocation mine, Farmer farmer, ModConfig config, bool atExit)
     {
@@ -1580,7 +1657,7 @@ internal sealed partial class DescentRun
 
     private void SetPickupRings(Farmer farmer, ModConfig config)
     {
-        if (config.AutoSwitchMiningRings && explosions.Count == 0)
+        if (config.AutoSwitchMiningRings && floor!.Explosions.Count == 0)
             ringLoadouts.SetScene(farmer, magnetism: true);
     }
 
@@ -1605,11 +1682,12 @@ internal sealed partial class DescentRun
         DescentPlanner.Plan(shaft, farmer, () => SafeRoutes(shaft, farmer), config, () => PlanShaft(shaft, farmer, config).Levels,
             allowPlacement && CanPlaceStaircase(shaft, farmer)
                 && (!CanClearInfested(shaft) || config.PreferInfestedStaircase || ShouldDescendFirst(shaft, config)),
-            testedPlacements.Contains, DescentWalkFailed, avoidStanding, knownExits);
+            floor!.TestedPlacements.Contains, DescentWalkFailed, avoidStanding, knownExits);
 
     private bool TryRefreshMineExit(MineShaft mine, Farmer farmer, ModConfig config, bool requireShaft = false)
     {
-        if ((single && !MineExpedition.IsOrdinaryMine(mine)) || explosions.Count != 0)
+        FloorState currentFloor = floor!;
+        if ((single && !MineExpedition.IsOrdinaryMine(mine)) || currentFloor.Explosions.Count != 0)
             return false;
 
         // Check interaction range every update. Rank the whole floor periodically while walking.
@@ -1618,22 +1696,36 @@ internal sealed partial class DescentRun
         if (exits.Count == 0)
             return false;
         if (requireShaft)
-            exits = exits.Where(exit => exit.IsShaft).ToArray();
+        {
+            List<MineExit>? shafts = null;
+            for (int i = 0; i < exits.Count; i++)
+            {
+                if (exits[i].IsShaft)
+                    (shafts ??= []).Add(exits[i]);
+            }
+            if (shafts is null)
+                return false;
+            exits = shafts;
+        }
+        if (phase == Phase.WalkToExit && exits.Count == 1
+            && exits[0].Tile == currentFloor.TargetExit.Tile && exits[0].IsShaft == currentFloor.TargetExit.IsShaft)
+            return false;
         if (PlanMineDescent(mine, farmer, config, allowPlacement: false, knownExits: exits) is not { } better)
             return false;
 
         if (phase is Phase.WalkToExit or Phase.WalkToPlace)
         {
             bool placing = phase == Phase.WalkToPlace;
-            if (!placing && better.Tile == targetExit.Tile && better.Shaft == targetExit.IsShaft && better.Stand == stand)
+            if (!placing && better.Tile == currentFloor.TargetExit.Tile && better.Shaft == currentFloor.TargetExit.IsShaft
+                && better.Stand == currentFloor.Stand)
                 return false;
 
-            var currentTile = placing ? target : targetExit.Tile;
-            if ((placing || Stairs.HasExitAt(mine, targetExit))
-                && (Stairs.IsWithinReach(farmer, currentTile) ? 0 : SafeRoutes(mine, farmer).Distance(stand)) is int distance)
+            var currentTile = placing ? currentFloor.Target : currentFloor.TargetExit.Tile;
+            if ((placing || Stairs.HasExitAt(mine, currentFloor.TargetExit))
+                && (Stairs.IsWithinReach(farmer, currentTile) ? 0 : SafeRoutes(mine, farmer).Distance(currentFloor.Stand)) is int distance)
             {
-                int fall = better.Shaft || !placing && targetExit.IsShaft ? PlanShaft(mine, farmer, config).Levels : 0;
-                var currentRank = DescentChoice.Rank(placing, !placing && targetExit.IsShaft ? fall : 0, distance,
+                int fall = better.Shaft || !placing && currentFloor.TargetExit.IsShaft ? PlanShaft(mine, farmer, config).Levels : 0;
+                var currentRank = DescentChoice.Rank(placing, !placing && currentFloor.TargetExit.IsShaft ? fall : 0, distance,
                     config.StairDetourLimit, config.ShaftDetourPerFloor);
                 if (DescentChoice.Rank(false, better.Shaft ? fall : 0, better.WalkTiles,
                     config.StairDetourLimit, config.ShaftDetourPerFloor).CompareTo(currentRank) >= 0)
@@ -1649,16 +1741,17 @@ internal sealed partial class DescentRun
         Stairs.Has(farmer) && mine.shouldCreateLadderOnThisLevel();
 
     private bool CanClearInfested(MineShaft mine) =>
-        !infestedClearFinished && MustClearMonsters(mine) && mine.shouldCreateLadderOnThisLevel();
+        !floor!.InfestedClearFinished && MustClearMonsters(mine) && mine.shouldCreateLadderOnThisLevel();
 
     private (int Levels, int Damage) PlanShaft(MineShaft mine, Farmer farmer, ModConfig config)
     {
         if (!config.AutoShafts || !MineExpedition.IsSkullCavern(mine))
             return default;
 
-        var (levels, damage) = Stairs.ForecastShaft(mine, config.PredictShaftDepth);
+        FloorState currentFloor = floor!;
+        var (levels, damage) = currentFloor.GetShaftForecast(mine, config.PredictShaftDepth);
         bool safe = DecisionRules.CanAcceptDamage(farmer.health, damage, config.ShaftMinimumHealth)
-            || (config.HealBeforeRiskyActions && explosions.Count == 0
+            || (config.HealBeforeRiskyActions && currentFloor.Explosions.Count == 0
                 && DecisionRules.CanAcceptDamage(survival.HealthAfterAvailableRiskHealing(farmer, config),
                     damage, config.ShaftMinimumHealth));
         return safe ? (levels, damage) : default;
@@ -1666,24 +1759,26 @@ internal sealed partial class DescentRun
 
     private void StartDescent(DescentPlanner.Action plan)
     {
-        leadingPullsToExit = false;
+        FloorState currentFloor = floor!;
+        currentFloor.LeadingPullsToExit = false;
         if (plan.Volcano is { } action)
         {
             StartVolcanoAction(VolcanoGoal.Exit, action);
             return;
         }
-        stand = plan.Stand;
+        currentFloor.Stand = plan.Stand;
         if (plan.Place)
-            target = plan.Tile;
+            currentFloor.Target = plan.Tile;
         else
-            targetExit = new MineExit(plan.Tile, plan.Shaft);
+            currentFloor.TargetExit = new MineExit(plan.Tile, plan.Shaft);
         ChangePhase(plan.Place ? Phase.WalkToPlace : Phase.WalkToExit);
     }
 
     private void PreparePlacedLadderExit(Farmer farmer, bool fastStaircases)
     {
-        if (!fastStaircases || Stairs.IsWithinReach(farmer, targetExit.Tile))
-            stand = farmer.TilePoint;
+        FloorState currentFloor = floor!;
+        if (!fastStaircases || Stairs.IsWithinReach(farmer, currentFloor.TargetExit.Tile))
+            currentFloor.Stand = farmer.TilePoint;
         ChangePhase(Phase.WalkToExit);
     }
 
@@ -1698,6 +1793,8 @@ internal sealed partial class DescentRun
         if (TryRefreshMineExit(mine, farmer, config))
             return;
 
+        FloorState currentFloor = floor!;
+        MineExit targetExit = currentFloor.TargetExit;
         var (levels, damage) = targetExit.IsShaft ? PlanShaft(mine, farmer, config) : default;
         if (!Stairs.HasExitAt(mine, targetExit) || (targetExit.IsShaft && levels == 0))
         {
@@ -1709,29 +1806,29 @@ internal sealed partial class DescentRun
         }
 
         bool inReach = Stairs.IsWithinReach(farmer, targetExit.Tile);
-        if (leadingPullsToExit && !inReach && !CanContinueLeadingPulls(mine, farmer, config, stand))
+        if (currentFloor.LeadingPullsToExit && !inReach && !CanContinueLeadingPulls(mine, farmer, config, currentFloor.Stand))
         {
-            leadingPullsToExit = false;
+            currentFloor.LeadingPullsToExit = false;
             if (!PrepareToLeave(mine, farmer, config, atExit: false))
                 return;
         }
-        MoveStatus move = inReach ? MoveStatus.Arrived : Walk(mine, farmer, stand);
+        MoveStatus move = inReach ? MoveStatus.Arrived : Walk(mine, farmer, currentFloor.Stand);
         if (DescentWalkPending(mine, farmer, config, move))
             return;
         if (move == MoveStatus.Blocked)
         {
             if (!single)
             {
-                RecordFailedWalk(mine, farmer, stand);
+                RecordFailedWalk(mine, farmer, currentFloor.Stand);
                 ReplanFloor();
             }
             else
                 Handoff(farmer, helper.Translation.Get("status.exit-unreachable"));
             return;
         }
-        routes = null;
+        routeCache.InvalidateAll();
         if (!single && !targetExit.IsShaft && config.AutoShafts
-            && GetDescentPlan(mine, farmer, config) is { Shaft: true })
+            && PlanMineDescent(mine, farmer, config, allowPlacement: false) is { Shaft: true })
         {
             ChangePhase(Phase.PlanFloor);
             return;
@@ -1756,8 +1853,10 @@ internal sealed partial class DescentRun
         }
         monitor.Log($"Used a {(targetExit.IsShaft ? "shaft" : "ladder")} at {targetExit.Tile.X},{targetExit.Tile.Y} on mine level {MineExpedition.Level(mine)}. Tick {Game1.ticks}, skipped centering {inReach}.",
             LogLevel.Trace);
-        StartAction(new FloorTransition.Mine(targetExit.IsShaft,
-            targetExit.IsShaft ? null : MineExpedition.Level(mine) + 1));
+        var transition = new FloorTransition.Mine(targetExit.IsShaft,
+            targetExit.IsShaft ? null : MineExpedition.Level(mine) + 1);
+        transition.ObserveRequest(mine);
+        StartAction(transition);
     }
 
     private void PlanSinglePlacement(MineShaft mine, Farmer farmer)
@@ -1769,11 +1868,12 @@ internal sealed partial class DescentRun
         }
 
         RouteMap map = Routes(mine, farmer);
+        var tested = floor!.TestedPlacements;
         foreach (Point location in map.Tiles)
         {
             if (map.Distance(location) is not int distance || distance > 8)
                 break;
-            if (DescentPlanner.FindPlacementBeside(mine, farmer, location, testedPlacements.Contains) is not Point tile)
+            if (DescentPlanner.FindPlacementBeside(mine, farmer, location, tested.Contains) is not Point tile)
                 continue;
 
             StartDescent(new DescentPlanner.Action(location, tile, Place: true, Shaft: false, distance));
@@ -1793,24 +1893,25 @@ internal sealed partial class DescentRun
         if (TryRefreshMineExit(mine, farmer, config))
             return;
 
-        bool inReach = !single && Stairs.CanPlace(mine, farmer, target);
-        MoveStatus move = inReach ? MoveStatus.Arrived : Walk(mine, farmer, stand);
+        FloorState currentFloor = floor!;
+        bool inReach = !single && Stairs.CanPlace(mine, farmer, currentFloor.Target);
+        MoveStatus move = inReach ? MoveStatus.Arrived : Walk(mine, farmer, currentFloor.Stand);
         if (DescentWalkPending(mine, farmer, config, move))
             return;
         if (move == MoveStatus.Blocked)
         {
             if (!single)
             {
-                RecordFailedWalk(mine, farmer, stand);
+                RecordFailedWalk(mine, farmer, currentFloor.Stand);
                 ReplanFloor();
             }
-            else if (MummyCutsOff(mine, farmer, stand))
+            else if (MummyCutsOff(mine, farmer, currentFloor.Stand))
                 PlanSinglePlacement(mine, farmer);
             else
                 Handoff(farmer, helper.Translation.Get("status.staircase-route-blocked"));
             return;
         }
-        routes = null;
+        routeCache.InvalidateAll();
         if (!PrepareToLeave(mine, farmer, config, atExit: false))
             return;
         if (!single && GetDescentPlan(mine, farmer, config) is { Place: false })
@@ -1819,19 +1920,19 @@ internal sealed partial class DescentRun
             return;
         }
         SetLuckRings(farmer, config);
-        if (!Stairs.TryPlace(mine, farmer, target))
+        if (!Stairs.TryPlace(mine, farmer, currentFloor.Target))
         {
-            testedPlacements.Add(target);
+            currentFloor.TestedPlacements.Add(currentFloor.Target);
             if (single)
                 PlanSinglePlacement(mine, farmer);
             else
                 ReplanFloor();
             return;
         }
-        monitor.Log($"Placed a staircase at {target.X},{target.Y} on mine level {MineExpedition.Level(mine)}. Tick {Game1.ticks}, skipped centering {inReach}.",
+        monitor.Log($"Placed a staircase at {currentFloor.Target.X},{currentFloor.Target.Y} on mine level {MineExpedition.Level(mine)}. Tick {Game1.ticks}, skipped centering {inReach}.",
             LogLevel.Trace);
-        stand = farmer.TilePoint;
-        targetExit = new MineExit(target, IsShaft: false);
+        currentFloor.Stand = farmer.TilePoint;
+        currentFloor.TargetExit = new MineExit(currentFloor.Target, IsShaft: false);
         ChangePhase(Phase.AwaitLadder);
     }
 
@@ -1845,13 +1946,14 @@ internal sealed partial class DescentRun
 
     private void PlanMineExitSearch(MineShaft mine, Farmer farmer, ModConfig config)
     {
+        FloorState currentFloor = floor!;
         SetLuckRings(farmer, config);
         if (CanClearInfested(mine))
         {
             ChangePhase(Phase.ClearInfested);
             return;
         }
-        if (searches >= config.FindExitAttempts)
+        if (currentFloor.Searches >= config.FindExitAttempts)
         {
             Handoff(farmer, helper.Translation.Get("status.exit-search-limit"));
             return;
@@ -1872,30 +1974,30 @@ internal sealed partial class DescentRun
             && PlanNearbyStone(mine, map, StonePurpose.Exit, filter: predictsExit))
             return;
 
-        blast = CanPlanFloorBlasts
-            ? Mining.Plan(mine, farmer, map, config, config.BombsPerFloor - bombsUsed,
+        currentFloor.Blast = CanPlanFloorBlasts
+            ? Mining.Plan(mine, farmer, map, config, config.BombsPerFloor - currentFloor.BombsUsed,
                 survival.HealthAfterAvailableRiskHealing(farmer, config), findExit: true,
                 isRejectedStand: tile => DescentWalkFailed(map, tile)).Actions.FirstOrDefault()
             : null;
-        if (blast is not null)
+        if (currentFloor.Blast is not null)
         {
-            findingExitWithBlast = true;
-            updatesUntilCombatExitScan = 0;
-            stand = blast.Stand;
+            currentFloor.FindingExitWithBlast = true;
+            currentFloor.UpdatesUntilCombatExitScan = 0;
+            currentFloor.Stand = currentFloor.Blast.Stand;
             ChangePhase(Phase.WalkToBlast);
             return;
         }
 
-        if (preferExitMonster && PlanFloorFight(mine, farmer, config, infested: false))
+        if (currentFloor.PreferExitMonster && PlanFloorFight(mine, farmer, config, infested: false))
             return;
 
         if (canPickaxe && PlanNearbyStone(mine, map, StonePurpose.Exit))
         {
-            preferExitMonster = true;
+            currentFloor.PreferExitMonster = true;
             return;
         }
 
-        if (preferExitMonster || !PlanFloorFight(mine, farmer, config, infested: false))
+        if (currentFloor.PreferExitMonster || !PlanFloorFight(mine, farmer, config, infested: false))
             Handoff(farmer, helper.Translation.Get("status.exit-no-targets"));
     }
 
@@ -1903,8 +2005,9 @@ internal sealed partial class DescentRun
     {
         RouteMap previous = SafeRoutes(mine, farmer);
         var failedWalk = (previous.Origin, failedStand);
-        if (!failedDescentWalks.TryGetValue(failedWalk, out HashSet<Point?>? firstSteps))
-            failedDescentWalks.Add(failedWalk, firstSteps = []);
+        var failedWalks = floor!.FailedDescentWalks;
+        if (!failedWalks.TryGetValue(failedWalk, out HashSet<Point?>? firstSteps))
+            failedWalks.Add(failedWalk, firstSteps = []);
         if (firstSteps.Add(failedWaypoint ?? previous.NextStep(failedStand)))
             monitor.Log($"Could not walk from {previous.Origin} to descent stand {failedStand} on mine level {MineExpedition.Level(mine)}. Replanning.",
                 LogLevel.Trace);
@@ -1912,20 +2015,21 @@ internal sealed partial class DescentRun
 
     private void ReplanFloor()
     {
-        routes = exitRoutes = null;
-        ChangePhase(single && floor is VolcanoDungeon ? Phase.Inspect : Phase.PlanFloor);
+        routeCache.InvalidateAll();
+        ChangePhase(single && floor!.Location is VolcanoDungeon ? Phase.Inspect : Phase.PlanFloor);
     }
 
     private bool DescentWalkFailed(RouteMap map, Point stand) =>
-        failedDescentWalks.TryGetValue((map.Origin, stand), out HashSet<Point?>? firstSteps)
+        floor!.FailedDescentWalks.TryGetValue((map.Origin, stand), out HashSet<Point?>? firstSteps)
         && (firstSteps.Contains(map.Origin) || firstSteps.Contains(map.NextStep(stand)));
 
     private bool TryOpenDescentRoute(MineShaft mine, Farmer farmer, ModConfig config, RouteMap map, bool canPlace)
     {
-        if (searches >= config.FindExitAttempts || explosions.Count > 0)
+        FloorState currentFloor = floor!;
+        if (currentFloor.Searches >= config.FindExitAttempts || currentFloor.Explosions.Count > 0)
             return false;
 
-        int remaining = config.BombsPerFloor - bombsUsed;
+        int remaining = config.BombsPerFloor - currentFloor.BombsUsed;
         var obstacles = MineObstacle.Find(mine, farmer, allowBlast: CanPlanFloorBlasts && remaining > 0);
         if (obstacles.Count == 0)
             return false;
@@ -1947,15 +2051,15 @@ internal sealed partial class DescentRun
             ? (from, to) => armoredBugEvasion.AllowsTileCrossing(map, farmer, from, to)
             : null;
         bool RejectedStand(Point tile) => DescentWalkFailed(map, tile);
-        bool RejectedUse(MineObstacle.Approach path) => failedMineObstacleHits.Contains((path.Tile, path.Stand));
-        var blocked = approaches.Count == 0 ? null
-            : navigation.FindBlockingObstacle(mine, farmer, map, obstacles, approaches.Contains, RejectedStand, RejectedUse, crossing);
-        if (blocked is null && canPlace)
-            blocked = navigation.FindBlockingObstacle(mine, farmer, map, obstacles,
-                tile => !RejectedStand(tile)
-                    && DescentPlanner.FindPlacementBeside(mine, farmer, tile, testedPlacements.Contains).HasValue,
-                RejectedStand, RejectedUse, crossing);
-        if (blocked is null && approaches.Count == 0 && !mine.ladderHasSpawned && MineExpedition.IsOrdinaryMine(mine)
+        bool RejectedUse(MineObstacle.Approach path) => currentFloor.FailedMineObstacleHits.Contains((path.Tile, path.Stand));
+
+        var goalPriorities = new List<Func<Point, bool>>(3);
+        if (approaches.Count > 0)
+            goalPriorities.Add(approaches.Contains);
+        if (canPlace)
+            goalPriorities.Add(tile => !RejectedStand(tile)
+                && DescentPlanner.FindPlacementBeside(mine, farmer, tile, currentFloor.TestedPlacements.Contains).HasValue);
+        if (approaches.Count == 0 && !mine.ladderHasSpawned && MineExpedition.IsOrdinaryMine(mine)
             && !MustClearMonsters(mine) && MineExpedition.CanDescend(mine))
         {
             var stoneStands = new HashSet<Point>();
@@ -1973,9 +2077,14 @@ internal sealed partial class DescentRun
             }
 
             if (stoneStands.Count > 0)
-                blocked = navigation.FindBlockingObstacle(mine, farmer, map, obstacles, stoneStands.Contains,
-                    RejectedStand, RejectedUse, crossing);
+                goalPriorities.Add(stoneStands.Contains);
         }
+
+        if (goalPriorities.Count == 0)
+            return false;
+
+        MineObstacle.Approach? blocked = navigation.FindBlockingObstacle(mine, farmer, map, obstacles,
+            goalPriorities, RejectedStand, RejectedUse, crossing);
         if (blocked is not { } route)
             return false;
 
@@ -1986,22 +2095,24 @@ internal sealed partial class DescentRun
             return true;
         }
 
-        blast = Mining.Plan(mine, farmer, map, config, remaining,
+        currentFloor.Blast = Mining.Plan(mine, farmer, map, config, remaining,
             survival.HealthAfterAvailableRiskHealing(farmer, config), findExit: true, routeRock: route.Tile,
             isRejectedStand: tile => DescentWalkFailed(map, tile)).Actions.FirstOrDefault();
-        if (blast is null)
+        if (currentFloor.Blast is null)
             return false;
 
-        findingExitWithBlast = true;
-        updatesUntilCombatExitScan = 0;
-        stand = blast.Stand;
+        currentFloor.FindingExitWithBlast = true;
+        currentFloor.UpdatesUntilCombatExitScan = 0;
+        currentFloor.Stand = currentFloor.Blast.Stand;
         ChangePhase(Phase.WalkToBlast);
         return true;
     }
 
     private void ClearInfested(MineShaft mine, Farmer farmer, ModConfig config)
     {
-        if (ticksInPhase > 1 && ticksInPhase % CombatExitScanInterval != 0 && ticksInPhase < MapChangeTimeout)
+        FloorState currentFloor = floor!;
+        if (currentFloor.TicksInPhase > 1 && currentFloor.TicksInPhase % CombatExitScanInterval != 0
+            && currentFloor.TicksInPhase < MapChangeTimeout)
             return;
 
         if (GetDescentPlan(mine, farmer, config) is not null)
@@ -2014,31 +2125,44 @@ internal sealed partial class DescentRun
             return;
 
         // Native multiplayer ladder events can arrive after the last monster is removed.
-        if (ticksInPhase >= MapChangeTimeout || (remaining > 0
-            && !mine.characters.OfType<Monster>().Any(monster => monster.IsInvisible || monster.Health <= 0)))
+        bool hasHiddenOrDyingMonster = false;
+        if (remaining > 0)
         {
-            infestedClearFinished = true;
+            var characters = mine.characters;
+            for (int i = 0; i < characters.Count; i++)
+            {
+                if (characters[i] is Monster monster && (monster.IsInvisible || monster.Health <= 0))
+                {
+                    hasHiddenOrDyingMonster = true;
+                    break;
+                }
+            }
+        }
+        if (currentFloor.TicksInPhase >= MapChangeTimeout || (remaining > 0 && !hasHiddenOrDyingMonster))
+        {
+            currentFloor.InfestedClearFinished = true;
             ChangePhase(Phase.PlanFloor);
         }
     }
 
     private bool TryPursuePriorityMonster(GameLocation mine, Farmer farmer, ModConfig config, bool dragonToothOnly = false)
     {
-        if (single || explosions.Count != 0 || (dragonToothOnly ? !ItemPolicy(config).IsHarvestTarget(DragonToothId)
+        FloorState currentFloor = floor!;
+        if (single || currentFloor.Explosions.Count != 0 || (dragonToothOnly ? !ItemPolicy(config).IsHarvestTarget(DragonToothId)
             : !config.PrioritizeSpecialSlimes && config.PriorityMonsterNames.Length == 0))
             return false;
 
-        RouteMap? routes = null;
-        if (FloorCombat.FindPursuit(mine, farmer, () => routes ??= SafeRoutes(mine, farmer), config, attemptedFloorMonsters,
+        RouteMap? safeMap = null;
+        if (FloorCombat.FindPursuit(mine, farmer, () => safeMap ??= SafeRoutes(mine, farmer), config, currentFloor.AttemptedFloorMonsters,
             () => CanBombMummy(mine, farmer, config, survival.HealthAfterAvailableRiskHealing(farmer, config)),
             dragonToothOnly) is not { } target)
             return false;
 
         BeginFloorFight(target.Monster, usesExitAttempt: false, farmer.StandingPixel, priorityPursuit: true);
-        stand = target.Stand;
+        currentFloor.Stand = target.Stand;
         ChangePhase(Phase.FightFloorMonster);
         if (mine is VolcanoDungeon volcano && target.LurkApproach is { } approach)
-            ApproachLavaLurk(volcano, farmer, floorCombat!, routes!, approach);
+            ApproachLavaLurk(volcano, farmer, currentFloor.FloorCombat!, safeMap!, approach);
         return true;
     }
 
@@ -2046,18 +2170,21 @@ internal sealed partial class DescentRun
         || mine is VolcanoDungeon && monster is LavaLurk && ItemPolicy(config).IsHarvestTarget(DragonToothId);
 
     private bool CanBombMummy(GameLocation mine, Farmer farmer, ModConfig config, int planningHealth) => CanPlanFloorBlasts
-        && Mining.HasUsableExplosive(mine, farmer, config, config.BombsPerFloor - bombsUsed, planningHealth);
+        && Mining.HasUsableExplosive(mine, farmer, config, config.BombsPerFloor - floor!.BombsUsed, planningHealth);
 
     private bool PlanFloorFight(GameLocation mine, Farmer farmer, ModConfig config, bool infested)
     {
+        FloorState currentFloor = floor!;
         int planningHealth = survival.HealthAfterAvailableRiskHealing(farmer, config);
         bool canBombMummy = CanBombMummy(mine, farmer, config, planningHealth);
         RouteMap map = SafeRoutes(mine, farmer);
         if (canBombMummy)
         {
-            foreach (Mummy mummy in mine.characters.OfType<Mummy>())
+            var characters = mine.characters;
+            for (int i = 0; i < characters.Count; i++)
             {
-                if (mummy.reviveTimer.Value <= 0 || attemptedFloorMonsters.Contains(mummy)
+                if (characters[i] is not Mummy mummy || mummy.reviveTimer.Value <= 0
+                    || currentFloor.AttemptedFloorMonsters.Contains(mummy)
                     || Mining.PlanMummyBlast(mine, farmer, map, config, mummy, planningHealth) is not { } finish)
                     continue;
 
@@ -2067,36 +2194,38 @@ internal sealed partial class DescentRun
             }
         }
 
-        if (FloorCombat.FindTarget(mine, farmer, map, config, attemptedFloorMonsters, infested, canBombMummy) is not { } target)
+        if (FloorCombat.FindTarget(mine, farmer, map, config, currentFloor.AttemptedFloorMonsters, infested, canBombMummy) is not { } target)
             return false;
 
         BeginFloorFight(target.Monster, usesExitAttempt: !infested, farmer.StandingPixel);
-        stand = target.Stand;
+        currentFloor.Stand = target.Stand;
         ChangePhase(Phase.FightFloorMonster);
         return true;
     }
 
     private void BeginFloorFight(Monster monster, bool usesExitAttempt, Point standingPixel, bool priorityPursuit = false)
     {
-        attemptedFloorMonsters.Add(monster);
-        floorCombat = new FloorCombat(monster, standingPixel, priorityPursuit);
-        replannedMummyBlast = false;
-        updatesUntilCombatExitScan = 0;
+        FloorState currentFloor = floor!;
+        currentFloor.AttemptedFloorMonsters.Add(monster);
+        currentFloor.FloorCombat = new FloorCombat(monster, standingPixel, priorityPursuit);
+        currentFloor.ReplannedMummyBlast = false;
+        currentFloor.UpdatesUntilCombatExitScan = 0;
         if (usesExitAttempt)
         {
-            searches++;
-            preferExitMonster = false;
+            currentFloor.Searches++;
+            currentFloor.PreferExitMonster = false;
         }
     }
 
     private bool ContinueFloorFight(GameLocation mine, Farmer farmer, ModConfig config)
     {
-        FloorCombat fight = floorCombat!;
+        FloorState currentFloor = floor!;
+        FloorCombat fight = currentFloor.FloorCombat!;
         Monster monster = fight.Target;
         bool defeated = monster.Health <= 0 || !mine.characters.Contains(monster);
-        bool rescan = --updatesUntilCombatExitScan <= 0;
+        bool rescan = --currentFloor.UpdatesUntilCombatExitScan <= 0;
         if (rescan)
-            updatesUntilCombatExitScan = CombatExitScanInterval;
+            currentFloor.UpdatesUntilCombatExitScan = CombatExitScanInterval;
         if (TryLeaveDuringFloorFight(mine, farmer, config, nearbyOnly: !defeated && !rescan))
             return false;
 
@@ -2109,7 +2238,7 @@ internal sealed partial class DescentRun
 
         if (monster is Mummy { reviveTimer.Value: > 0 } mummy)
         {
-            if (CanPlanFloorBlasts && bombsUsed < config.BombsPerFloor
+            if (CanPlanFloorBlasts && currentFloor.BombsUsed < config.BombsPerFloor
                 && Mining.PlanMummyBlast(mine, farmer, Routes(mine, farmer), config, mummy,
                     survival.HealthAfterAvailableRiskHealing(farmer, config)) is { } finish)
                 HeadToMummyBlast(finish);
@@ -2120,7 +2249,7 @@ internal sealed partial class DescentRun
 
         if (mine is VolcanoDungeon volcano && monster is LavaLurk lurk)
         {
-            if (rescan || fight.HasApproach && !FloorCombat.CanStandClear(farmer, stand, lurk))
+            if (rescan || fight.HasApproach && !FloorCombat.CanStandClear(farmer, currentFloor.Stand, lurk))
                 RefreshLavaLurkApproach(volcano, farmer, config, fight, lurk);
             return phase == Phase.FightFloorMonster;
         }
@@ -2132,7 +2261,7 @@ internal sealed partial class DescentRun
                 : FloorCombat.FindApproach(mine, farmer, monster, map);
             fight.HasApproach = approach.HasValue;
             if (approach is Point tile)
-                stand = tile;
+                currentFloor.Stand = tile;
             else
                 navigation.Stop();
         }
@@ -2142,7 +2271,8 @@ internal sealed partial class DescentRun
 
     private bool TryLeaveDuringFloorFight(GameLocation mine, Farmer farmer, ModConfig config, bool nearbyOnly = false)
     {
-        if (floorCombat is { PriorityPursuit: true } pursuit && CanPursue(mine, pursuit.Target, config))
+        FloorState currentFloor = floor!;
+        if (currentFloor.FloorCombat is { PriorityPursuit: true } pursuit && CanPursue(mine, pursuit.Target, config))
             return false;
 
         var exit = nearbyOnly
@@ -2152,34 +2282,36 @@ internal sealed partial class DescentRun
         if (exit is null)
             return false;
 
-        floorCombat = null;
+        currentFloor.FloorCombat = null;
         ReplanFloor();
         return true;
     }
 
     private void HeadToMummyBlast(Mining.Candidate finish)
     {
-        blast = finish;
-        stand = finish.Stand;
-        findingExitWithBlast = false;
-        updatesUntilCombatExitScan = 0;
+        FloorState currentFloor = floor!;
+        currentFloor.Blast = finish;
+        currentFloor.Stand = finish.Stand;
+        currentFloor.FindingExitWithBlast = false;
+        currentFloor.UpdatesUntilCombatExitScan = 0;
         ChangePhase(Phase.WalkToBlast);
     }
 
     private void FinishFloorFight()
     {
-        floorCombat = null;
+        floor!.FloorCombat = null;
         ReplanFloor();
     }
 
     private bool CanContinueTreasureShaftSearch(GameLocation mine, Farmer farmer, ModConfig config) =>
-        mine is MineShaft shaft && config.SearchTreasureShafts && treasureSearches < config.TreasureShaftAttempts && farmer.Stamina > 2
+        mine is MineShaft shaft && config.SearchTreasureShafts && floor!.TreasureSearches < config.TreasureShaftAttempts && farmer.Stamina > 2
         && !shaft.ladderHasSpawned && !MustClearMonsters(shaft) && shaft.shouldCreateLadderOnThisLevel()
         && PlanShaft(shaft, farmer, config).Levels > 0;
 
     private bool PlanNearbyStone(GameLocation mine, RouteMap map, StonePurpose purpose, int distanceLimit = int.MaxValue,
         Func<Point, bool>? filter = null)
     {
+        FloorState currentFloor = floor!;
         int best = int.MaxValue;
         foreach (var (tile, stone) in mine.Objects.Pairs)
         {
@@ -2194,13 +2326,13 @@ internal sealed partial class DescentRun
                     || DescentWalkFailed(map, approach) || !(included ??= filter?.Invoke(rock) != false))
                     continue;
                 best = distance;
-                stand = approach;
-                target = rock;
+                currentFloor.Stand = approach;
+                currentFloor.Target = rock;
             }
         }
         if (best == int.MaxValue)
             return false;
-        HeadToStone(target, stand, purpose);
+        HeadToStone(currentFloor.Target, currentFloor.Stand, purpose);
         return true;
     }
 
@@ -2215,8 +2347,8 @@ internal sealed partial class DescentRun
         if (!single && armoredBugEvasion.HasThreats
             && FollowArmoredBugPlan(mine, farmer, route, destination, permitsSweep) is MoveStatus evasion)
         {
-            if (MovementPending(evasion) && ticksInPhase > 0)
-                ticksInPhase--;
+            if (MovementPending(evasion) && floor!.TicksInPhase > 0)
+                floor.TicksInPhase--;
             move = evasion;
         }
         else
@@ -2225,7 +2357,8 @@ internal sealed partial class DescentRun
         if (move == MoveStatus.Blocked && !single && survival.IsHandlingObstruction)
         {
             // Give combat its full retry window before declaring a route blocked.
-            routes = null;
+            routeCache.InvalidateAll();
+            navigation.InvalidateTopologyCache();
             return MoveStatus.Waiting;
         }
 
@@ -2234,18 +2367,19 @@ internal sealed partial class DescentRun
 
     private bool DescentWalkPending(GameLocation mine, Farmer farmer, ModConfig config, MoveStatus move)
     {
+        FloorState currentFloor = floor!;
         if (move == MoveStatus.TimedOut)
         {
-            RecordFailedWalk(mine, farmer, stand);
+            RecordFailedWalk(mine, farmer, currentFloor.Stand);
             ReplanFloor();
             return true;
         }
 
-        if (move == MoveStatus.WaitingForBug && lastBugReplanOrigin != farmer.TilePoint)
+        if (move == MoveStatus.WaitingForBug && currentFloor.LastBugReplanOrigin != farmer.TilePoint)
         {
-            if (GetDescentPlan(mine, farmer, config, allowPlacement: false, avoidStanding: stand) is { } alternate)
+            if (GetDescentPlan(mine, farmer, config, allowPlacement: false, avoidStanding: currentFloor.Stand) is { } alternate)
                 StartDescent(alternate);
-            lastBugReplanOrigin = farmer.TilePoint;
+            currentFloor.LastBugReplanOrigin = farmer.TilePoint;
         }
 
         return MovementPending(move);
@@ -2278,11 +2412,44 @@ internal sealed partial class DescentRun
         if (!checkedProjectileDefense)
         {
             checkedProjectileDefense = true;
-            if (survival.HasProjectileSidestep || mine.projectiles.Count > 0 || mine.characters.Any(npc => npc is DinoMonster))
-                projectileDefense = new ProjectileDefense(mine, farmer);
+            if (survival.HasProjectileSidestep || HasActiveProjectiles(mine))
+            {
+                projectileDefense ??= new ProjectileDefense();
+                projectileDefense.Observe(mine, farmer);
+                activeProjectileDefense = projectileDefense;
+            }
+            else
+                activeProjectileDefense = null;
         }
 
-        return projectileDefense;
+        return activeProjectileDefense;
+    }
+
+    private static bool HasActiveProjectiles(GameLocation mine)
+    {
+        if (mine.projectiles.Count > 0)
+        {
+            foreach (Projectile shot in mine.projectiles)
+            {
+                if (!shot.destroyMe && !shot.damagesMonsters.Value && !shot.ignoreCharacterCollisions.Value)
+                    return true;
+            }
+        }
+
+        var characters = mine.characters;
+        for (int i = 0; i < characters.Count; i++)
+        {
+            if (characters[i] is not DinoMonster dino)
+                continue;
+
+            foreach (DinoMonster.BreathProjectile breath in dino.projectiles)
+            {
+                if (breath.active.Value)
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool MovementPending(MoveStatus move) =>
@@ -2294,25 +2461,8 @@ internal sealed partial class DescentRun
         return !single && armoredBugEvasion.HasThreats ? armoredBugEvasion.SafeRoutes(map, farmer) : map;
     }
 
-    private RouteMap Routes(GameLocation mine, Farmer farmer)
-    {
-        if (mine is MineShaft && routes is { } previous && !previous.MatchesCharacterObstacles(mine, farmer))
-        {
-            navigation.Stop();
-            routes = exitRoutes = null;
-            pickupExitScanned = false;
-        }
-        if (mine is VolcanoDungeon && Game1.ticks % CombatExitScanInterval == 0
-            && routes is { } volcanoRoutes && !volcanoRoutes.MatchesCharacterObstacles(mine, farmer))
-        {
-            routes = exitRoutes = null;
-            pickupExitScanned = false;
-        }
-
-        if (routes is null || routes.Origin != farmer.TilePoint)
-            routes = navigation.Scan(mine, farmer);
-        return routes;
-    }
+    private RouteMap Routes(GameLocation mine, Farmer farmer) =>
+        routeCache.GetRoutes(mine, farmer, navigation);
 
     private bool MummyCutsOff(GameLocation mine, Farmer farmer, Point destination)
     {
@@ -2325,7 +2475,8 @@ internal sealed partial class DescentRun
         navigation.Stop();
         survival.CancelProjectileSidestep();
         armoredBugEvasion.Reset();
-        lastBugReplanOrigin = null;
+        if (floor is not null)
+            floor.LastBugReplanOrigin = null;
     }
 
     private void ChangePhase(Phase next)
@@ -2334,8 +2485,11 @@ internal sealed partial class DescentRun
         ResetMovement();
         if (phase == Phase.Collect || (phase == Phase.PlanFloor && next != Phase.Collect))
             CancelPickupPlanning();
-        ticksInPhase = 0;
-        pickupDestination = null;
+        if (floor is not null)
+        {
+            floor.TicksInPhase = 0;
+            floor.PickupDestination = null;
+        }
         phase = next;
     }
 

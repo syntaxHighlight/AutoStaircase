@@ -15,9 +15,11 @@ internal static class VolcanoTraversal
     internal sealed record Action(ActionKind Kind, Point Stand, Point Tile, string? Destination = null, DwarfGate? Gate = null,
         int WaterPower = 0);
 
+    private const double WaterCastMilliseconds = 450;
+
     internal sealed class WateringCharge(ToolControls.Selection selection, int power)
     {
-        private const int ChargeMilliseconds = 600;
+        internal const int ChargeMilliseconds = 600;
         private double elapsed;
 
         internal bool Hold()
@@ -204,9 +206,12 @@ internal static class VolcanoTraversal
         private readonly HashSet<DwarfGate> openingGates = [];
         private readonly Navigation.LocationCollision collision;
         private readonly Navigation.LocationCollision monsters;
+        private readonly bool allowCombat;
         private readonly bool canBreak;
         private readonly bool hasWater;
         private readonly int maxWaterPower;
+        private readonly double waterChargeMilliseconds;
+        private readonly double savedMillisecondsPerExtraLava;
         private readonly Action? refill;
 
         internal Search(VolcanoDungeon dungeon, Farmer farmer, RouteMap routes,
@@ -214,6 +219,7 @@ internal static class VolcanoTraversal
         {
             this.dungeon = dungeon;
             this.routes = routes;
+            this.allowCombat = allowCombat;
             warpTiles = dungeon.warps.Where(warp => !warp.npcOnly.Value)
                 .Select(warp => new Point(warp.X, warp.Y)).ToHashSet();
             this.rejectStand = rejectStand;
@@ -232,17 +238,22 @@ internal static class VolcanoTraversal
             monsters = new Navigation.LocationCollision(dungeon, farmer,
                 allowCombat ? Navigation.RouteObstacles(dungeon, farmer, CanFight).ToArray() : []);
             canBreak = allowRock && farmer.Stamina > 2 && ToolSwing.AvailablePickaxe(farmer) is not null;
-            hasWater = FindCan(farmer, refill: false) is not null;
-            if (hasWater)
+            if (FindCan(farmer, refill: false) is { } baseCan)
             {
+                hasWater = true;
+                double animSpeed = baseCan.Can.AnimationSpeedModifier;
                 for (int power = 5; power > 0; power--)
                 {
-                    if (FindCan(farmer, refill: false, power) is not null)
+                    if (FindCan(farmer, refill: false, power) is { } chargedCan)
                     {
                         maxWaterPower = power;
+                        animSpeed = chargedCan.Can.AnimationSpeedModifier;
                         break;
                     }
                 }
+                waterChargeMilliseconds = WateringCharge.ChargeMilliseconds * animSpeed;
+                savedMillisecondsPerExtraLava = WaterCastMilliseconds * animSpeed
+                    + Navigation.SecondsPerTile(farmer) * 1000d;
             }
             else if (FindCan(farmer, refill: true) is not null)
                 refill = FindRefill();
@@ -294,19 +305,30 @@ internal static class VolcanoTraversal
                     return action.Kind == ActionKind.CoolLava && maxWaterPower > 0
                         ? ChargeForRoute(action, current.Tile, costs) : action;
 
-                foreach (Point step in Navigation.Directions)
+                byte currentEdges = 0;
+                if (current.First is null)
+                    routes.TryGetEdges(current.Tile, out currentEdges);
+                Cell? previous = null;
+
+                for (int dir = 0; dir < Navigation.Directions.Length; dir++)
                 {
+                    if (current.First is null && RouteMap.HasEdge(currentEdges, dir))
+                        continue;
+
+                    Point step = Navigation.Directions[dir];
                     Point neighbor = current.Tile + step;
                     Cell kind = KindAt(neighbor);
-                    if (kind == Cell.Wall || lavaLimit.HasValue && kind == Cell.Gate)
+                    if (kind == Cell.Wall || (lavaLimit.HasValue && kind == Cell.Gate))
+                        continue;
+                    if (current.First is null && kind == Cell.Open && !allowCombat)
                         continue;
                     int lava = cost.Lava;
                     if (lavaLimit is int limit && kind == Cell.Lava && ++lava > limit)
                         continue;
 
                     Point midpoint = Navigation.EdgeMidpoint(Navigation.TileCenter(current.Tile), step);
-                    Cell previous = KindAt(current.Tile);
-                    if (previous == Cell.Open && kind == Cell.Open
+                    Cell currentKind = previous ??= KindAt(current.Tile);
+                    if (currentKind == Cell.Open && kind == Cell.Open
                         ? collision.CollidesAt(midpoint) : collision.CharacterBlocksAt(midpoint))
                         continue;
 
@@ -356,21 +378,38 @@ internal static class VolcanoTraversal
                     lava.Add(step);
             }
             // An action obtained from a gate already has a charge for the route to its switch.
-            if (!lava.Contains(action.Tile))
+            if (lava.Count <= 1 || !lava.Contains(action.Tile))
                 return action;
 
             int bestPower = action.WaterPower;
-            int bestCoverage = lava.Count(tile => Covers(action, tile, bestPower));
+            int bestCoverage = CountCovered(lava, action, bestPower);
             for (int power = bestPower + 1; power <= maxWaterPower; power++)
             {
-                int coverage = lava.Count(tile => Covers(action, tile, power));
-                if (coverage > bestCoverage)
+                int coverage = CountCovered(lava, action, power);
+                int extraLava = coverage - bestCoverage;
+                if (extraLava <= 0)
+                    continue;
+
+                double extraChargeMs = (power - bestPower) * waterChargeMilliseconds;
+                double savedMs = extraLava * savedMillisecondsPerExtraLava;
+                if (savedMs > extraChargeMs)
                 {
                     bestPower = power;
                     bestCoverage = coverage;
                 }
             }
             return action with { WaterPower = bestPower };
+        }
+
+        private static int CountCovered(List<Point> lava, Action action, int power)
+        {
+            int count = 0;
+            for (int i = 0; i < lava.Count; i++)
+            {
+                if (Covers(action, lava[i], power))
+                    count++;
+            }
+            return count;
         }
 
         private static bool Covers(Action action, Point tile, int power)

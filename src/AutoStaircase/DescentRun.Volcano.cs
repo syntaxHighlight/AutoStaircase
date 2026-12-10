@@ -11,10 +11,6 @@ internal sealed partial class DescentRun
     private const string DragonToothId = VolcanoDrops.DragonToothId;
     private const int LavaLurkWaterCastLimit = 3;
     private const int CinderShardSwingRetryUpdates = 12;
-    private readonly HashSet<Point> skippedVolcanoForage = [];
-    private readonly HashSet<(Point Rock, Point Stand)> failedCinderShardSwings = [];
-    private Point volcanoForageTile;
-    private readonly HashSet<(VolcanoTraversal.ActionKind Kind, Point Stand, Point Tile)> failedVolcanoActions = [];
 
     private enum VolcanoGoal { Exit, Treasure, CinderShards, LavaLurk }
 
@@ -60,6 +56,7 @@ internal sealed partial class DescentRun
             return false;
 
         RouteMap map = SafeRoutes(volcano, farmer);
+        FloorState currentFloor = floor!;
         int bestDistance = MiningItemPolicy.Includes(handling, ItemHandling.Target) || (protectedItem && !policy.HasTargets)
             ? int.MaxValue : config.PickupDetourLimit + 1;
         double valuePerTile = Mining.TimeValuePerSecond(volcano, farmer, config) * Navigation.SecondsPerTile(farmer);
@@ -67,7 +64,7 @@ internal sealed partial class DescentRun
         foreach (var (position, item) in volcano.Objects.Pairs)
         {
             Point tile = position.ToPoint();
-            if (item.QualifiedItemId != DragonToothId || !item.IsSpawnedObject || skippedVolcanoForage.Contains(tile))
+            if (item.QualifiedItemId != DragonToothId || !item.IsSpawnedObject || currentFloor.SkippedVolcanoForage.Contains(tile))
                 continue;
 
             if (Stairs.IsWithinReach(farmer, tile))
@@ -89,8 +86,8 @@ internal sealed partial class DescentRun
 
                 found = true;
                 bestDistance = distance;
-                volcanoForageTile = tile;
-                stand = approach;
+                currentFloor.VolcanoForageTile = tile;
+                currentFloor.Stand = approach;
             }
         }
 
@@ -103,7 +100,8 @@ internal sealed partial class DescentRun
 
     private void CollectVolcanoForage(VolcanoDungeon volcano, Farmer farmer, ModConfig config)
     {
-        Vector2 tile = volcanoForageTile.ToVector2();
+        FloorState currentFloor = floor!;
+        Vector2 tile = currentFloor.VolcanoForageTile.ToVector2();
         var policy = ItemPolicy(config);
         if (!volcano.Objects.TryGetValue(tile, out var item) || item.QualifiedItemId != DragonToothId || !item.IsSpawnedObject
             || policy.HandlingFor(DragonToothId) == ItemHandling.Discard)
@@ -112,7 +110,7 @@ internal sealed partial class DescentRun
             return;
         }
 
-        MoveStatus move = Stairs.IsWithinReach(farmer, volcanoForageTile) ? MoveStatus.Arrived : Walk(volcano, farmer, stand);
+        MoveStatus move = Stairs.IsWithinReach(farmer, currentFloor.VolcanoForageTile) ? MoveStatus.Arrived : Walk(volcano, farmer, currentFloor.Stand);
         if (MovementPending(move))
             return;
         if (move == MoveStatus.Arrived)
@@ -134,7 +132,7 @@ internal sealed partial class DescentRun
             }
         }
 
-        skippedVolcanoForage.Add(volcanoForageTile);
+        currentFloor.SkippedVolcanoForage.Add(currentFloor.VolcanoForageTile);
         ReplanFloor();
     }
 
@@ -145,6 +143,7 @@ internal sealed partial class DescentRun
             return false;
 
         RouteMap map = SafeRoutes(volcano, farmer);
+        FloorState currentFloor = floor!;
         var nodes = new HashSet<Point>();
         foreach (var (tile, stone) in volcano.Objects.Pairs)
         {
@@ -154,7 +153,6 @@ internal sealed partial class DescentRun
         if (nodes.Count == 0)
             return false;
 
-        var approaches = new HashSet<Point>();
         (Point Rock, Point Stand)? closest = null;
         int bestDistance = int.MaxValue;
         foreach (Point node in nodes)
@@ -162,11 +160,10 @@ internal sealed partial class DescentRun
             foreach (Point offset in Navigation.Directions)
             {
                 Point approach = node + offset;
-                if (nodes.Contains(approach) || failedCinderShardSwings.Contains((node, approach))
+                if (nodes.Contains(approach) || currentFloor.FailedCinderShardSwings.Contains((node, approach))
                     || DescentWalkFailed(map, approach))
                     continue;
 
-                approaches.Add(approach);
                 if (map.Distance(approach) is int distance && distance < bestDistance)
                 {
                     closest = (node, approach);
@@ -181,8 +178,20 @@ internal sealed partial class DescentRun
             return true;
         }
 
+        var approaches = new HashSet<Point>();
+        foreach (Point node in nodes)
+        {
+            foreach (Point offset in Navigation.Directions)
+            {
+                Point approach = node + offset;
+                if (!nodes.Contains(approach) && !currentFloor.FailedCinderShardSwings.Contains((node, approach))
+                    && !DescentWalkFailed(map, approach))
+                    approaches.Add(approach);
+            }
+        }
+
         if (approaches.Count == 0 || VolcanoTraversal.PlanObstruction(volcano, farmer, map, approaches,
-            tile => DescentWalkFailed(map, tile), allowRock: searches < config.FindExitAttempts,
+            tile => DescentWalkFailed(map, tile), allowRock: currentFloor.Searches < config.FindExitAttempts,
             allowCombat: CanClearVolcanoMonsters(farmer, config), rejectAction: VolcanoActionFailed) is not { } action)
             return false;
 
@@ -193,8 +202,8 @@ internal sealed partial class DescentRun
     private void RefreshLavaLurkApproach(VolcanoDungeon volcano, Farmer farmer, ModConfig config, FloorCombat fight, LavaLurk lurk)
     {
         RouteMap map = SafeRoutes(volcano, farmer);
-        if (fight.HasApproach && !fight.TargetChanged && map.Distance(stand).HasValue
-            && FloorCombat.CanStandClear(farmer, stand, lurk))
+        if (fight.HasApproach && !fight.TargetChanged && map.Distance(floor!.Stand).HasValue
+            && FloorCombat.CanStandClear(farmer, floor.Stand, lurk))
             return;
 
         fight.ObserveTargetPosition();
@@ -220,7 +229,7 @@ internal sealed partial class DescentRun
         Point? destination = approach?.Attack ?? approach?.Shore;
         fight.HasApproach = destination.HasValue;
         if (destination is Point tile)
-            stand = tile;
+            floor!.Stand = tile;
         else
             navigation.Stop();
     }
@@ -242,7 +251,7 @@ internal sealed partial class DescentRun
         RouteMap map = SafeRoutes(volcano, farmer);
         VolcanoTraversal.Action? action = VolcanoTraversal.Plan(volcano, farmer, map,
             stand => stand == avoidStanding || DescentWalkFailed(map, stand),
-            allowRock: searches < config.FindExitAttempts, allowCombat: CanClearVolcanoMonsters(farmer, config),
+            allowRock: floor!.Searches < config.FindExitAttempts, allowCombat: CanClearVolcanoMonsters(farmer, config),
             rejectAction: VolcanoActionFailed);
         if (action is null)
             return null;
@@ -254,10 +263,8 @@ internal sealed partial class DescentRun
     private void PlanVolcanoTreasure(VolcanoDungeon volcano, Farmer farmer, ModConfig config,
         IReadOnlyList<TreasureChest> unopened)
     {
-        if (routes is { } previous && !previous.MatchesCharacterObstacles(volcano, farmer))
-            routes = exitRoutes = null;
+        routeCache.InvalidateIfObstaclesChanged(volcano, farmer);
         RouteMap map = SafeRoutes(volcano, farmer);
-        var approaches = new HashSet<Point>();
         (TreasureChest Reward, Point Stand)? nearest = null;
         int best = int.MaxValue;
         foreach (TreasureChest reward in unopened)
@@ -274,7 +281,6 @@ internal sealed partial class DescentRun
                 if (DescentWalkFailed(map, candidate))
                     continue;
 
-                approaches.Add(candidate);
                 if (map.Distance(candidate) is not int distance || distance >= best)
                     continue;
 
@@ -288,8 +294,19 @@ internal sealed partial class DescentRun
             return;
         }
 
+        var approaches = new HashSet<Point>();
+        foreach (TreasureChest reward in unopened)
+        {
+            foreach (Point offset in DescentPlanner.Adjacent)
+            {
+                Point candidate = reward.Tile + offset;
+                if (!DescentWalkFailed(map, candidate))
+                    approaches.Add(candidate);
+            }
+        }
+
         if (approaches.Count == 0 || VolcanoTraversal.PlanObstruction(volcano, farmer, map, approaches,
-            tile => DescentWalkFailed(map, tile), allowRock: searches < config.FindExitAttempts,
+            tile => DescentWalkFailed(map, tile), allowRock: floor!.Searches < config.FindExitAttempts,
             allowCombat: CanClearVolcanoMonsters(farmer, config), rejectAction: VolcanoActionFailed) is not { } action)
         {
             Handoff(farmer, helper.Translation.Get("status.treasure-unreachable"));
@@ -299,12 +316,23 @@ internal sealed partial class DescentRun
         StartVolcanoAction(VolcanoGoal.Treasure, action);
     }
 
-    private bool CanClearVolcanoMonsters(Farmer farmer, ModConfig config) =>
-        !single && (farmer.Items.OfType<MeleeWeapon>().Any(weapon => weapon.maxDamage.Value > 0)
-            || SlingshotCombat.FindLoadedWeapon(farmer, config.WeaponIds) is not null);
+    private bool CanClearVolcanoMonsters(Farmer farmer, ModConfig config)
+    {
+        if (single)
+            return false;
+
+        var items = farmer.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is MeleeWeapon weapon && weapon.maxDamage.Value > 0)
+                return true;
+        }
+
+        return SlingshotCombat.FindLoadedWeapon(farmer, config.WeaponIds) is not null;
+    }
 
     private bool VolcanoActionFailed(VolcanoTraversal.Action action) =>
-        failedVolcanoActions.Contains((action.Kind, action.Stand, action.Tile));
+        floor!.FailedVolcanoActions.Contains((action.Kind, action.Stand, action.Tile));
 
     private void StartVolcanoAction(VolcanoGoal goal, VolcanoTraversal.Action action) =>
         StartAction(new VolcanoStep(goal, action));
@@ -331,8 +359,8 @@ internal sealed partial class DescentRun
     {
         VolcanoGoal.Treasure => !config.AutoCollectTreasure,
         VolcanoGoal.CinderShards => !ItemPolicy(config).IsHarvestTarget(VolcanoDrops.CinderShardId),
-        VolcanoGoal.LavaLurk => floorCombat!.Target.Health <= 0 || !volcano.characters.Contains(floorCombat.Target)
-            || !CanPursue(volcano, floorCombat.Target, config),
+        VolcanoGoal.LavaLurk => floor!.FloorCombat!.Target.Health <= 0 || !volcano.characters.Contains(floor.FloorCombat.Target)
+            || !CanPursue(volcano, floor.FloorCombat.Target, config),
         _ => false
     };
 
@@ -340,7 +368,7 @@ internal sealed partial class DescentRun
     {
         VolcanoTraversal.Action action = step.Action;
         if (VolcanoGoalEnded(step, volcano, config) || VolcanoTraversal.IsComplete(volcano, farmer, action)
-            || step.Goal == VolcanoGoal.LavaLurk && !FloorCombat.CanStandClear(farmer, action.Stand, floorCombat!.Target))
+            || step.Goal == VolcanoGoal.LavaLurk && !FloorCombat.CanStandClear(farmer, action.Stand, floor!.FloorCombat!.Target))
         {
             ResumeVolcanoGoal(step);
             return;
@@ -361,7 +389,17 @@ internal sealed partial class DescentRun
         if (move != MoveStatus.Arrived)
         {
             if (step.Warp is not null)
-                FailVolcanoAction(step);
+            {
+                bool blockedByDynamicObstacle = step.WarpRoute is not { } warpRoute
+                    || !warpRoute.MatchesCharacterObstacles(volcano, farmer)
+                    || (warpRoute.HasCharacterObstacles && warpRoute.Distance(destination) is null);
+                step.Warp = null;
+                step.WarpRoute = null;
+                if (blockedByDynamicObstacle)
+                    ResumeVolcanoGoal(step);
+                else
+                    FailVolcanoAction(step);
+            }
             else
             {
                 RetryVolcanoWalk(volcano, farmer, action.Stand);
@@ -389,8 +427,8 @@ internal sealed partial class DescentRun
                 break;
             case VolcanoTraversal.ActionKind.CoolLava:
             case VolcanoTraversal.ActionKind.RefillWater:
-                if (step.Goal == VolcanoGoal.LavaLurk && floorCombat!.Target is LavaLurk lurk
-                    && floorCombat.TargetChanged && FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk,
+                if (step.Goal == VolcanoGoal.LavaLurk && floor!.FloorCombat!.Target is LavaLurk lurk
+                    && floor.FloorCombat.TargetChanged && FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk,
                         SafeRoutes(volcano, farmer), config) is { Attack: not null })
                 {
                     ResumeVolcanoGoal(step);
@@ -418,7 +456,7 @@ internal sealed partial class DescentRun
                 return;
             step.Swing = null;
             if (swing.ImpactApplied)
-                searches++;
+                floor!.Searches++;
             if (!swing.ImpactApplied && HasStone(volcano, step.Action.Tile))
                 FailVolcanoAction(step);
             else
@@ -445,18 +483,18 @@ internal sealed partial class DescentRun
 
     private void FailVolcanoAction(VolcanoStep step)
     {
-        failedVolcanoActions.Add((step.Action.Kind, step.Action.Stand, step.Action.Tile));
+        floor!.FailedVolcanoActions.Add((step.Action.Kind, step.Action.Stand, step.Action.Tile));
         ResumeVolcanoGoal(step);
     }
 
     private void ResumeVolcanoGoal(VolcanoStep step)
     {
-        routes = exitRoutes = null;
+        routeCache.InvalidateAll();
         switch (step.Goal)
         {
             case VolcanoGoal.LavaLurk:
-                floorCombat!.HasApproach = false;
-                updatesUntilCombatExitScan = 0;
+                floor!.FloorCombat!.HasApproach = false;
+                floor.UpdatesUntilCombatExitScan = 0;
                 ChangePhase(Phase.FightFloorMonster);
                 break;
             case VolcanoGoal.Treasure:
@@ -472,10 +510,10 @@ internal sealed partial class DescentRun
     {
         // An enemy may have invalidated the old path. Exclude the stand only if it
         // still had a route in the snapshot used for the failed move.
-        if (routes is { } previous && previous.Distance(failedStand) is not null
+        if (routeCache.CurrentRoutes is { } previous && previous.Distance(failedStand) is not null
             && previous.MatchesCharacterObstacles(volcano, farmer))
             RecordFailedWalk(volcano, farmer, failedStand, navigation.FailedWaypoint);
 
-        routes = exitRoutes = null;
+        routeCache.InvalidateAll();
     }
 }

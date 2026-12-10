@@ -75,6 +75,7 @@
   "status.healing-items-unavailable": "Health is low and none of the configured healing items can be used.",
   "status.healing-failed": "Repeated attempts with the configured healing items did not restore health.",
   "status.monster-blocked": "A monster is still in contact or blocking the route, and the farmer cannot make progress.",
+  "status.ring-restore-failed": "Could not restore your original rings. Check your inventory space.",
   "config.descend-first-depth": "Descend first to floor",
   "config.descend-first-depth-tip": "In continuous descent, head straight for the next floor until you reach this Skull Cavern depth, skipping chests, pickups, and mining for profit. Staircases can also skip infested floors. Resume normal planning at or beyond this depth. Set to 0 to disable.",
   "config.mines-target-floor": "Target floor in the Mines",

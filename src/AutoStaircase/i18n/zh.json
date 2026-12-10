@@ -75,6 +75,7 @@
   "status.healing-items-unavailable": "生命值过低，设定的回血物品目前都无法使用。",
   "status.healing-failed": "多次尝试使用回血物品，生命值仍未恢复。",
   "status.monster-blocked": "怪物还在身边或挡住了去路，无法继续前进。",
+  "status.ring-restore-failed": "无法换回原来的戒指，请检查背包空间。",
   "config.descend-first-depth": "优先下到第几层",
   "config.descend-first-depth-tip": "到达目标层前优先寻找下层出口，跳过宝箱、拾取和为收益而开采。入侵层也可直接放置楼梯。填 0 关闭。",
   "config.mines-target-floor": "普通矿井的目标层",

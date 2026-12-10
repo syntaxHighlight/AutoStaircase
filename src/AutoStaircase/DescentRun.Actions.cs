@@ -37,7 +37,7 @@ internal sealed partial class DescentRun
             if (Swing is null)
                 run.BreakStone(this, mine, farmer, config);
             else
-                run.FinishStoneSwing(this, mine, farmer);
+                run.FinishStoneSwing(this, mine, farmer, config);
         }
     }
 
@@ -107,9 +107,21 @@ internal sealed partial class DescentRun
                     Level = requestedFloor;
             }
 
-            public override bool Matches(GameLocation origin, GameLocation destination) =>
-                destination is MineShaft mine && origin is MineShaft source && mine.mineLevel == Level
-                && MineExpedition.IsSkullCavern(mine) == MineExpedition.IsSkullCavern(source);
+            public override bool Matches(GameLocation origin, GameLocation destination)
+            {
+                if (destination is not MineShaft mine || origin is not MineShaft source
+                    || MineExpedition.IsSkullCavern(mine) != MineExpedition.IsSkullCavern(source))
+                    return false;
+
+                if (Level is int expected)
+                    return mine.mineLevel == expected;
+
+                if (!IsShaft)
+                    return false;
+
+                int delta = mine.mineLevel - source.mineLevel;
+                return delta is >= 1 and <= 15;
+            }
 
             public override void Advance(DescentRun run, GameLocation mine, Farmer farmer, ModConfig config)
             {
@@ -132,7 +144,6 @@ internal sealed partial class DescentRun
     }
 
     private RunAction? currentAction;
-    private readonly HashSet<(Point Tile, Point Stand)> failedMineObstacleHits = [];
     // After handoff, an already started native swing can settle without advancing the run.
     private ToolSwing? settlingSwing;
 
@@ -203,7 +214,8 @@ internal sealed partial class DescentRun
             ResetMovement();
         }
         else if (outcome == TreasureOpenResult.InventoryFull
-            && InventoryCleanup.TryFreeSlot(farmer, config, ItemPolicy(config), [action.Reward.Chest.Items[0].QualifiedItemId]))
+            && Treasure.FirstItem(action.Reward.Chest) is { } blockedItem
+            && InventoryCleanup.TryFreeSlot(farmer, config, ItemPolicy(config), [blockedItem.QualifiedItemId]))
             return;
         else
             Handoff(farmer, helper.Translation.Get(outcome == TreasureOpenResult.InventoryFull
@@ -227,14 +239,14 @@ internal sealed partial class DescentRun
                 foreach (Debris debris in farmer.currentLocation.debris)
                 {
                     if (debris.item is { } drop && items.Any(item => ReferenceEquals(item, drop)))
-                        chestRewards.Add(debris);
+                        floor!.ChestRewards.Add(debris);
                 }
             }
             else
                 Treasure.TryDismissReceipt(receipt);
             if (Context.CanPlayerMove)
             {
-                routes = null;
+                routeCache.InvalidateAll();
                 ChangePhase(Phase.FindTreasure);
                 return;
             }
@@ -274,8 +286,8 @@ internal sealed partial class DescentRun
             return;
         if (move == MoveStatus.Arrived)
         {
-            routes = null;
-            if (mine is MineShaft && action.Purpose != StonePurpose.Profit && GetDescentPlan(mine, farmer, config) is { } exit
+            if (mine is MineShaft && action.Purpose != StonePurpose.Profit
+                && GetDescentPlan(mine, farmer, config, allowPlacement: !treasureSearch) is { } exit
                 && (!treasureSearch || exit.Shaft))
             {
                 ChangePhase(Phase.PlanFloor);
@@ -294,7 +306,7 @@ internal sealed partial class DescentRun
                 && ++action.StartAttempts <= CinderShardSwingRetryUpdates)
                 return;
 
-            failedCinderShardSwings.Add((action.Rock, action.Stand));
+            floor!.FailedCinderShardSwings.Add((action.Rock, action.Stand));
             ReplanFloor();
         }
         else
@@ -370,26 +382,32 @@ internal sealed partial class DescentRun
     private void CompleteMineObstacle(MineObstacleAction action, bool failed)
     {
         if (failed)
-            failedMineObstacleHits.Add((action.Path.Tile, action.Path.Stand));
-        searches++;
+            floor!.FailedMineObstacleHits.Add((action.Path.Tile, action.Path.Stand));
+        floor!.Searches++;
         ReplanFloor();
     }
 
-    private void FinishStoneSwing(StoneAction action, GameLocation mine, Farmer farmer)
+    private void FinishStoneSwing(StoneAction action, GameLocation mine, Farmer farmer, ModConfig config)
     {
         ToolSwing swing = action.Swing!;
         if (!swing.ReleaseIfComplete())
             return;
 
         action.Swing = null;
-        routes = exitRoutes = null;
+        FloorState currentFloor = floor!;
         if (swing.ImpactApplied)
         {
             switch (action.Purpose)
             {
-                case StonePurpose.TreasureShaft: treasureSearches++; break;
-                case StonePurpose.Exit: searches++; break;
-                case StonePurpose.Profit or StonePurpose.VolcanoShard: profitPickaxeSwings++; break;
+                case StonePurpose.TreasureShaft: currentFloor.TreasureSearches++; break;
+                case StonePurpose.Exit: currentFloor.Searches++; break;
+                case StonePurpose.Profit or StonePurpose.VolcanoShard: currentFloor.ProfitPickaxeSwings++; break;
+            }
+
+            if (HasStone(mine, action.Rock) && farmer.Stamina > 2 && CanContinueStoneSwings(action.Purpose, mine, farmer, config))
+            {
+                action.StartAttempts = 0;
+                return;
             }
         }
         else if (HasStone(mine, action.Rock))
@@ -397,12 +415,22 @@ internal sealed partial class DescentRun
             if (action.Purpose == StonePurpose.VolcanoShard)
             {
                 if (farmer.TilePoint == action.Stand)
-                    failedCinderShardSwings.Add((action.Rock, action.Stand));
+                    currentFloor.FailedCinderShardSwings.Add((action.Rock, action.Stand));
             }
             else
                 RecordFailedWalk(mine, farmer, action.Stand);
         }
 
+        routeCache.InvalidateAll();
         ChangePhase(single && mine is VolcanoDungeon ? Phase.Inspect : Phase.PlanFloor);
     }
+
+    private bool CanContinueStoneSwings(StonePurpose purpose, GameLocation mine, Farmer farmer, ModConfig config) => purpose switch
+    {
+        StonePurpose.TreasureShaft => CanContinueTreasureShaftSearch(mine, farmer, config),
+        StonePurpose.Exit => floor!.Searches < config.FindExitAttempts,
+        StonePurpose.Profit => floor!.ProfitPickaxeSwings < ProfitPickaxeLimit,
+        StonePurpose.VolcanoShard => ItemPolicy(config).IsHarvestTarget(VolcanoDrops.CinderShardId),
+        _ => false
+    };
 }
