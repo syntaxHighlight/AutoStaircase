@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Monsters;
@@ -15,12 +14,23 @@ internal sealed class SlingshotCombat(ToolControls controls)
     private const int MaxFlightUpdates = 24;
     private const int ShotTimeoutTicks = MaxFlightUpdates + 6;
     private const int MaxMissesPerTarget = 2;
+    private const int RetryMovementPixels = 64;
     private const int ProjectileWidth = 21 + 8; // Native projectile width plus the monster-hit allowance.
 
-    private readonly record struct Aim(Monster Target, Point Cursor, Vector2 FaceToward);
-    private sealed record PendingShot(Projectile Projectile, Monster Target, int InitialHealth, int TimeoutTick);
+    internal readonly struct NpcCollision(NPC npc, Rectangle box, bool isInvisible)
+    {
+        internal readonly NPC Npc = npc;
+        internal readonly Rectangle Box = box;
+        internal readonly bool IsInvisible = isInvisible;
+    }
 
-    private readonly Dictionary<Monster, int> misses = new();
+    private readonly record struct Aim(Monster Target, Point Cursor, Vector2 FaceToward, Point TargetCenter);
+    private readonly record struct MissRecord(int Count, Point FarmerPosition, Point TargetCenter);
+    private sealed record PendingShot(Projectile Projectile, Monster Target, int InitialHealth, int TimeoutTick,
+        Point FarmerPosition, Point TargetCenter);
+
+    private readonly Dictionary<Monster, MissRecord> misses = new();
+    private NpcCollision[] npcCache = [];
     private GameLocation? currentLocation;
     private PendingShot? pending;
     private int nextShotTick;
@@ -31,6 +41,8 @@ internal sealed class SlingshotCombat(ToolControls controls)
         pending = null;
         nextShotTick = 0;
         misses.Clear();
+        if (npcCache.Length > 0)
+            Array.Clear(npcCache);
     }
 
     internal bool IsReady(GameLocation location)
@@ -58,7 +70,8 @@ internal sealed class SlingshotCombat(ToolControls controls)
             return false;
 
         nextShotTick = Game1.ticks + (int)MathF.Ceiling(tool.GetRequiredChargeTime() * 60f);
-        pending = new PendingShot(projectile, aim.Target, health, Game1.ticks + ShotTimeoutTicks);
+        pending = new PendingShot(projectile, aim.Target, health, Game1.ticks + ShotTimeoutTicks,
+            farmer.StandingPixel, aim.TargetCenter);
         return true;
     }
 
@@ -74,7 +87,10 @@ internal sealed class SlingshotCombat(ToolControls controls)
         if (shot.Target.Health < shot.InitialHealth)
             misses.Remove(shot.Target);
         else
-            misses[shot.Target] = misses.GetValueOrDefault(shot.Target) + 1;
+        {
+            int count = misses.TryGetValue(shot.Target, out MissRecord previous) ? previous.Count + 1 : 1;
+            misses[shot.Target] = new MissRecord(count, shot.FarmerPosition, shot.TargetCenter);
+        }
         return true;
     }
 
@@ -84,16 +100,66 @@ internal sealed class SlingshotCombat(ToolControls controls)
         && tool.attachments[0] is { Stack: > 0 } ammo && ammo.QualifiedItemId != "(O)441"
         && tool.canThisBeAttached(ammo);
 
-    internal static Slingshot? FindLoadedWeapon(Farmer farmer, IReadOnlyList<string> weapons) =>
-        weapons.Count == 0 ? farmer.CurrentTool is Slingshot held && IsLoaded(held) ? held : null
-        : farmer.Items.OfType<Slingshot>().FirstOrDefault(tool => IsLoaded(tool)
-            && weapons.Any(id => ModConfig.ItemMatches(id, tool.QualifiedItemId)));
+    internal static Slingshot? FindLoadedWeapon(Farmer farmer, IReadOnlyList<string> weapons)
+    {
+        if (weapons.Count == 0)
+            return farmer.CurrentTool is Slingshot held && IsLoaded(held) ? held : null;
 
-    internal static bool CanAimFrom(GameLocation location, Farmer farmer, Slingshot tool, Monster monster, Point offset)
+        Slingshot? best = null;
+        int bestPriority = int.MaxValue;
+        int currentSlot = farmer.CurrentToolIndex;
+        var items = farmer.Items;
+        for (int slot = 0; slot < items.Count; slot++)
+        {
+            if (items[slot] is not Slingshot tool || !IsLoaded(tool))
+                continue;
+
+            string qualifiedId = tool.QualifiedItemId;
+            int limit = Math.Min(weapons.Count, bestPriority);
+            for (int priority = 0; priority < limit; priority++)
+            {
+                if (ModConfig.ItemMatches(weapons[priority], qualifiedId))
+                {
+                    best = tool;
+                    bestPriority = priority;
+                    break;
+                }
+            }
+
+            if (slot == currentSlot && bestPriority < weapons.Count
+                && ModConfig.ItemMatches(weapons[bestPriority], qualifiedId))
+                best = tool;
+        }
+
+        return best;
+    }
+
+    internal static NpcCollision[] SnapshotNpcCollisions(GameLocation location)
+    {
+        var characters = location.characters;
+        int count = characters.Count;
+        if (count == 0)
+            return [];
+
+        var snapshot = new NpcCollision[count];
+        for (int i = 0; i < count; i++)
+        {
+            NPC npc = characters[i];
+            snapshot[i] = new NpcCollision(npc, npc.GetBoundingBox(), npc.IsInvisible);
+        }
+
+        return snapshot;
+    }
+
+    internal static bool CanAimFrom(GameLocation location, Farmer farmer, Slingshot tool, Monster monster, Point offset) =>
+        CanAimFrom(location, farmer, tool, monster, offset, SnapshotNpcCollisions(location));
+
+    internal static bool CanAimFrom(GameLocation location, Farmer farmer, Slingshot tool, Monster monster, Point offset,
+        ReadOnlySpan<NpcCollision> npcs)
     {
         Vector2 origin = tool.GetShootOrigin(farmer) + offset.ToVector2();
         return AimAt(location, farmer, tool, monster, origin, monster.GetBoundingBox(),
-            1f + farmer.buffs.WeaponSpeedMultiplier) is not null;
+            1f + farmer.buffs.WeaponSpeedMultiplier, npcs) is not null;
     }
 
     private Aim? FindAim(GameLocation location, Farmer farmer, Slingshot tool, bool prioritizeSpecialSlimes, Monster? focus)
@@ -103,42 +169,73 @@ internal sealed class SlingshotCombat(ToolControls controls)
         if (speedMultiplier <= 0f)
             return null;
 
-        float distanceLimit = MaxTargetDistance * MaxTargetDistance;
-        Aim? best = null;
-        int bestPriority = 0;
+        var characters = location.characters;
+        int count = characters.Count;
+        if (count == 0)
+            return null;
 
-        foreach (NPC npc in location.characters)
+        if (npcCache.Length < count)
+            npcCache = new NpcCollision[count];
+        for (int i = 0; i < count; i++)
         {
-            if (npc is not Monster { Health: > 0, IsMonster: true, IsInvisible: false } monster
-                || (monster is Bug bug && bug.isArmoredBug.Value)
-                || Survival.HasClosedShell(monster)
-                || (monster is Mummy mummy && mummy.reviveTimer.Value > 0)
-                || !FloorCombat.CanDamageNow(monster) || monster.isInvincible()
-                || misses.GetValueOrDefault(monster) >= MaxMissesPerTarget)
-                continue;
-
-            Rectangle box = monster.GetBoundingBox();
-            int priority = prioritizeSpecialSlimes ? FloorCombat.SpecialSlimePriority(monster) : 0;
-            if (monster.DamageToFarmer <= 0 && priority == 0 && monster != focus)
-                continue;
-            float distanceSquared = Vector2.DistanceSquared(origin, box.Center.ToVector2());
-            if ((monster != focus && (priority < bestPriority || priority == bestPriority && distanceSquared >= distanceLimit))
-                || AimAt(location, farmer, tool, monster, origin, box, speedMultiplier) is not { } aim)
-                continue;
-
-            if (monster == focus)
-                return aim;
-
-            best = aim;
-            distanceLimit = distanceSquared;
-            bestPriority = priority;
+            NPC npc = characters[i];
+            npcCache[i] = new NpcCollision(npc, npc.GetBoundingBox(), npc.IsInvisible);
         }
 
-        return best;
+        try
+        {
+            ReadOnlySpan<NpcCollision> npcs = npcCache.AsSpan(0, count);
+            Point farmerPosition = farmer.StandingPixel;
+            float distanceLimit = MaxTargetDistance * MaxTargetDistance;
+            Aim? best = null;
+            int bestPriority = 0;
+
+            for (int i = 0; i < count; i++)
+            {
+                ref readonly NpcCollision entry = ref npcs[i];
+                if (entry.Npc is not Monster { Health: > 0, IsMonster: true } monster || entry.IsInvisible
+                    || (monster is Bug bug && bug.isArmoredBug.Value)
+                    || MeleeGeometry.HasClosedShell(monster)
+                    || (monster is Mummy mummy && mummy.reviveTimer.Value > 0)
+                    || !MeleeGeometry.CanDamageNow(monster) || monster.isInvincible())
+                    continue;
+
+                Rectangle box = entry.Box;
+                if (misses.TryGetValue(monster, out MissRecord record))
+                {
+                    if (MeleeGeometry.ManhattanDistance(farmerPosition, record.FarmerPosition) >= RetryMovementPixels
+                        || MeleeGeometry.ManhattanDistance(box.Center, record.TargetCenter) >= RetryMovementPixels)
+                        misses.Remove(monster);
+                    else if (record.Count >= MaxMissesPerTarget)
+                        continue;
+                }
+
+                int priority = prioritizeSpecialSlimes ? FloorCombat.SpecialSlimePriority(monster) : 0;
+                if (monster.DamageToFarmer <= 0 && priority == 0 && monster != focus)
+                    continue;
+                float distanceSquared = Vector2.DistanceSquared(origin, box.Center.ToVector2());
+                if ((monster != focus && (priority < bestPriority || priority == bestPriority && distanceSquared >= distanceLimit))
+                    || AimAt(location, farmer, tool, monster, origin, box, speedMultiplier, npcs) is not { } aim)
+                    continue;
+
+                if (monster == focus)
+                    return aim;
+
+                best = aim;
+                distanceLimit = distanceSquared;
+                bestPriority = priority;
+            }
+
+            return best;
+        }
+        finally
+        {
+            Array.Clear(npcCache, 0, count);
+        }
     }
 
     private static Aim? AimAt(GameLocation location, Farmer farmer, Slingshot tool, Monster monster,
-        Vector2 origin, Rectangle box, float speedMultiplier)
+        Vector2 origin, Rectangle box, float speedMultiplier, ReadOnlySpan<NpcCollision> npcs)
     {
         Vector2 center = box.Center.ToVector2();
         float distanceSquared = Vector2.DistanceSquared(origin, center);
@@ -165,15 +262,15 @@ internal sealed class SlingshotCombat(ToolControls controls)
             faster = -faster;
         }
 
-        int frameMs = Math.Max(1, Game1.currentGameTime.ElapsedGameTime.Milliseconds);
+        int frameMs = (int)Math.Clamp(Game1.currentGameTime.ElapsedGameTime.TotalMilliseconds, 16d, 33d);
         int graceUpdates = Projectile.travelTimeBeforeCollisionPossible / frameMs;
-        return CanHit(location, farmer, monster, box, movement, origin, slower, graceUpdates)
-            && CanHit(location, farmer, monster, box, movement, origin, faster, graceUpdates)
-            ? new Aim(monster, cursor, target) : null;
+        return CanHit(location, farmer, monster, box, movement, origin, slower, graceUpdates, npcs)
+            && CanHit(location, farmer, monster, box, movement, origin, faster, graceUpdates, npcs)
+            ? new Aim(monster, cursor, target, box.Center) : null;
     }
 
     private static bool CanHit(GameLocation location, Farmer farmer, Monster target, Rectangle targetBox,
-        Vector2 movement, Vector2 origin, Vector2 velocity, int graceUpdates)
+        Vector2 movement, Vector2 origin, Vector2 velocity, int graceUpdates, ReadOnlySpan<NpcCollision> npcs)
     {
         Vector2 position = origin - new Vector2(ShotGeometry.TileSize / 2);
         for (int tick = 1; tick <= MaxFlightUpdates; tick++)
@@ -184,14 +281,16 @@ internal sealed class SlingshotCombat(ToolControls controls)
             Rectangle forecast = targetBox;
             forecast.Offset((movement * tick).ToPoint());
             // Preserve the native collision order and account for the target moving during the shot.
-            foreach (NPC npc in location.characters)
+            for (int i = 0; i < npcs.Length; i++)
             {
-                if (!(npc == target ? forecast : npc.GetBoundingBox()).Intersects(area))
+                ref readonly NpcCollision entry = ref npcs[i];
+                Rectangle npcBox = ReferenceEquals(entry.Npc, target) ? forecast : entry.Box;
+                if (!npcBox.Intersects(area))
                     continue;
 
-                if (npc.IsInvisible)
+                if (entry.IsInvisible)
                     break;
-                if (npc != target)
+                if (!ReferenceEquals(entry.Npc, target))
                     return false;
                 if (tick > graceUpdates)
                     return true;
@@ -200,8 +299,7 @@ internal sealed class SlingshotCombat(ToolControls controls)
 
             // Require clear terrain even before the projectile starts registering hits.
             if (!location.isTileOnMap(position / ShotGeometry.TileSize)
-                || Utility.getListOfTileLocationsForBordersOfNonTileRectangle(area)
-                    .Any(tile => location.terrainFeatures.TryGetValue(tile, out var terrain) && !terrain.isPassable())
+                || Navigation.HasImpassableBorderTerrain(location, area)
                 || location.isCollidingPosition(area, Game1.viewport, isFarmer: false, 0, glider: true,
                     farmer, pathfinding: false, projectile: true, skipCollisionEffects: true))
                 return false;

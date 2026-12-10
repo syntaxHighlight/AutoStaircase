@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Enchantments;
@@ -15,11 +17,14 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
     private const int EngagementLimit = 1800;
     private const int MovementProgress = 32;
 
+    private static readonly Comparison<(Point Tile, int Distance)> CompareApproachDistance =
+        static (left, right) => left.Distance.CompareTo(right.Distance);
+
     internal sealed record LavaLurkApproach(Point? Attack, Point? Shore, HashSet<Point>? MeleeGoals);
     internal sealed record Pursuit(Monster Monster, Point Stand, LavaLurkApproach? LurkApproach);
 
     private int lowestHealth = target.Health;
-    private int lowestShell = Survival.ShellHealth(target);
+    private int lowestShell = MeleeGeometry.ShellHealth(target);
     private int idleUpdates;
     private int updates;
     private Point lastProgressPosition = standingPixel;
@@ -38,7 +43,7 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         if (!Game1.shouldTimePass() || Game1.activeClickableMenu is not null)
             return true;
 
-        int shell = Survival.ShellHealth(target);
+        int shell = MeleeGeometry.ShellHealth(target);
         Point movement = standing - lastProgressPosition;
         if (target.Health < lowestHealth || shell < lowestShell
             || Math.Abs(movement.X) + Math.Abs(movement.Y) >= MovementProgress)
@@ -76,9 +81,10 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         RouteMap? routes = null;
         Weapons? weapons = null;
         bool? bombsAvailable = null;
-        foreach (NPC npc in location.characters)
+        var characters = location.characters;
+        for (int i = 0; i < characters.Count; i++)
         {
-            if (npc is not Monster { Health: > 0, IsMonster: true } monster
+            if (characters[i] is not Monster { Health: > 0, IsMonster: true } monster
                 || (monster.IsInvisible && monster is not Duggy) || attempted.Contains(monster))
                 continue;
 
@@ -122,25 +128,33 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         if (hasMelee && FindApproach(location, farmer, monster, routes) is Point melee)
             return melee;
 
-        if (tool is null || monster is Bug { isArmoredBug.Value: true } || Survival.HasClosedShell(monster))
+        if (tool is null || monster is Bug { isArmoredBug.Value: true } || MeleeGeometry.HasClosedShell(monster))
             return null;
+
         Point center = monster.TilePoint;
         int radius = SlingshotCombat.MaxTargetDistance / ShotGeometry.TileSize + 1;
-        Point? best = null;
-        int bestDistance = int.MaxValue;
+        var candidates = new List<(Point Tile, int Distance)>();
+        bool isDuggy = monster is Duggy;
         for (int x = center.X - radius; x <= center.X + radius; x++)
         for (int y = center.Y - radius; y <= center.Y + radius; y++)
         {
             var tile = new Point(x, y);
-            if (routes.Distance(tile) is not int distance || distance >= bestDistance
-                || (monster is Duggy && !CanStandClear(farmer, tile, monster))
-                || !SlingshotCombat.CanAimFrom(location, farmer, tool, monster, Navigation.TileCenter(tile) - farmer.StandingPixel))
-                continue;
-
-            best = tile;
-            bestDistance = distance;
+            if (routes.Distance(tile) is int distance && (!isDuggy || CanStandClear(farmer, tile, monster)))
+                candidates.Add((tile, distance));
         }
-        return best;
+        if (candidates.Count == 0)
+            return null;
+
+        candidates.Sort(CompareApproachDistance);
+        SlingshotCombat.NpcCollision[] npcs = SlingshotCombat.SnapshotNpcCollisions(location);
+        Point standing = farmer.StandingPixel;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Point tile = candidates[i].Tile;
+            if (SlingshotCombat.CanAimFrom(location, farmer, tool, monster, Navigation.TileCenter(tile) - standing, npcs))
+                return tile;
+        }
+        return null;
     }
 
     public static (Monster Monster, Point Stand)? FindTarget(GameLocation location, Farmer farmer, RouteMap routes,
@@ -153,15 +167,19 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         (Monster Monster, Point Stand)? best = null;
         int maxDistance = infested ? int.MaxValue : NearbySearchDistance;
         var bestScore = (Priority: -1, Distance: int.MinValue);
-        foreach (NPC npc in location.characters)
+        var characters = location.characters;
+        for (int i = 0; i < characters.Count; i++)
         {
-            if (npc is not Monster { Health: > 0, IsMonster: true } monster
+            if (characters[i] is not Monster { Health: > 0, IsMonster: true } monster
                 || (monster.IsInvisible && monster is not Duggy)
                 || attempted.Contains(monster)
                 || !weapons.CanDefeat(monster, canBombMummy))
                 continue;
 
-            if (FindApproach(location, farmer, monster, routes) is not Point stand || routes.Distance(stand) is not int distance
+            Point? approach = weapons.HasMelee
+                ? FindApproach(location, farmer, monster, routes)
+                : FindPursuitApproach(location, farmer, monster, routes, hasMelee: false, weapons.Slingshot);
+            if (approach is not Point stand || routes.Distance(stand) is not int distance
                 || distance > maxDistance)
                 continue;
 
@@ -176,15 +194,69 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         return best;
     }
 
-    private static bool HasMelee(Farmer farmer) => farmer.Items.Any(item => item is MeleeWeapon { maxDamage.Value: > 0 });
+    private static bool HasMelee(Farmer farmer)
+    {
+        var items = farmer.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is MeleeWeapon { maxDamage.Value: > 0 })
+                return true;
+        }
+
+        return false;
+    }
 
     private static Weapons ReadWeapons(Farmer farmer, ModConfig config)
     {
-        bool hasMelee = HasMelee(farmer);
-        return new Weapons(hasMelee, SlingshotCombat.FindLoadedWeapon(farmer, config.WeaponIds),
-            hasMelee && farmer.Items.Any(item => item is MeleeWeapon { maxDamage.Value: > 0 } weapon
-                && weapon.hasEnchantmentOfType<CrusaderEnchantment>()),
-            hasMelee && Survival.HasBugKiller(farmer), farmer.Stamina > 2 && ToolSwing.AvailablePickaxe(farmer) is not null);
+        bool hasMelee = false;
+        bool hasCrusader = false;
+        bool hasBugKiller = false;
+        bool hasPickaxe = false;
+        string[] weaponIds = config.WeaponIds;
+        bool hasWeaponFilter = weaponIds.Length > 0;
+        Slingshot? slingshot = !hasWeaponFilter && farmer.CurrentTool is Slingshot held && SlingshotCombat.IsLoaded(held)
+            ? held : null;
+        int bestSlingshotPriority = int.MaxValue;
+        int currentSlot = farmer.CurrentToolIndex;
+        bool needsPickaxeCheck = farmer.Stamina > 2;
+
+        var items = farmer.Items;
+        for (int slot = 0; slot < items.Count; slot++)
+        {
+            Item? item = items[slot];
+            if (item is MeleeWeapon { maxDamage.Value: > 0 } melee)
+            {
+                hasMelee = true;
+                if (!hasCrusader && melee.hasEnchantmentOfType<CrusaderEnchantment>())
+                    hasCrusader = true;
+                if (!hasBugKiller && melee.hasEnchantmentOfType<BugKillerEnchantment>())
+                    hasBugKiller = true;
+            }
+            else if (hasWeaponFilter && item is Slingshot ranged && SlingshotCombat.IsLoaded(ranged))
+            {
+                string qualifiedId = ranged.QualifiedItemId;
+                int limit = Math.Min(weaponIds.Length, bestSlingshotPriority);
+                for (int priority = 0; priority < limit; priority++)
+                {
+                    if (ModConfig.ItemMatches(weaponIds[priority], qualifiedId))
+                    {
+                        slingshot = ranged;
+                        bestSlingshotPriority = priority;
+                        break;
+                    }
+                }
+
+                if (slot == currentSlot && bestSlingshotPriority < weaponIds.Length
+                    && ModConfig.ItemMatches(weaponIds[bestSlingshotPriority], qualifiedId))
+                    slingshot = ranged;
+            }
+            else if (needsPickaxeCheck && !hasPickaxe && item is Pickaxe { InstantUse: false })
+            {
+                hasPickaxe = true;
+            }
+        }
+
+        return new Weapons(hasMelee, slingshot, hasCrusader, hasBugKiller, hasPickaxe);
     }
 
     private readonly record struct Weapons(bool HasMelee, Slingshot? Slingshot, bool HasCrusader, bool HasBugKiller, bool CanBreakShell)
@@ -192,9 +264,10 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         internal bool CanAttack => HasMelee || Slingshot is not null;
 
         internal bool CanDefeat(Monster monster, bool canBombMummy, bool finishDownedMummy = false) =>
-            (monster is not Bug { isArmoredBug.Value: true } || HasBugKiller)
+            monster is not Spiker
+            && (monster is not Bug { isArmoredBug.Value: true } || HasBugKiller)
             && (monster is not Mummy mummy || (mummy.reviveTimer.Value > 0 ? finishDownedMummy && canBombMummy : HasCrusader || canBombMummy))
-            && (!Survival.HasClosedShell(monster) || CanBreakShell && monster is not RockCrab { isStickBug.Value: true });
+            && (!MeleeGeometry.HasClosedShell(monster) || CanBreakShell && monster is not RockCrab { isStickBug.Value: true });
     }
 
     public static Point? FindApproach(GameLocation location, Farmer farmer, Monster monster, RouteMap routes)
@@ -210,7 +283,7 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         if (routes.NearestAdjacent(tile, needsClearStand ? candidate => CanStandClear(farmer, candidate, monster) : null) is Point adjacent)
             return adjacent;
 
-        if (Survival.HasClosedShell(monster))
+        if (MeleeGeometry.HasClosedShell(monster))
             return null;
 
         Point? best = null;
@@ -221,7 +294,7 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
             Point stand = tile + new Point(x, y);
             if (routes.Distance(stand) is not int distance || distance >= bestDistance
                 || (needsClearStand && !CanStandClear(farmer, stand, monster))
-                || !Survival.CanReachMonster(location, stand, monster))
+                || !MeleeGeometry.CanReachMonster(location, stand, monster))
                 continue;
 
             best = stand;
@@ -276,12 +349,20 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
     internal static LavaLurkApproach? FindLavaLurkApproach(GameLocation location, Farmer farmer, LavaLurk lurk, RouteMap routes,
         ModConfig config)
     {
-        MeleeWeapon[] melee = farmer.Items.OfType<MeleeWeapon>().Where(weapon => weapon.maxDamage.Value > 0).ToArray();
+        var melee = new List<MeleeWeapon>();
+        var items = farmer.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is MeleeWeapon { maxDamage.Value: > 0 } weapon)
+                melee.Add(weapon);
+        }
+
         Slingshot? slingshot = SlingshotCombat.FindLoadedWeapon(farmer, config.WeaponIds);
-        if (melee.Length == 0 && slingshot is null)
+        if (melee.Count == 0 && slingshot is null)
             return null;
 
         const int lureRange = 9;
+        const int meleeSearchRadius = 3;
         int attackRange = slingshot is null ? 2 : SlingshotCombat.MaxTargetDistance / ShotGeometry.TileSize + 1;
         int radius = Math.Max(lureRange, attackRange);
         Point center = lurk.TilePoint;
@@ -294,26 +375,41 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
                 approaches.Add((tile, distance));
         }
 
-        approaches.Sort((left, right) => left.Distance.CompareTo(right.Distance));
-        foreach (var (tile, _) in approaches)
+        approaches.Sort(CompareApproachDistance);
+        SlingshotCombat.NpcCollision[] npcs = slingshot is not null ? SlingshotCombat.SnapshotNpcCollisions(location) : [];
+        Point standing = farmer.StandingPixel;
+        for (int i = 0; i < approaches.Count; i++)
         {
-            if (CanSwingAt(tile) || slingshot is not null && TileGap(tile) <= attackRange
-                && SlingshotCombat.CanAimFrom(location, farmer, slingshot, lurk, Navigation.TileCenter(tile) - farmer.StandingPixel))
+            Point tile = approaches[i].Tile;
+            if (CanSwingAt(tile) || (slingshot is not null && TileGap(tile) <= attackRange
+                && SlingshotCombat.CanAimFrom(location, farmer, slingshot, lurk, Navigation.TileCenter(tile) - standing, npcs)))
                 return new LavaLurkApproach(tile, null, null);
         }
 
-        Point? shore = approaches.Where(approach => TileGap(approach.Tile) <= lureRange)
-            .OrderBy(approach => Vector2.DistanceSquared(Navigation.TileCenter(approach.Tile).ToVector2(),
-                lurk.StandingPixel.ToVector2()))
-            .ThenBy(approach => approach.Distance)
-            .Select(approach => (Point?)approach.Tile).FirstOrDefault();
+        Point? shore = null;
+        float bestShoreDistSq = float.PositiveInfinity;
+        int bestShoreRouteDist = int.MaxValue;
+        Vector2 lurkStanding = lurk.StandingPixel.ToVector2();
+        for (int i = 0; i < approaches.Count; i++)
+        {
+            var (tile, distance) = approaches[i];
+            if (TileGap(tile) > lureRange)
+                continue;
+
+            float distSq = Vector2.DistanceSquared(Navigation.TileCenter(tile).ToVector2(), lurkStanding);
+            if (distSq < bestShoreDistSq || (distSq == bestShoreDistSq && distance < bestShoreRouteDist))
+            {
+                bestShoreDistSq = distSq;
+                bestShoreRouteDist = distance;
+                shore = tile;
+            }
+        }
 
         if (shore is null)
             return null;
-        if (melee.Length == 0)
+        if (melee.Count == 0)
             return new LavaLurkApproach(null, shore, null);
 
-        const int meleeSearchRadius = 3;
         var goals = new HashSet<Point>();
         for (int x = center.X - meleeSearchRadius; x <= center.X + meleeSearchRadius; x++)
         for (int y = center.Y - meleeSearchRadius; y <= center.Y + meleeSearchRadius; y++)
@@ -326,13 +422,22 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
 
         bool CanSwingAt(Point tile)
         {
+            if (melee.Count == 0 || TileGap(tile) > meleeSearchRadius
+                || !MeleeGeometry.CanReachMonster(location, tile, lurk))
+                return false;
+
             Rectangle box = StandingBox(farmer, tile);
-            return melee.Any(weapon => Survival.CanSwingFrom(weapon, box, lurk));
+            for (int i = 0; i < melee.Count; i++)
+            {
+                if (MeleeGeometry.CanSwingFrom(melee[i], box, lurk))
+                    return true;
+            }
+
+            return false;
         }
 
         int TileGap(Point tile) => Math.Max(Math.Abs(tile.X - center.X), Math.Abs(tile.Y - center.Y));
     }
 
-    internal static bool CanDamageNow(Monster monster) =>
-        monster is not LavaLurk { currentState.Value: LavaLurk.State.Submerged };
+    internal static bool CanDamageNow(Monster monster) => MeleeGeometry.CanDamageNow(monster);
 }

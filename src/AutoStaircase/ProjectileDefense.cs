@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Locations;
@@ -13,21 +15,32 @@ internal sealed class ProjectileDefense
 
     private readonly record struct Flight(Projectile? Projectile, Vector2 Direction, Rectangle[] Boxes);
     private readonly List<Flight> flights = [];
-    private readonly Rectangle playerBox;
-    private readonly float pixelsPerUpdate;
+    private readonly List<Rectangle[]> boxPool = [];
+    private int usedBoxes;
+    private Rectangle playerBox;
+    private float pixelsPerUpdate;
 
-    internal ProjectileDefense(GameLocation location, Farmer farmer)
+    internal ProjectileDefense() { }
+
+    internal ProjectileDefense(GameLocation location, Farmer farmer) => Observe(location, farmer);
+
+    internal void Observe(GameLocation location, Farmer farmer)
     {
+        flights.Clear();
+        usedBoxes = 0;
         playerBox = farmer.GetBoundingBox();
         pixelsPerUpdate = farmer.getMovementSpeed() * 0.75f;
         if (Game1.isTimePaused)
             return;
 
-        int milliseconds = Math.Max(1, Game1.currentGameTime.ElapsedGameTime.Milliseconds);
+        int milliseconds = (int)Math.Clamp(Game1.currentGameTime.ElapsedGameTime.TotalMilliseconds, 16d, 33d);
         foreach (Projectile shot in location.projectiles)
         {
-            if (shot.destroyMe || shot.damagesMonsters.Value || shot.ignoreCharacterCollisions.Value
-                || shot.theOneWhoFiredMe.Get(location) is Farmer)
+            if (shot.destroyMe || shot.damagesMonsters.Value || shot.ignoreCharacterCollisions.Value)
+                continue;
+
+            Character? owner = shot.theOneWhoFiredMe.Get(location);
+            if (owner is Farmer)
                 continue;
 
             if (shot is BasicProjectile || shot is DebuffingProjectile)
@@ -37,13 +50,14 @@ internal sealed class ProjectileDefense
                 int grace = shot.ignoreTravelGracePeriod.Value ? 0 : Projectile.travelTimeBeforeCollisionPossible - shot.travelTime;
                 float range = shot.maxTravelDistance.Value >= 0 ? shot.maxTravelDistance.Value - shot.travelDistance : float.PositiveInfinity;
                 Trace(shot, location, shot.getBoundingBox(), shot.position.Value, velocity, shot.acceleration.Value, limit,
-                    range, grace, milliseconds, shot.IgnoreLocationCollision, shot.theOneWhoFiredMe.Get(location));
+                    range, grace, milliseconds, shot.IgnoreLocationCollision, owner);
             }
         }
 
-        foreach (NPC npc in location.characters)
+        var characters = location.characters;
+        for (int i = 0; i < characters.Count; i++)
         {
-            if (npc is not DinoMonster dino)
+            if (characters[i] is not DinoMonster dino)
                 continue;
 
             foreach (DinoMonster.BreathProjectile breath in dino.projectiles)
@@ -56,6 +70,24 @@ internal sealed class ProjectileDefense
                     -1, range, 0, milliseconds, ignoresWalls: false, dino);
             }
         }
+    }
+
+    private Rectangle[] RentBoxes()
+    {
+        Rectangle[] array;
+        if (usedBoxes < boxPool.Count)
+        {
+            array = boxPool[usedBoxes];
+            Array.Clear(array);
+        }
+        else
+        {
+            array = new Rectangle[Lookahead];
+            boxPool.Add(array);
+        }
+
+        usedBoxes++;
+        return array;
     }
 
     private void Trace(Projectile? shot, GameLocation location, Rectangle box, Vector2 start, Vector2 velocity,
@@ -109,7 +141,7 @@ internal sealed class ProjectileDefense
 
             if (projected.Intersects(envelope))
             {
-                boxes ??= new Rectangle[Lookahead];
+                boxes ??= RentBoxes();
                 boxes[tick - 1] = projected;
             }
 
@@ -117,8 +149,7 @@ internal sealed class ProjectileDefense
             // through the first impact. A reflected shot is considered on its next native update.
             if (!location.isTileOnMap(position / 64f) || (!ignoresWalls
                 && CollidesWithMap(location, projected, owner))
-                || Utility.getListOfTileLocationsForBordersOfNonTileRectangle(projected)
-                    .Any(tile => location.terrainFeatures.TryGetValue(tile, out var terrain) && !terrain.isPassable()))
+                || Navigation.HasImpassableBorderTerrain(location, projected))
                 break;
         }
 
@@ -142,8 +173,9 @@ internal sealed class ProjectileDefense
     {
         int earliest = Lookahead + 1;
         Vector2? direction = null;
-        foreach (Flight flight in flights)
+        for (int i = 0; i < flights.Count; i++)
         {
+            Flight flight = flights[i];
             int? hit = FirstHit(flight, motion);
             if (hit is int tick && tick < earliest)
             {
@@ -157,9 +189,10 @@ internal sealed class ProjectileDefense
 
     private int? FirstHit(Flight flight, Point motion)
     {
-        for (int index = 0; index < flight.Boxes.Length; index++)
+        Rectangle[] boxes = flight.Boxes;
+        for (int index = 0; index < boxes.Length; index++)
         {
-            if (flight.Boxes[index].IsEmpty)
+            if (boxes[index].IsEmpty)
                 continue;
 
             Rectangle projected = playerBox;
@@ -173,7 +206,7 @@ internal sealed class ProjectileDefense
                 offset.X = 0;
 
             projected.Offset(offset);
-            if (flight.Boxes[index].Intersects(projected))
+            if (boxes[index].Intersects(projected))
                 return index + 1;
         }
 
@@ -183,8 +216,9 @@ internal sealed class ProjectileDefense
     internal bool CanIntercept(GameLocation location, Rectangle swipe)
     {
         bool intercepts = false;
-        foreach (Flight flight in flights)
+        for (int i = 0; i < flights.Count; i++)
         {
+            Flight flight = flights[i];
             if (FirstHit(flight, Point.Zero) is null)
                 continue;
 
@@ -201,9 +235,18 @@ internal sealed class ProjectileDefense
             return false;
 
         // A native swing also hits other projectiles in its rectangle without checking sides.
-        return !location.projectiles.Any(shot => !shot.destroyMe && !shot.ignoreMeleeAttacks.Value
-            && (shot.itemId.Value == "(O)441" || shot is BasicProjectile { collisionBehavior: not null }
-                || ((shot.damagesMonsters.Value || shot.theOneWhoFiredMe.Get(location) is Farmer)
-                    && swipe.Intersects(shot.getBoundingBox()))));
+        foreach (Projectile shot in location.projectiles)
+        {
+            if (shot.destroyMe || shot.ignoreMeleeAttacks.Value || !swipe.Intersects(shot.getBoundingBox()))
+                continue;
+
+            if (shot.itemId.Value == "(O)441"
+                || shot is BasicProjectile { collisionBehavior: not null }
+                || shot.damagesMonsters.Value
+                || shot.theOneWhoFiredMe.Get(location) is Farmer)
+                return false;
+        }
+
+        return true;
     }
 }

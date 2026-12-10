@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Monsters;
@@ -14,8 +16,10 @@ internal sealed class ArmoredBugEvasion
     private const int ReplanInterval = 12;
     private const int WaitLimit = 240;
 
-    private readonly List<(Rectangle Patrol, Rectangle Body)> threats = [];
-    private (RouteMap Source, Point Standing, RouteMap Safe)? safeRoutes;
+    private List<(Rectangle Patrol, Rectangle Body)> threats = [];
+    private List<(Rectangle Patrol, Rectangle Body)> previousThreats = [];
+    private Rectangle threatsBounds;
+    private (RouteMap Source, Point Standing, byte OriginDepartureMask, RouteMap Safe)? safeRoutes;
     private Point? destination;
     private Queue<Point>? path;
     private Point? retreat;
@@ -30,15 +34,16 @@ internal sealed class ArmoredBugEvasion
     public void Observe(GameLocation location, Farmer farmer)
     {
         bool hadThreats = HasThreats;
+        (previousThreats, threats) = (threats, previousThreats);
         threats.Clear();
-        // Native collisions at the departure tile can change even if the patrols do not.
-        safeRoutes = null;
+        threatsBounds = Rectangle.Empty;
         nearbyThreat = false;
         Rectangle nearby = farmer.GetBoundingBox();
         nearby.Inflate(NearbyPixels, NearbyPixels);
-        foreach (NPC npc in location.characters)
+        var characters = location.characters;
+        for (int i = 0; i < characters.Count; i++)
         {
-            if (npc is not Bug { Health: > 0, DamageToFarmer: > 0, IsMonster: true, IsInvisible: false } bug
+            if (characters[i] is not Bug { Health: > 0, DamageToFarmer: > 0, IsMonster: true, IsInvisible: false } bug
                 || !bug.isArmoredBug.Value)
                 continue;
 
@@ -48,15 +53,20 @@ internal sealed class ArmoredBugEvasion
             ahead.Offset(direction * new Point((bug.speed + (int)bug.addedSpeed) * PatrolLookaheadUpdates));
             Rectangle patrol = Rectangle.Union(box, ahead);
             patrol.Inflate(ClearancePixels, ClearancePixels);
+            threatsBounds = threats.Count == 0 ? patrol : Rectangle.Union(threatsBounds, patrol);
             threats.Add((patrol, box));
             nearbyThreat |= nearby.Intersects(patrol);
         }
 
-        if (HasThreats && Survival.HasBugKiller(farmer))
+        if (HasThreats && MeleeGeometry.HasBugKiller(farmer))
         {
             threats.Clear();
+            threatsBounds = Rectangle.Empty;
             nearbyThreat = false;
         }
+
+        if (!ThreatsEqual(threats, previousThreats))
+            safeRoutes = null;
 
         if (hadThreats && !HasThreats)
             Reset();
@@ -71,7 +81,7 @@ internal sealed class ArmoredBugEvasion
             Point? planned = retreat == origin && centered ? null : retreat;
             if (planned is null && path is { Count: > 0 })
                 planned = path.Peek() == origin && centered
-                    ? path.Count > 1 ? path.ElementAt(1) : null
+                    ? SecondElement(path)
                     : path.Peek();
             if (planned is Point step && AllowsTileCrossing(routes, farmer, origin, step))
                 return step;
@@ -79,8 +89,17 @@ internal sealed class ArmoredBugEvasion
         if (target is not Point goal)
             return null;
 
-        if (!blocked && SafeRoutes(routes, farmer).NextStep(goal) is Point safe)
-            return safe;
+        if (!blocked)
+        {
+            if (routes.Distance(goal) is not > 0)
+                return null;
+            if (!HasThreats)
+                return routes.NextStep(goal);
+            if (IsUnfilteredPathClearOfThreats(routes, farmer, goal, out Point direct))
+                return direct;
+            if (SafeRoutes(routes, farmer).NextStep(goal) is Point safe)
+                return safe;
+        }
 
         return routes.NextStep(goal) is Point next && AllowsTileCrossing(routes, farmer, routes.Origin, next) ? next : null;
     }
@@ -97,17 +116,43 @@ internal sealed class ArmoredBugEvasion
         if (!HasThreats)
             return routes;
 
+        Point origin = routes.Origin;
+        byte departureMask = 0;
+        if (routes.TryGetEdges(origin, out byte originEdges))
+        {
+            for (int dir = 0; dir < Navigation.Directions.Length; dir++)
+            {
+                if (RouteMap.HasEdge(originEdges, dir)
+                    && Navigation.CanLeaveOffCenter(farmer.currentLocation, farmer, origin + Navigation.Directions[dir]))
+                    departureMask |= (byte)(1 << dir);
+            }
+        }
+
         Point standing = farmer.StandingPixel;
-        if (safeRoutes is { } cached && cached.Source == routes && cached.Standing == standing)
+        if (safeRoutes is { } cached && cached.Source == routes && cached.Standing == standing
+            && cached.OriginDepartureMask == departureMask)
             return cached.Safe;
 
         Rectangle current = farmer.GetBoundingBox();
-        Point origin = routes.Origin;
         RouteMap safe = routes.FilterCrossings((from, to) =>
             CanCrossTiles(origin, current, standing, from, to)
-            && (from != origin || Navigation.CanLeaveOffCenter(farmer.currentLocation, farmer, to)));
-        safeRoutes = (routes, standing, safe);
+            && (from != origin || CanDepartOrigin(origin, to, departureMask)));
+        safeRoutes = (routes, standing, departureMask, safe);
         return safe;
+    }
+
+    private static bool CanDepartOrigin(Point origin, Point to, byte departureMask)
+    {
+        int dx = to.X - origin.X;
+        int dy = to.Y - origin.Y;
+        for (int dir = 0; dir < Navigation.Directions.Length; dir++)
+        {
+            Point step = Navigation.Directions[dir];
+            if (step.X == dx && step.Y == dy)
+                return (departureMask & (1 << dir)) != 0;
+        }
+
+        return false;
     }
 
     internal bool AllowsTileCrossing(RouteMap routes, Farmer farmer, Point from, Point to) =>
@@ -147,7 +192,9 @@ internal sealed class ArmoredBugEvasion
             if (Game1.ticks >= nextPlanTick)
             {
                 nextPlanTick = Game1.ticks + ReplanInterval;
-                path = SafeRoutes(routes, farmer).PathTo(end);
+                RouteMap effectiveRoutes = IsUnfilteredPathClearOfThreats(routes, farmer, end, out _)
+                    ? routes : SafeRoutes(routes, farmer);
+                path = effectiveRoutes.PathTo(end);
                 if (path is { Count: > 0 } && CanStep(path.Peek()))
                 {
                     blocked = false;
@@ -253,10 +300,61 @@ internal sealed class ArmoredBugEvasion
 
     private Point? ManeuverTile() => retreat ?? (path is { Count: > 0 } ? path.Peek() : null);
 
-    private bool Threatens(Rectangle box) => threats.Exists(threat => threat.Patrol.Intersects(box));
+    private bool Threatens(Rectangle box)
+    {
+        if (threats.Count == 0 || !threatsBounds.Intersects(box))
+            return false;
 
-    private bool CanCrossTiles(Point origin, Rectangle current, Point standing, Point from, Point to) => CanCross(
-        from == origin ? current : BoxAt(current, standing, from), BoxAt(current, standing, to), permitsSweep: null);
+        for (int i = 0; i < threats.Count; i++)
+        {
+            if (threats[i].Patrol.Intersects(box))
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool IsUnfilteredPathClearOfThreats(RouteMap routes, Farmer farmer, Point goal, out Point firstStep)
+    {
+        firstStep = default;
+        Point origin = routes.Origin;
+        if (!routes.TryGetNode(goal, out int distance, out Point previous, out _) || distance <= 0)
+            return false;
+
+        Rectangle current = farmer.GetBoundingBox();
+        Point standing = farmer.StandingPixel;
+        Point tile = goal;
+        while (true)
+        {
+            Rectangle start = previous == origin ? current : BoxAt(current, standing, previous);
+            Rectangle next = BoxAt(current, standing, tile);
+            next.Inflate(Navigation.CenterTolerance, Navigation.CenterTolerance);
+            if (threatsBounds.Intersects(Rectangle.Union(start, next)))
+                return false;
+
+            if (previous == origin)
+            {
+                firstStep = tile;
+                return Navigation.CanLeaveOffCenter(farmer.currentLocation, farmer, tile);
+            }
+
+            tile = previous;
+            if (!routes.TryGetNode(tile, out int stepDistance, out previous, out _) || stepDistance <= 0)
+                return false;
+        }
+    }
+
+    private bool CanCrossTiles(Point origin, Rectangle current, Point standing, Point from, Point to)
+    {
+        if (threats.Count == 0)
+            return true;
+
+        Rectangle start = from == origin ? current : BoxAt(current, standing, from);
+        Rectangle next = BoxAt(current, standing, to);
+        next.Inflate(Navigation.CenterTolerance, Navigation.CenterTolerance);
+        Rectangle sweep = Rectangle.Union(start, next);
+        return !threatsBounds.Intersects(sweep) || AllowsCrossing(start, next, sweep);
+    }
 
     private bool CanCross(Rectangle current, Rectangle next, Func<Rectangle, bool>? permitsSweep)
     {
@@ -267,8 +365,12 @@ internal sealed class ArmoredBugEvasion
 
     public bool AllowsCrossing(Rectangle current, Rectangle end, Rectangle sweep)
     {
-        foreach (var (patrol, body) in threats)
+        if (threats.Count == 0 || !threatsBounds.Intersects(sweep))
+            return true;
+
+        for (int i = 0; i < threats.Count; i++)
         {
+            var (patrol, body) = threats[i];
             if (!patrol.Intersects(sweep))
                 continue;
 
@@ -285,6 +387,32 @@ internal sealed class ArmoredBugEvasion
         return true;
     }
 
+    private static bool ThreatsEqual(List<(Rectangle Patrol, Rectangle Body)> first, List<(Rectangle Patrol, Rectangle Body)> second)
+    {
+        if (first.Count != second.Count)
+            return false;
+
+        for (int i = 0; i < first.Count; i++)
+        {
+            if (first[i].Patrol != second[i].Patrol || first[i].Body != second[i].Body)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static Point? SecondElement(Queue<Point> queue)
+    {
+        int index = 0;
+        foreach (Point item in queue)
+        {
+            if (index++ == 1)
+                return item;
+        }
+
+        return null;
+    }
+
     private static Rectangle BoxAt(Rectangle box, Point standing, Point? tile)
     {
         if (tile is Point next)
@@ -295,8 +423,8 @@ internal sealed class ArmoredBugEvasion
     private int MinimumClearance(Rectangle box)
     {
         int clearance = int.MaxValue;
-        foreach (var (patrol, _) in threats)
-            clearance = Math.Min(clearance, Clearance(patrol, box));
+        for (int i = 0; i < threats.Count; i++)
+            clearance = Math.Min(clearance, Clearance(threats[i].Patrol, box));
         return clearance;
     }
 
