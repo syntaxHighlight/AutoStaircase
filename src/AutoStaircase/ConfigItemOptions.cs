@@ -13,6 +13,7 @@ internal sealed class ConfigItemOptions
     private readonly IModHelper helper;
     private readonly IManifest manifest;
     private readonly IGenericModConfigMenuApi api;
+    private readonly ConfigItemCatalog catalog;
     private readonly MonsterIcons monsterIcons;
     private readonly PerScreen<List<(Rectangle Bounds, Action<IClickableMenu> Open)>> links = new(() => []);
     private readonly PerScreen<(ConfigItemPicker Menu, IClickableMenu? TitleParent)?> picker = new();
@@ -23,6 +24,7 @@ internal sealed class ConfigItemOptions
         this.helper = helper;
         this.manifest = manifest;
         this.api = api;
+        catalog = new ConfigItemCatalog(helper);
         monsterIcons = new MonsterIcons(helper);
         helper.Events.Display.Rendering += (_, _) => links.Value.Clear();
         helper.Events.Input.ButtonPressed += OnButtonPressed;
@@ -80,10 +82,10 @@ internal sealed class ConfigItemOptions
         {
             string[] selected = draft.Value ?? get();
             string label = Translate(selected.Length == 0 ? "picker.choose" : "picker.edit");
-            var button = new Rectangle((int)position.X, (int)position.Y, 96, 40);
+            Rectangle button = ButtonBounds(position, label);
             ConfigItemPicker.DrawButton(batch, button, label);
 
-            int available = Math.Min(5, Math.Max(0, (Game1.uiViewport.Width / 2 - 172) / 36));
+            int available = Math.Min(5, Math.Max(0, (Game1.uiViewport.Width / 2 - button.Width - 76) / 36));
             int previewCount = Math.Min(available, selected.Length);
             int visible = 0;
             for (int i = 0; i < previewCount; i++)
@@ -96,7 +98,7 @@ internal sealed class ConfigItemOptions
                     ConfigItemPicker.DrawIcon(batch, icon, bounds);
                 }
                 else
-                    ConfigItemPicker.DrawIcon(batch, ConfigItemPicker.Resolve(kind, selected[i]), bounds);
+                    ConfigItemPicker.DrawIcon(batch, catalog.Resolve(kind, selected[i]), bounds);
                 visible++;
             }
 
@@ -106,7 +108,8 @@ internal sealed class ConfigItemOptions
             }
 
             Link(batch, button, parent => OpenPicker(parent, close =>
-                new ConfigItemPicker(name(), kind, draft.Value ?? get(), selected => draft.Value = selected, Translate, close, monsterIcons)));
+                new ConfigItemPicker(name(), kind, draft.Value ?? get(), selected => draft.Value = selected,
+                    Translate, close, catalog, monsterIcons)));
         }
     }
 
@@ -119,11 +122,12 @@ internal sealed class ConfigItemOptions
         void Draw(SpriteBatch batch, Vector2 position)
         {
             Dictionary<string, int?> values = draft.Value ?? get();
-            var button = new Rectangle((int)position.X, (int)position.Y, 96, 40);
-            ConfigItemPicker.DrawButton(batch, button, Translate(values.Count == 0 ? "picker.choose" : "picker.edit"));
+            string label = Translate(values.Count == 0 ? "picker.choose" : "picker.edit");
+            Rectangle button = ButtonBounds(position, label);
+            ConfigItemPicker.DrawButton(batch, button, label);
             Link(batch, button, parent => OpenPicker(parent, close =>
                 new ConfigItemPicker(name(), new Dictionary<string, int?>(draft.Value ?? get()), null, null,
-                    changed => draft.Value = changed, Translate, close)));
+                    changed => draft.Value = changed, Translate, close, catalog)));
         }
     }
 
@@ -135,10 +139,12 @@ internal sealed class ConfigItemOptions
 
         void Draw(SpriteBatch batch, Vector2 position)
         {
-            var button = new Rectangle((int)position.X, (int)position.Y, 96, 40);
-            ConfigItemPicker.DrawButton(batch, button, Translate((draft.Value ?? get()).Count == 0 ? "picker.choose" : "picker.edit"));
+            string label = Translate((draft.Value ?? get()).Count == 0 ? "picker.choose" : "picker.edit");
+            Rectangle button = ButtonBounds(position, label);
+            ConfigItemPicker.DrawButton(batch, button, label);
             Link(batch, button, parent => OpenPicker(parent, close =>
-                new ConfigItemPicker(name(), scene, draft.Value ?? get(), changed => draft.Value = changed, Translate, close)));
+                new ConfigItemPicker(name(), scene, draft.Value ?? get(), changed => draft.Value = changed,
+                    Translate, close, catalog)));
         }
     }
 
@@ -150,12 +156,13 @@ internal sealed class ConfigItemOptions
 
         void Draw(SpriteBatch batch, Vector2 position)
         {
-            var button = new Rectangle((int)position.X, (int)position.Y, 96, 40);
-            ConfigItemPicker.DrawButton(batch, button, Translate("picker.edit"));
+            string label = Translate("picker.edit");
+            Rectangle button = ButtonBounds(position, label);
+            ConfigItemPicker.DrawButton(batch, button, label);
             Link(batch, button, parent => OpenPicker(parent, close =>
                 new ConfigItemPicker(name(), (draft.Value ?? get()).ToDictionary(entry => entry.Key, entry => (int?)entry.Value),
                     fixedItems, focus: null, values => draft.Value = values.ToDictionary(entry => entry.Key, entry => (int)entry.Value!),
-                    Translate, close)));
+                    Translate, close, catalog)));
         }
     }
 
@@ -230,6 +237,13 @@ internal sealed class ConfigItemOptions
             return;
         }
 
+        if (e.Button == SButton.Escape && Game1.textEntry is null && focusedText.Value is { Selected: true } focusedBox)
+        {
+            helper.Input.Suppress(e.Button);
+            ReleaseTextFocus(focusedBox);
+            return;
+        }
+
         if (e.Button is not (SButton.MouseLeft or SButton.ControllerA) || helper.Input.IsSuppressed(e.Button)
             || Game1.overlayMenu is not null || Game1.textEntry is not null
             || active is null || !api.TryGetCurrentMenu(out IManifest mod, out _) || mod?.UniqueID != manifest.UniqueID)
@@ -257,6 +271,9 @@ internal sealed class ConfigItemOptions
     }
 
     private string Translate(string key) => helper.Translation.Get(key);
+
+    private static Rectangle ButtonBounds(Vector2 position, string label) =>
+        new((int)position.X, (int)position.Y, ConfigItemPicker.MeasureButtonWidth(label, 96), 40);
 
     private static void SpriteTextAt(SpriteBatch batch, string text, int x, int y) =>
         Utility.drawTextWithShadow(batch, text, Game1.smallFont, new Vector2(x, y), Game1.textColor);

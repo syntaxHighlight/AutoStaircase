@@ -16,7 +16,26 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
             return;
 
         var items = new ConfigItemOptions(helper, manifest, api);
-        var edits = new PerScreen<(IClickableMenu Menu, HashSet<string> Fields)?>();
+        var edits = new PerScreen<(bool InOwnMenu, IClickableMenu? Menu, HashSet<string> Fields)?>();
+        bool IsOwnConfigMenu() => api.TryGetCurrentMenu(out IManifest mod, out _) && mod?.UniqueID == manifest.UniqueID;
+
+        helper.Events.GameLoop.UpdateTicking += (_, _) =>
+        {
+            if (edits.Value is not { } edit)
+                return;
+
+            IClickableMenu? active = ConfigItemOptions.ActiveMenu();
+            if (edit.InOwnMenu)
+            {
+                if (!IsOwnConfigMenu() && active is not ConfigItemPicker)
+                    edits.Value = null;
+            }
+            else if (!ReferenceEquals(edit.Menu, active))
+            {
+                edits.Value = null;
+            }
+        };
+
         api.Register(manifest, () =>
         {
             edits.Value = null;
@@ -24,7 +43,7 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         }, () =>
         {
             ModConfig config = current();
-            Validate(config, helper.Translation);
+            config.Validate(helper.Translation);
             helper.WriteConfig(config);
             edits.Value = null;
         });
@@ -33,8 +52,13 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
             if (value is not (bool or KeybindList) || ConfigItemOptions.ActiveMenu() is not { } menu)
                 return;
 
-            if (edits.Value is not { } edit || !ReferenceEquals(edit.Menu, menu))
-                edits.Value = edit = (menu, new HashSet<string>(StringComparer.Ordinal));
+            bool inOwnMenu = IsOwnConfigMenu();
+            if (edits.Value is not { } edit
+                || edit.InOwnMenu != inOwnMenu
+                || (!inOwnMenu && !ReferenceEquals(edit.Menu, menu)))
+            {
+                edits.Value = edit = (inOwnMenu, inOwnMenu ? null : menu, new HashSet<string>(StringComparer.Ordinal));
+            }
             edit.Fields.Add(key);
         });
 
@@ -60,11 +84,12 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
             c => c.PriorityMonsterNames, (c, v) => c.PriorityMonsterNames = v);
         Toggle("weapon-special-switch", c => c.SwitchWeaponsForSpecials, (c, v) => c.SwitchWeaponsForSpecials = v,
             "weapon-special-switch-tip");
-        Number("heal-below", c => c.HealBelowHealth, (c, v) => c.HealBelowHealth = v, ModConfig.MaximumHealth, min: 1);
+        Number("heal-below", c => c.HealBelowHealth, (c, v) => c.HealBelowHealth = v,
+            ModConfig.MaximumHealth, min: ModConfig.MinimumHealth);
         Items("healing-items", "healing-items-tip", ConfigItemKind.Healing, c => c.HealingItemIds, (c, v) => c.HealingItemIds = v);
         Items("food-buff", "buff-items-tip", ConfigItemKind.BuffFood, c => c.FoodBuffItemIds, (c, v) => c.FoodBuffItemIds = v);
         Items("drink-buff", "buff-items-tip", ConfigItemKind.BuffDrink, c => c.DrinkBuffItemIds, (c, v) => c.DrinkBuffItemIds = v);
-        Number("buff-refresh", c => c.BuffRefreshSeconds, (c, v) => c.BuffRefreshSeconds = v, max: 600);
+        Number("buff-refresh", c => c.BuffRefreshSeconds, (c, v) => c.BuffRefreshSeconds = v, max: ModConfig.MaximumBuffRefreshSeconds);
         Toggle("restore-buff", c => c.RestoreBuffAfterHealing, (c, v) => c.RestoreBuffAfterHealing = v);
         Toggle("clear-nausea-for-healing", c => c.ClearNauseaForHealing, (c, v) => c.ClearNauseaForHealing = v,
             "clear-nausea-for-healing-tip");
@@ -96,7 +121,7 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
             "prefer-infested-staircase-tip");
         Number("exit-attempts", c => c.FindExitAttempts, (c, v) => c.FindExitAttempts = v, ModConfig.MaximumActionCount);
         Number("exit-bomb-stones", c => c.FindExitBombMinimumStones, (c, v) => c.FindExitBombMinimumStones = v,
-            ModConfig.MaximumActionCount, min: 1);
+            ModConfig.MaximumActionCount, min: ModConfig.MinimumExitBombStones);
 
         Section("harvest");
         Number("floor-minimum-net", c => c.FloorMinimumNet, (c, v) => c.FloorMinimumNet = v,
@@ -104,9 +129,9 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Toggle("adaptive-floor-minimum-net", c => c.AdaptiveFloorMinimumNet, (c, v) => c.AdaptiveFloorMinimumNet = v,
             "adaptive-floor-minimum-net-tip");
         Number("adaptive-floor-window-size", c => c.AdaptiveFloorWindowSize, (c, v) => c.AdaptiveFloorWindowSize = v,
-            OpeningThresholdOptions.MaxWindowSize, min: 1, tooltip: "adaptive-floor-window-size-tip");
+            ModConfig.MaximumAdaptiveWindow, min: ModConfig.MinimumAdaptiveWindow, tooltip: "adaptive-floor-window-size-tip");
         Number("adaptive-floor-minimum-samples", c => c.AdaptiveFloorMinimumSamples, (c, v) => c.AdaptiveFloorMinimumSamples = v,
-            OpeningThresholdOptions.MaxWindowSize, min: 1, tooltip: "adaptive-floor-minimum-samples-tip");
+            ModConfig.MaximumAdaptiveWindow, min: ModConfig.MinimumAdaptiveWindow, tooltip: "adaptive-floor-minimum-samples-tip");
         Number("adaptive-floor-max-increase", c => c.AdaptiveFloorMaxIncreasePercent, (c, v) => c.AdaptiveFloorMaxIncreasePercent = v,
             ModConfig.MaximumAdaptiveIncreasePercent, tooltip: "adaptive-floor-max-increase-tip");
         Number("mining-time-value", c => c.MiningTimeValuePerSecond, (c, v) => c.MiningTimeValuePerSecond = v,
@@ -116,9 +141,9 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Values("bomb-minimum-net", c => c.BombMinimumNet, (c, v) => c.BombMinimumNet = v, blastItems);
         Number("bombs-per-floor", c => c.BombsPerFloor, (c, v) => c.BombsPerFloor = v, ModConfig.MaximumActionCount);
         Number("pending-explosions", c => c.MaxPendingExplosions, (c, v) => c.MaxPendingExplosions = v,
-            ModConfig.MaximumPendingExplosions, min: 1, tooltip: "pending-explosions-tip");
+            ModConfig.MaximumPendingExplosions, min: ModConfig.MinimumPendingExplosions, tooltip: "pending-explosions-tip");
         Number("minimum-bomb-health", c => c.MinimumBombHealth, (c, v) => c.MinimumBombHealth = v,
-            ModConfig.MaximumHealth, min: 1);
+            ModConfig.MaximumHealth, min: ModConfig.MinimumHealth);
         Toggle("allow-tank-bombs", c => c.AllowTankBombs, (c, v) => c.AllowTankBombs = v, "allow-tank-bombs-tip");
         Toggle("overlap-explosive-ammo", c => c.OverlapExplosiveAmmo, (c, v) => c.OverlapExplosiveAmmo = v,
             "overlap-explosive-ammo-tip");
@@ -144,7 +169,8 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Toggle("auto-shafts", c => c.AutoShafts, (c, v) => c.AutoShafts = v);
         Number("shaft-detour-per-floor", c => c.ShaftDetourPerFloor, (c, v) => c.ShaftDetourPerFloor = v,
             ModConfig.MaximumDetourTiles, tooltip: "shaft-detour-per-floor-tip");
-        Number("shaft-health", c => c.ShaftMinimumHealth, (c, v) => c.ShaftMinimumHealth = v, ModConfig.MaximumHealth, min: 1);
+        Number("shaft-health", c => c.ShaftMinimumHealth, (c, v) => c.ShaftMinimumHealth = v,
+            ModConfig.MaximumHealth, min: ModConfig.MinimumHealth);
         Toggle("skip-treasure-floors", c => c.SkipTreasureFloors, (c, v) => c.SkipTreasureFloors = v,
             "skip-treasure-floors-tip");
         Toggle("search-treasure-shafts", c => c.SearchTreasureShafts, (c, v) => c.SearchTreasureShafts = v);
@@ -163,20 +189,27 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
 
         Section("descent");
         Number("mines-target-floor", c => c.MinesTargetFloor, (c, v) => c.MinesTargetFloor = v,
-            StardewValley.Locations.MineShaft.bottomOfMineLevel, min: 1, tooltip: "mines-target-floor-tip");
+            ModConfig.MaximumMinesTargetFloor, min: ModConfig.MinimumMinesTargetFloor, tooltip: "mines-target-floor-tip");
 
         Page("volcano");
         ItemPolicy(LootCatalogScene.Volcano, c => c.VolcanoItems, (c, v) => c.VolcanoItems = v);
         Number("volcano-target-floor", c => c.VolcanoTargetFloor, (c, v) => c.VolcanoTargetFloor = v,
-            10, min: 1, tooltip: "volcano-target-floor-tip");
+            ModConfig.MaximumVolcanoTargetFloor, min: ModConfig.MinimumVolcanoTargetFloor, tooltip: "volcano-target-floor-tip");
 
         string Label(string key) => helper.Translation.Get($"config.{key}");
         string Tooltip(string key) => helper.Translation.Get($"config.{key}").UsePlaceholder(false).ToString() ?? "";
         void PageLink(string key) => api.AddPageLink(manifest, key, () => helper.Translation.Get($"page.{key}"));
         void Page(string key) => api.AddPage(manifest, key, () => helper.Translation.Get($"page.{key}"));
         // GMCM saves cached controls from all pages, including when saving through its global keybind menu.
-        bool ChangedHere(string key) => edits.Value is { } edit
-            && ReferenceEquals(edit.Menu, ConfigItemOptions.ActiveMenu()) && edit.Fields.Contains(key);
+        bool ChangedHere(string key)
+        {
+            if (edits.Value is not { } edit || !edit.Fields.Contains(key))
+                return false;
+
+            return edit.InOwnMenu
+                ? IsOwnConfigMenu()
+                : ReferenceEquals(edit.Menu, ConfigItemOptions.ActiveMenu());
+        }
         void SaveNightProtection(string text)
         {
             if (NightProtection.TryParse(text, out int? time))
@@ -234,93 +267,7 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
                 value => set(current(), value), fixedItems);
     }
 
-    internal static void Validate(ModConfig config, ITranslationHelper translation)
-    {
-        if (!NightProtection.IsValid(config.NightProtectionTime))
-            throw new InvalidDataException(translation.Get("validation.night-protection"));
-
-        if (config.AdaptiveFloorWindowSize is < 1 or > OpeningThresholdOptions.MaxWindowSize
-            || config.AdaptiveFloorMinimumSamples is < 1 or > OpeningThresholdOptions.MaxWindowSize
-            || config.AdaptiveFloorMaxIncreasePercent < 0)
-            throw new InvalidDataException(translation.Get("validation.adaptive-threshold", new { Max = OpeningThresholdOptions.MaxWindowSize }));
-
-        if (config.MaxPendingExplosions is < 1 or > ModConfig.MaximumPendingExplosions)
-            throw new InvalidDataException(translation.Get("validation.pending-explosions", new { Max = ModConfig.MaximumPendingExplosions }));
-
-        if (config.ExplosiveShotRangeTiles is < ModConfig.MinimumExplosiveShotRangeTiles or > ModConfig.MaximumExplosiveShotRangeTiles)
-            throw new InvalidDataException(translation.Get("validation.shot-range", new
-            {
-                Min = ModConfig.MinimumExplosiveShotRangeTiles, Max = ModConfig.MaximumExplosiveShotRangeTiles
-            }));
-
-        if (config.SingleDescent is null || config.ContinuousDescent is null
-            || config.ItemValues is null || config.BombCosts is null || config.BombMinimumNet is null
-            || config.SkullCavernItems is null || config.MinesItems is null || config.VolcanoItems is null || config.HealingItemIds is null
-            || config.WeaponIds is null || config.FoodBuffItemIds is null || config.DrinkBuffItemIds is null
-            || config.DebuffRemedyItemIds is null || config.PriorityMonsterNames is null)
-            throw new InvalidDataException(translation.Get("validation.missing-values"));
-
-        if (config.SkullCavernItems.Concat(config.MinesItems).Concat(config.VolcanoItems).Any(entry =>
-            !IsQualifiedId(entry.Key) || !Enum.IsDefined(entry.Value)
-            || entry.Value != ItemHandling.Priority && !ConfigItemPicker.CanTrackHarvest(entry.Key)))
-            throw new InvalidDataException(translation.Get("validation.item-policy"));
-
-        if (config.PriorityMonsterNames.Any(string.IsNullOrWhiteSpace)
-            || config.PriorityMonsterNames.Distinct(StringComparer.Ordinal).Count() != config.PriorityMonsterNames.Length)
-            throw new InvalidDataException(translation.Get("validation.priority-monsters"));
-
-        if (config.MinesTargetFloor is < 1 or > StardewValley.Locations.MineShaft.bottomOfMineLevel)
-            throw new InvalidDataException(translation.Get("validation.mines-target-floor"));
-
-        if (config.VolcanoTargetFloor is < 1 or > 10)
-            throw new InvalidDataException(translation.Get("validation.volcano-target-floor"));
-
-        if (config.DescendFirstDepth < 0 || config.StairDetourLimit < 0 || config.ShaftDetourPerFloor < 0 || config.ShaftMinimumHealth < 1
-            || config.TreasureShaftAttempts < 0 || config.FloorMinimumNet < 0
-            || config.MiningTimeValuePerSecond < 0
-            || config.BombsPerFloor < 0 || config.MinimumBombHealth < 1 || config.FindExitAttempts < 0
-            || config.FindExitBombMinimumStones < 1 || config.PickupDetourLimit < 0
-            || config.HealBelowHealth < 1 || config.BuffRefreshSeconds is < 0 or > 600
-            || config.ItemValues.Values.Any(value => value is < 0)
-            || config.BombCosts.Values.Concat(config.BombMinimumNet.Values).Any(value => value < 0))
-            throw new InvalidDataException(translation.Get("validation.numeric-values"));
-
-        // Older config files could contain any positive Int32 for these settings.
-        config.DescendFirstDepth = Math.Min(config.DescendFirstDepth, ModConfig.MaximumPriorityDepth);
-        config.StairDetourLimit = Math.Min(config.StairDetourLimit, ModConfig.MaximumDetourTiles);
-        config.ShaftDetourPerFloor = Math.Min(config.ShaftDetourPerFloor, ModConfig.MaximumDetourTiles);
-        config.PickupDetourLimit = Math.Min(config.PickupDetourLimit, ModConfig.MaximumDetourTiles);
-        config.ShaftMinimumHealth = Math.Min(config.ShaftMinimumHealth, ModConfig.MaximumHealth);
-        config.MinimumBombHealth = Math.Min(config.MinimumBombHealth, ModConfig.MaximumHealth);
-        config.HealBelowHealth = Math.Min(config.HealBelowHealth, ModConfig.MaximumHealth);
-        config.TreasureShaftAttempts = Math.Min(config.TreasureShaftAttempts, ModConfig.MaximumActionCount);
-        config.BombsPerFloor = Math.Min(config.BombsPerFloor, ModConfig.MaximumActionCount);
-        config.FindExitAttempts = Math.Min(config.FindExitAttempts, ModConfig.MaximumActionCount);
-        config.FindExitBombMinimumStones = Math.Min(config.FindExitBombMinimumStones, ModConfig.MaximumActionCount);
-        config.AdaptiveFloorMaxIncreasePercent = Math.Min(config.AdaptiveFloorMaxIncreasePercent, ModConfig.MaximumAdaptiveIncreasePercent);
-        config.FloorMinimumNet = Math.Min(config.FloorMinimumNet, ModConfig.MaximumGold);
-        config.MiningTimeValuePerSecond = Math.Min(config.MiningTimeValuePerSecond, ModConfig.MaximumGold);
-
-        foreach (var (id, _) in config.ItemValues.Where(entry => entry.Value > ModConfig.MaximumGold).ToArray())
-            config.ItemValues[id] = ModConfig.MaximumGold;
-        LimitBlastValues(config.BombCosts);
-        LimitBlastValues(config.BombMinimumNet);
-
-        static void LimitBlastValues(Dictionary<string, int> values)
-        {
-            foreach (var (id, _) in values.Where(entry => entry.Value > ModConfig.MaximumGold).ToArray())
-                values[id] = ModConfig.MaximumGold;
-        }
-    }
-
-    private static bool IsQualifiedId(string? id)
-    {
-        if (string.IsNullOrWhiteSpace(id) || !id.StartsWith('('))
-            return false;
-
-        int end = id.IndexOf(')');
-        return end >= 2 && end < id.Length - 1;
-    }
+    internal static void Validate(ModConfig config, ITranslationHelper translation) => config.Validate(translation);
 }
 
 public interface IGenericModConfigMenuApi

@@ -10,6 +10,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
     private const string Coal = "(O)382";
     private const string Furnace = "(BC)13";
     private readonly Dictionary<string, double> standardValues = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string QualifiedItemId, int Quality), double> itemValues = new();
     private readonly Dictionary<string, double> smeltedValues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> geodeValues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> geodePrizes = new(StringComparer.Ordinal);
@@ -20,21 +21,37 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
     {
         if (!standardValues.TryGetValue(qualifiedId, out double value))
             standardValues.Add(qualifiedId, value = policy.HandlingFor(qualifiedId) != ItemHandling.Discard
-                && config.ItemValues.TryGetValue(qualifiedId, out int? configured)
-                ? configured ?? DefaultValue(ItemRegistry.Create(qualifiedId))
+                ? Get(qualifiedId, quality: 0)
                 : 0);
         return value;
     }
 
-    public double Get(Item item) => config.ItemValues.TryGetValue(item.QualifiedItemId, out int? configured)
-        ? configured ?? DefaultValue(item)
-        : 0;
+    internal double GetObject(string itemId) => Get(MineStoneRolls.QualifyObjectId(itemId));
+
+    internal double Get(string qualifiedItemId, int quality, Item? item = null)
+    {
+        if (!config.ItemValues.TryGetValue(qualifiedItemId, out int? configured))
+            return 0;
+        if (configured is int value)
+            return value;
+        if (GeodeValue.Supports(qualifiedItemId))
+            return GetGeodeValue(qualifiedItemId);
+
+        if (item is not null && !CanCacheByIdAndQuality(item))
+            return SaleValue(item);
+
+        return CachedSaleValue(qualifiedItemId, quality, item);
+    }
+
+    public double Get(Item item) => Get(item.QualifiedItemId, item.Quality, item);
 
     internal IReadOnlyDictionary<string, double> HarvestPrices => harvestPrices ??= policy.Targets
         .ToDictionary(id => id, id => config.ItemValues.GetValueOrDefault(id) is int configured
-            ? (double)configured : Math.Max(1, DefaultValue(ItemRegistry.Create(id))), StringComparer.Ordinal);
+            ? (double)configured : Math.Max(1, DefaultValueById(id, quality: 0)), StringComparer.Ordinal);
 
     internal double HarvestScore(string id) => HarvestPrices.GetValueOrDefault(id);
+
+    internal double HarvestScoreObject(string itemId) => HarvestScore(MineStoneRolls.QualifyObjectId(itemId));
 
     internal double HarvestScore(Item item) => HarvestScore(item.QualifiedItemId);
 
@@ -50,18 +67,40 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
         return stock;
     }
 
-    private double DefaultValue(Item item)
-    {
-        string id = item.QualifiedItemId;
-        if (GeodeValue.Supports(id))
-        {
-            if (!geodeValues.TryGetValue(id, out double value))
-                geodeValues.Add(id, value = ExpectedGeodeValue(item));
-            return value;
-        }
+    private double DefaultValueById(string qualifiedItemId, int quality) =>
+        GeodeValue.Supports(qualifiedItemId)
+            ? GetGeodeValue(qualifiedItemId)
+            : CachedSaleValue(qualifiedItemId, quality);
 
-        return SaleValue(item);
+    private double GetGeodeValue(string qualifiedItemId)
+    {
+        if (!geodeValues.TryGetValue(qualifiedItemId, out double value))
+            geodeValues.Add(qualifiedItemId, value = ExpectedGeodeValue(qualifiedItemId));
+        return value;
     }
+
+    private double CachedSaleValue(string qualifiedItemId, int quality, Item? item = null)
+    {
+        var key = (qualifiedItemId, quality);
+        if (!itemValues.TryGetValue(key, out double cached))
+        {
+            Item sample = item is not null && item.Quality == quality
+                ? item
+                : ItemRegistry.Create(qualifiedItemId, 1, quality);
+            itemValues.Add(key, cached = SaleValue(sample));
+        }
+        return cached;
+    }
+
+    private static bool CanCacheByIdAndQuality(Item item) =>
+        item.GetType() == typeof(StardewValley.Object)
+        && item is StardewValley.Object { IsRecipe: false } obj
+        && !obj.bigCraftable.Value
+        && obj.preserve.Value is null
+        && string.IsNullOrEmpty(obj.preservedParentSheetIndex.Value)
+        && obj.QualifiedItemId.StartsWith(ItemRegistry.type_object, StringComparison.Ordinal)
+        && Game1.objectData.TryGetValue(obj.ItemId, out ObjectData? data)
+        && obj.Price == data.Price;
 
     private double SaleValue(Item item)
     {
@@ -84,11 +123,13 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
         return Math.Max(raw, processed);
     }
 
-    private double ExpectedGeodeValue(Item item)
+    private double ExpectedGeodeValue(string qualifiedItemId)
     {
-        Game1.objectData.TryGetValue(item.ItemId, out var data);
+        string itemId = qualifiedItemId.StartsWith(ItemRegistry.type_object, StringComparison.Ordinal)
+            ? qualifiedItemId[ItemRegistry.type_object.Length..] : qualifiedItemId;
+        Game1.objectData.TryGetValue(itemId, out var data);
         bool canFindArtifacts = farmer.hasOrWillReceiveMail("artifactFound");
-        return GeodeValue.Expected(item.QualifiedItemId, data?.GeodeDropsDefaultItems == true,
+        return GeodeValue.Expected(qualifiedItemId, data?.GeodeDropsDefaultItems == true,
             GeodeDrops(data?.GeodeDrops, canFindArtifacts), farmer.deepestMineLevel,
             farmer.team.SpecialOrderRuleActive("DROP_QI_BEANS"), GeodePrizeValue);
     }
@@ -144,7 +185,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
     private double GeodePrizeValue(string id)
     {
         if (!geodePrizes.TryGetValue(id, out double value))
-            geodePrizes.Add(id, value = config.ItemValues.GetValueOrDefault(id) ?? SaleValue(ItemRegistry.Create(id)));
+            geodePrizes.Add(id, value = config.ItemValues.GetValueOrDefault(id) ?? CachedSaleValue(id, quality: 0));
         return value;
     }
 
@@ -176,7 +217,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
                     && ModConfig.ItemMatches(trigger.RequiredItemId, oreId) && trigger.RequiredCount > 0
                     && trigger.Condition is null && trigger.RequiredTags is not { Count: > 0 })
                 {
-                    double barValue = (config.ItemValues.GetValueOrDefault(barId) ?? SaleValue(ItemRegistry.Create(barId)))
+                    double barValue = (config.ItemValues.GetValueOrDefault(barId) ?? CachedSaleValue(barId, quality: 0))
                         * Math.Max(1, output.MinStack);
                     return (barValue - fuel * furnace.AdditionalConsumedItems[0].RequiredCount) / trigger.RequiredCount;
                 }

@@ -18,7 +18,7 @@ public sealed class ModEntry : Mod
     public override void Entry(IModHelper helper)
     {
         config = helper.ReadConfig<ModConfig>();
-        ConfigMenu.Validate(config, helper.Translation);
+        config.Validate(helper.Translation);
         runs = new PerScreen<DescentRun>(() => new DescentRun(helper, Monitor));
 
         helper.Events.GameLoop.GameLaunched += OnGameLaunched;
@@ -66,8 +66,14 @@ public sealed class ModEntry : Mod
         if (run.Active)
         {
             bool ownsPickupMenu = run.OwnsPickupMenu;
-            if (e.Pressed.Any(button => IsManualMovementOrAction(button) || (ownsPickupMenu && IsPhysicalKeyboardPress(button))))
-                run.ResumeManually(farmer);
+            foreach (SButton button in e.Pressed)
+            {
+                if (IsManualMovementOrAction(button) || (ownsPickupMenu && IsPhysicalKeyboardPress(button)))
+                {
+                    run.ResumeManually(farmer);
+                    break;
+                }
+            }
         }
     }
 
@@ -78,12 +84,17 @@ public sealed class ModEntry : Mod
         if (button == SButton.MouseRight)
             return Mouse.GetState().RightButton == ButtonState.Pressed;
 
-        var options = Game1.options;
-        if (options.moveUpButton.Concat(options.moveDownButton).Concat(options.moveLeftButton)
-            .Concat(options.moveRightButton).Concat(options.useToolButton).Concat(options.actionButton)
-            .Any(binding => binding.ToSButton() == button)
-            && IsPhysicalKeyboardPress(button))
-            return true;
+        if (button.TryGetKeyboard(out Keys key))
+        {
+            var options = Game1.options;
+            return (ContainsButton(options.moveUpButton, button)
+                || ContainsButton(options.moveDownButton, button)
+                || ContainsButton(options.moveLeftButton, button)
+                || ContainsButton(options.moveRightButton, button)
+                || ContainsButton(options.useToolButton, button)
+                || ContainsButton(options.actionButton, button))
+                && Keyboard.GetState().IsKeyDown(key);
+        }
 
         if (Game1.playerOneIndex < PlayerIndex.One || !button.TryGetController(out Buttons padButton))
             return false;
@@ -101,8 +112,18 @@ public sealed class ModEntry : Mod
         };
     }
 
-    private static bool IsPhysicalKeyboardPress(SButton button) => Enum.TryParse(button.ToString(), out Keys key)
-        && Keyboard.GetState().IsKeyDown(key);
+    private static bool ContainsButton(InputButton[] bindings, SButton button)
+    {
+        foreach (InputButton binding in bindings)
+        {
+            if (binding.ToSButton() == button)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsPhysicalKeyboardPress(SButton button) =>
+        button.TryGetKeyboard(out Keys key) && Keyboard.GetState().IsKeyDown(key);
 }
 
 public sealed class AutomationStatus

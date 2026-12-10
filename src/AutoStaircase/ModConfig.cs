@@ -1,7 +1,9 @@
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
+using StardewModdingAPI;
 using StardewModdingAPI.Utilities;
 using StardewValley;
+using StardewValley.Locations;
 
 namespace AutoStaircase;
 
@@ -13,12 +15,22 @@ public sealed class ModConfig
     internal const int MaximumGold = 1_000_000;
     internal const int MaximumDetourTiles = 256;
     internal const int MaximumActionCount = 999;
+    internal const int MinimumHealth = 1;
     internal const int MaximumHealth = 1_000;
     internal const int MaximumPriorityDepth = 10_000;
+    internal const int MinimumAdaptiveWindow = 1;
+    internal const int MaximumAdaptiveWindow = OpeningThresholdOptions.MaxWindowSize;
     internal const int MaximumAdaptiveIncreasePercent = 1_000;
+    internal const int MinimumPendingExplosions = 1;
     internal const int MaximumPendingExplosions = 6;
     internal const int MinimumExplosiveShotRangeTiles = 8;
     internal const int MaximumExplosiveShotRangeTiles = 48;
+    internal const int MinimumExitBombStones = 1;
+    internal const int MaximumBuffRefreshSeconds = 600;
+    internal const int MinimumMinesTargetFloor = 1;
+    internal const int MaximumMinesTargetFloor = MineShaft.bottomOfMineLevel;
+    internal const int MinimumVolcanoTargetFloor = 1;
+    internal const int MaximumVolcanoTargetFloor = 10;
     private (Dictionary<string, ItemHandling> Source, MiningItemPolicy Policy)? skullItemPolicy;
     private (Dictionary<string, ItemHandling> Source, MiningItemPolicy Policy)? minesItemPolicy;
     private (Dictionary<string, ItemHandling> Source, MiningItemPolicy Policy)? volcanoItemPolicy;
@@ -28,8 +40,8 @@ public sealed class ModConfig
     public KeybindList ContinuousDescent { get; set; } = KeybindList.Parse("LeftShift + U, RightShift + U");
     public bool PauseOnAutomaticStop { get; set; } = true;
     public int? NightProtectionTime { get; set; } = NightProtection.DefaultTime;
-    public int MinesTargetFloor { get; set; } = 120;
-    public int VolcanoTargetFloor { get; set; } = 10;
+    public int MinesTargetFloor { get; set; } = MaximumMinesTargetFloor;
+    public int VolcanoTargetFloor { get; set; } = MaximumVolcanoTargetFloor;
 
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public Dictionary<string, ItemHandling> SkullCavernItems { get; set; } = new()
@@ -226,4 +238,93 @@ public sealed class ModConfig
     internal int BombCost(string id) => BombCosts.TryGetValue(id, out int cost) ? cost : DefaultBombCosts[id];
 
     internal int MinimumBlastNet(string id) => BombMinimumNet.TryGetValue(id, out int net) ? net : DefaultBombMinimumNet[id];
+
+    internal void Validate(ITranslationHelper translation)
+    {
+        if (!NightProtection.IsValid(NightProtectionTime))
+            throw new InvalidDataException(translation.Get("validation.night-protection"));
+
+        if (AdaptiveFloorWindowSize is < MinimumAdaptiveWindow or > MaximumAdaptiveWindow
+            || AdaptiveFloorMinimumSamples is < MinimumAdaptiveWindow or > MaximumAdaptiveWindow
+            || AdaptiveFloorMaxIncreasePercent < 0)
+            throw new InvalidDataException(translation.Get("validation.adaptive-threshold", new { Max = MaximumAdaptiveWindow }));
+
+        if (MaxPendingExplosions is < MinimumPendingExplosions or > MaximumPendingExplosions)
+            throw new InvalidDataException(translation.Get("validation.pending-explosions", new { Max = MaximumPendingExplosions }));
+
+        if (ExplosiveShotRangeTiles is < MinimumExplosiveShotRangeTiles or > MaximumExplosiveShotRangeTiles)
+            throw new InvalidDataException(translation.Get("validation.shot-range", new
+            {
+                Min = MinimumExplosiveShotRangeTiles,
+                Max = MaximumExplosiveShotRangeTiles
+            }));
+
+        if (SingleDescent is null || ContinuousDescent is null
+            || ItemValues is null || BombCosts is null || BombMinimumNet is null
+            || SkullCavernItems is null || MinesItems is null || VolcanoItems is null || HealingItemIds is null
+            || WeaponIds is null || FoodBuffItemIds is null || DrinkBuffItemIds is null
+            || DebuffRemedyItemIds is null || PriorityMonsterNames is null)
+            throw new InvalidDataException(translation.Get("validation.missing-values"));
+
+        if (SkullCavernItems.Concat(MinesItems).Concat(VolcanoItems).Any(entry =>
+            !IsQualifiedId(entry.Key) || !Enum.IsDefined(entry.Value)
+            || entry.Value != ItemHandling.Priority && !ConfigItemCatalog.CanTrackHarvest(entry.Key)))
+            throw new InvalidDataException(translation.Get("validation.item-policy"));
+
+        if (PriorityMonsterNames.Any(string.IsNullOrWhiteSpace)
+            || PriorityMonsterNames.Distinct(StringComparer.Ordinal).Count() != PriorityMonsterNames.Length)
+            throw new InvalidDataException(translation.Get("validation.priority-monsters"));
+
+        if (MinesTargetFloor is < MinimumMinesTargetFloor or > MaximumMinesTargetFloor)
+            throw new InvalidDataException(translation.Get("validation.mines-target-floor"));
+
+        if (VolcanoTargetFloor is < MinimumVolcanoTargetFloor or > MaximumVolcanoTargetFloor)
+            throw new InvalidDataException(translation.Get("validation.volcano-target-floor"));
+
+        if (DescendFirstDepth < 0 || StairDetourLimit < 0 || ShaftDetourPerFloor < 0 || ShaftMinimumHealth < MinimumHealth
+            || TreasureShaftAttempts < 0 || FloorMinimumNet < 0
+            || MiningTimeValuePerSecond < 0
+            || BombsPerFloor < 0 || MinimumBombHealth < MinimumHealth || FindExitAttempts < 0
+            || FindExitBombMinimumStones < MinimumExitBombStones || PickupDetourLimit < 0
+            || HealBelowHealth < MinimumHealth || BuffRefreshSeconds is < 0 or > MaximumBuffRefreshSeconds
+            || ItemValues.Values.Any(value => value is < 0)
+            || BombCosts.Values.Concat(BombMinimumNet.Values).Any(value => value < 0))
+            throw new InvalidDataException(translation.Get("validation.numeric-values"));
+
+        // Older config files could contain any positive Int32 for these settings.
+        DescendFirstDepth = Math.Min(DescendFirstDepth, MaximumPriorityDepth);
+        StairDetourLimit = Math.Min(StairDetourLimit, MaximumDetourTiles);
+        ShaftDetourPerFloor = Math.Min(ShaftDetourPerFloor, MaximumDetourTiles);
+        PickupDetourLimit = Math.Min(PickupDetourLimit, MaximumDetourTiles);
+        ShaftMinimumHealth = Math.Min(ShaftMinimumHealth, MaximumHealth);
+        MinimumBombHealth = Math.Min(MinimumBombHealth, MaximumHealth);
+        HealBelowHealth = Math.Min(HealBelowHealth, MaximumHealth);
+        TreasureShaftAttempts = Math.Min(TreasureShaftAttempts, MaximumActionCount);
+        BombsPerFloor = Math.Min(BombsPerFloor, MaximumActionCount);
+        FindExitAttempts = Math.Min(FindExitAttempts, MaximumActionCount);
+        FindExitBombMinimumStones = Math.Min(FindExitBombMinimumStones, MaximumActionCount);
+        AdaptiveFloorMaxIncreasePercent = Math.Min(AdaptiveFloorMaxIncreasePercent, MaximumAdaptiveIncreasePercent);
+        FloorMinimumNet = Math.Min(FloorMinimumNet, MaximumGold);
+        MiningTimeValuePerSecond = Math.Min(MiningTimeValuePerSecond, MaximumGold);
+
+        foreach (var (id, _) in ItemValues.Where(entry => entry.Value > MaximumGold).ToArray())
+            ItemValues[id] = MaximumGold;
+        LimitBlastValues(BombCosts);
+        LimitBlastValues(BombMinimumNet);
+
+        static void LimitBlastValues(Dictionary<string, int> values)
+        {
+            foreach (var (id, _) in values.Where(entry => entry.Value > MaximumGold).ToArray())
+                values[id] = MaximumGold;
+        }
+    }
+
+    private static bool IsQualifiedId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || !id.StartsWith('('))
+            return false;
+
+        int end = id.IndexOf(')');
+        return end >= 2 && end < id.Length - 1;
+    }
 }
