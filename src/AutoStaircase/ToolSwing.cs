@@ -19,8 +19,29 @@ internal sealed class ToolSwing(GameLocation location, Farmer farmer, Tool tool,
 
     private bool Animating => OwnsSelection && (farmer.UsingTool || farmer.FarmerSprite.PauseForSingleAnimation);
 
-    internal static Pickaxe? AvailablePickaxe(Farmer farmer) =>
-        farmer.Items.OfType<Pickaxe>().Where(tool => !tool.InstantUse).MaxBy(tool => tool.UpgradeLevel);
+    internal static Pickaxe? AvailablePickaxe(Farmer farmer)
+    {
+        Pickaxe? best = null;
+        int bestUpgrade = int.MinValue;
+        int bestPower = int.MinValue;
+        var items = farmer.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is not Pickaxe tool || tool.InstantUse)
+                continue;
+
+            int upgrade = tool.UpgradeLevel;
+            int power = tool.additionalPower.Value;
+            if (best is null || upgrade > bestUpgrade || (upgrade == bestUpgrade && power > bestPower))
+            {
+                best = tool;
+                bestUpgrade = upgrade;
+                bestPower = power;
+            }
+        }
+
+        return best;
+    }
 
     public static ToolSwing? Start(ToolControls controls, GameLocation location, Farmer farmer, Point rock)
     {
@@ -90,7 +111,7 @@ internal sealed class ToolSwing(GameLocation location, Farmer farmer, Tool tool,
 
     internal void TryCancelRecovery()
     {
-        if (tool is not Pickaxe || !ImpactApplied || !OwnsSelection || farmer.CurrentTool != tool || farmer.currentLocation != location
+        if (tool is not (Pickaxe or Axe) || !ImpactApplied || !OwnsSelection || farmer.CurrentTool != tool || farmer.currentLocation != location
             || farmer.TilePoint != standingTile || !farmer.UsingTool || farmer.CanMove || farmer.canReleaseTool
             || farmer.health <= 0 || farmer.Stamina <= 0 || farmer.isEating || farmer.canOnlyWalk
             || farmer.xVelocity != 0 || farmer.yVelocity != 0 || farmer.toolOverrideFunction is not null

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Constants;
@@ -15,13 +14,9 @@ namespace AutoStaircase;
 internal static class Mining
 {
     private const string ExplosiveAmmo = "(O)441";
-    private const int TileSize = ShotGeometry.TileSize;
-    private const int ProjectileBoxWidth = 29;
+    private const int TileSize = BlastGeometry.TileSize;
     private const int MaxApproachesPerBlast = 3;
-    private const int MaxShotTargets = 48;
-    private const int MaxShotTraces = 432;
-    private const int NearestShotApproaches = 3;
-    private const int ShotTargetRegionSize = 6;
+    private const int MaxRetreatLimit = 8;
     private const int MummyFuseMargin = 3000;
     private const int ExplosiveAmmoRadius = 2;
     private const int MummyShotMargin = 1500;
@@ -29,21 +24,25 @@ internal static class Mining
     private const double BombFuseSeconds = 2.4;
     private const double OverlapSetupSeconds = 0.18;
     internal const double PickupSettleSeconds = 0.3;
-    private const double PickaxeSwingSeconds = 0.55;
+
     private static readonly (string Id, int Radius)[] BlastTypes =
         [("(O)286", 3), ("(O)287", 5), ("(O)288", 7), (ExplosiveAmmo, ExplosiveAmmoRadius)];
-    internal static IEnumerable<string> BlastItemIds => BlastTypes.Select(type => type.Id);
+
+    internal static readonly HashSet<string> BlastItemIds = new(StringComparer.Ordinal)
+        { "(O)286", "(O)287", "(O)288", ExplosiveAmmo };
+
     private static readonly Point[] PlacementOffsets =
         [new(0, 0), new(0, -1), new(1, 0), new(0, 1), new(-1, 0),
          new(1, -1), new(1, 1), new(-1, 1), new(-1, -1)];
+
     internal sealed record Candidate(Point Stand, Point Center, Point? Retreat, string ItemId,
         Point ShotTarget = default, Slingshot? ShootingTool = null, Mummy? DownedMummy = null, Point? RouteRock = null,
         int ShotFlightUpdates = 0);
 
     internal readonly record struct BlastStart(Pending? Explosion, string Failure, int DamageRequiringHealing = 0,
-        bool AwaitingShotCharge = false)
+        bool AwaitingShotCharge = false, Point? Retreat = null)
     {
-        internal static BlastStart Started(Pending explosion) => new(explosion, "");
+        internal static BlastStart Started(Pending explosion, Point? retreat = null) => new(explosion, "", Retreat: retreat);
         internal static BlastStart Rejected(string reason) => new(null, reason);
         internal static BlastStart InsufficientHealth(int healingDamage) =>
             new(null, "Current health does not meet the post-blast reserve.", healingDamage);
@@ -56,22 +55,66 @@ internal static class Mining
 
     private readonly record struct BlastPrice(int Cost, int MinimumNet);
     private sealed record ScoredBlast(Candidate Action, Point[] Stones, int Distance, int Cost, int MinimumNet, int Damage);
-    private readonly record struct ShotApproach(Point Stand, Vector2 Origin, int Distance);
-    private readonly record struct ShotImpact(Point Center, int FlightUpdates, int EarliestFlightUpdates = 0);
+    private readonly record struct RetreatNode(sbyte Dx, sbyte Dy, byte Steps, byte Edges);
 
-    internal sealed class Pending(GameLocation mine, Point center, int radius, Point[] covered,
-        Projectile? projectile = null, TemporaryAnimatedSprite? fuse = null, bool requireStoneBreak = true,
-        bool requiresRetreat = false, int flightUpdates = 0, int earliestFlightUpdates = 0)
+    internal sealed class Pending
     {
-        private readonly HashSet<string> existingMarkers = mine.temporarySprites
-            .Select(sprite => sprite.lightId).Where(id => id != null).ToHashSet();
-        private readonly Rectangle damageArea = BlastDamageArea(center, radius);
+        private readonly GameLocation mine;
+        private readonly Point center;
+        private readonly int radius;
+        private readonly Point[] covered;
+        private readonly Projectile? projectile;
+        private readonly TemporaryAnimatedSprite? fuse;
+        private readonly bool requireStoneBreak;
+        private readonly bool requiresRetreat;
+        private readonly string? placedMarker;
+        private readonly HashSet<string>? existingMarkers;
+        private readonly Rectangle damageArea;
+        private Point lastProjectileImpact;
+        private string? cachedProjectileMarker;
         private double elapsedMs;
         private int settledUpdates;
         private bool sawBlast;
         private bool hitPlannedCenter;
-        private int remainingFlightUpdates = flightUpdates;
-        private int earliestRemainingFlightUpdates = earliestFlightUpdates;
+        private int remainingFlightUpdates;
+        private int earliestRemainingFlightUpdates;
+
+        internal Pending(GameLocation mine, Point center, int radius, Point[] covered,
+            Projectile? projectile = null, TemporaryAnimatedSprite? fuse = null, bool requireStoneBreak = true,
+            bool requiresRetreat = false, int flightUpdates = 0, int earliestFlightUpdates = 0)
+        {
+            this.mine = mine;
+            this.center = center;
+            this.radius = radius;
+            this.covered = covered;
+            this.projectile = projectile;
+            this.fuse = fuse;
+            this.requireStoneBreak = requireStoneBreak;
+            this.requiresRetreat = requiresRetreat;
+            remainingFlightUpdates = flightUpdates;
+            earliestRemainingFlightUpdates = earliestFlightUpdates;
+            damageArea = BlastGeometry.BlastDamageArea(center, radius);
+
+            string markerPrefix;
+            if (projectile is null)
+            {
+                placedMarker = $"{mine.NameOrUniqueName}_explode_{center.X}_{center.Y}_";
+                markerPrefix = placedMarker;
+            }
+            else
+            {
+                markerPrefix = $"{mine.NameOrUniqueName}_explode_";
+            }
+
+            var sprites = mine.temporarySprites;
+            for (int i = 0; i < sprites.Count; i++)
+            {
+                TemporaryAnimatedSprite sprite = sprites[i];
+                if (sprite.lightRadius == radius && sprite.lightId is string id
+                    && id.StartsWith(markerPrefix, StringComparison.Ordinal))
+                    (existingMarkers ??= new HashSet<string>(StringComparer.Ordinal)).Add(id);
+            }
+        }
 
         public Point Center => center;
         public bool IsPlacedBomb => projectile is null;
@@ -81,13 +124,16 @@ internal static class Mining
         internal bool TracksFuse(TemporaryAnimatedSprite sprite) => ReferenceEquals(fuse, sprite);
         public int PotentialDamage(Farmer farmer) => MaximumDamage(farmer, radius);
         public bool IntersectsDamage(Rectangle playerBox) => damageArea.Intersects(playerBox);
-        internal double OverlapSeconds => projectile is null ? FuseRemainingMilliseconds.GetValueOrDefault() / 1000
+
+        internal double OverlapSeconds => projectile is null
+            ? FuseRemainingMilliseconds.GetValueOrDefault() / 1000
             : projectile.destroyMe ? 0
-            : ShotGeometry.FlightSeconds(Math.Max(0, remainingFlightUpdates), Game1.currentGameTime.ElapsedGameTime.TotalSeconds);
-        internal double? EvasionRemainingMilliseconds => projectile is null ? FuseRemainingMilliseconds
+            : ShotGeometry.FlightSeconds(Math.Max(0, remainingFlightUpdates), ExplosiveShotPlanner.FixedFrameSeconds);
+
+        internal double? EvasionRemainingMilliseconds => projectile is null
+            ? FuseRemainingMilliseconds
             : projectile.destroyMe ? 0
-            : Math.Max(0, earliestRemainingFlightUpdates)
-                * Math.Min(1000d / 60, Game1.currentGameTime.ElapsedGameTime.TotalMilliseconds);
+            : Math.Max(0, earliestRemainingFlightUpdates) * ExplosiveShotPlanner.FixedFrameMilliseconds;
 
         public double? FuseRemainingMilliseconds
         {
@@ -110,8 +156,8 @@ internal static class Mining
 
         public void ReserveCoveredStones(Dictionary<Point, double> values)
         {
-            foreach (Point tile in covered)
-                values.Remove(tile);
+            for (int i = 0; i < covered.Length; i++)
+                values.Remove(covered[i]);
         }
 
         public ActionState Update()
@@ -135,17 +181,50 @@ internal static class Mining
 
             if (!sawBlast && (projectile is null || projectile.destroyMe))
             {
-                Point impact = projectile is null ? center : TileAtPixel(projectile.getBoundingBox().Center);
-                string marker = $"{mine.NameOrUniqueName}_explode_{impact.X}_{impact.Y}_";
-                sawBlast = mine.temporarySprites.Any(sprite => sprite.lightRadius == radius
-                    && sprite.lightId is string id && id.StartsWith(marker, StringComparison.Ordinal)
-                    && !existingMarkers.Contains(id));
+                Point impact;
+                string marker;
+                if (projectile is null)
+                {
+                    impact = center;
+                    marker = placedMarker!;
+                }
+                else
+                {
+                    impact = BlastGeometry.TileAtPixel(projectile.getBoundingBox().Center);
+                    if (cachedProjectileMarker is null || impact != lastProjectileImpact)
+                    {
+                        lastProjectileImpact = impact;
+                        cachedProjectileMarker = $"{mine.NameOrUniqueName}_explode_{impact.X}_{impact.Y}_";
+                    }
+                    marker = cachedProjectileMarker;
+                }
+
+                var sprites = mine.temporarySprites;
+                for (int i = 0; i < sprites.Count; i++)
+                {
+                    TemporaryAnimatedSprite sprite = sprites[i];
+                    if (sprite.lightRadius == radius && sprite.lightId is string id
+                        && id.StartsWith(marker, StringComparison.Ordinal)
+                        && existingMarkers?.Contains(id) != true)
+                    {
+                        sawBlast = true;
+                        break;
+                    }
+                }
                 hitPlannedCenter = impact == center;
             }
 
-            if (sawBlast && ++settledUpdates >= 4
-                && (!requireStoneBreak || !hitPlannedCenter || covered.Any(tile => !mine.Objects.ContainsKey(tile.ToVector2()))))
-                return ActionState.Exploded;
+            if (sawBlast && ++settledUpdates >= 4)
+            {
+                if (!requireStoneBreak || !hitPlannedCenter)
+                    return ActionState.Exploded;
+
+                for (int i = 0; i < covered.Length; i++)
+                {
+                    if (!mine.Objects.ContainsKey(covered[i].ToVector2()))
+                        return ActionState.Exploded;
+                }
+            }
 
             return elapsedMs >= 6000 ? ActionState.Failed : ActionState.Working;
         }
@@ -153,108 +232,35 @@ internal static class Mining
 
     internal static PickaxeTarget? PlanPickaxe(GameLocation mine, Farmer farmer, RouteMap routes, ModConfig config,
         int remainingSwings, bool requireFloorThreshold, Func<Point, int?>? toExit = null,
-        Func<Point, bool>? isRejectedStand = null, double? timeValueOverride = null)
+        Func<Point, bool>? isRejectedStand = null, double? timeValueOverride = null,
+        MiningValue? valuation = null, IReadOnlyDictionary<Point, double>? precomputedStones = null) =>
+        PickaxePlanner.Plan(mine, farmer, routes, config, remainingSwings, requireFloorThreshold,
+            toExit, isRejectedStand, timeValueOverride, valuation, precomputedStones);
+
+    internal static bool HasUsableExplosive(GameLocation mine, Farmer farmer, ModConfig config, int remaining, int planningHealth)
     {
-        if (remainingSwings <= 0 || farmer.Stamina <= 2 || ToolSwing.AvailablePickaxe(farmer) is not { } tool)
-            return null;
+        if (remaining <= 0)
+            return false;
 
-        double timeValue = timeValueOverride ?? TimeValuePerSecond(mine, farmer, config);
-        double walkCost = timeValue * Navigation.SecondsPerTile(farmer);
-        double swingCost = timeValue * PickaxeSwingSeconds * tool.AnimationSpeedModifier;
-        if (toExit?.Invoke(routes.Origin) is not int directToExit)
+        if (CanPlaceBomb(mine, farmer))
         {
-            toExit = null;
-            directToExit = 0;
-        }
-        int power = Math.Max(1, Math.Max(1, tool.UpgradeLevel + 1) + tool.additionalPower.Value);
-        var candidates = new List<(Point Rock, Point Stand, int Swings, double Value, int ToExit)>();
-        foreach (var (tile, value) in StoneValues(mine, farmer, config, findExit: false, pickaxeOnly: true))
-        {
-            int swings = Math.Max(1, (int)Math.Ceiling((double)mine.Objects[tile.ToVector2()].MinutesUntilReady / power));
-            double valueAfterSwing = value - swings * swingCost - timeValue * PickupSettleSeconds;
-            if (swings > remainingSwings || valueAfterSwing <= 0)
-                continue;
-
-            if (toExit is null)
+            for (int i = 0; i < BlastTypes.Length; i++)
             {
-                if (routes.NearestAdjacent(tile) is not Point nearest)
-                    continue;
-                if (isRejectedStand?.Invoke(nearest) != true)
-                {
-                    candidates.Add((tile, nearest, swings, valueAfterSwing, 0));
-                    continue;
-                }
-            }
-
-            foreach (Point direction in Navigation.Directions)
-            {
-                Point stand = tile + direction;
-                if (routes.Distance(stand) is null || isRejectedStand?.Invoke(stand) == true)
-                    continue;
-
-                int? tail = toExit is null ? 0 : toExit(stand);
-                if (tail is int exitWalk)
-                    candidates.Add((tile, stand, swings, valueAfterSwing, exitWalk));
+                string id = BlastTypes[i].Id;
+                if (id != ExplosiveAmmo && FindBomb(farmer, id) is not null)
+                    return true;
             }
         }
 
-        PickaxeTarget? first = null;
-        Point from = routes.Origin;
-        double total = 0;
-        int totalWalk = 0;
-        int extraWalk = 0;
-        int stopLimit = config.ItemPolicy(mine).HasTargets ? 2 : BlastPlanner.MaximumStops;
-        for (int stop = 0; stop < stopLimit && remainingSwings > 0; stop++)
-        {
-            int best = -1;
-            int bestWalk = 0;
-            int bestExtraWalk = 0;
-            double bestNet = 0;
-            for (int i = 0; i < candidates.Count; i++)
-            {
-                var candidate = candidates[i];
-                if (candidate.Swings > remainingSwings || routes.Distance(from, candidate.Stand) is not int distance)
-                    continue;
-                int walk = totalWalk + distance;
-                int extra = DecisionRules.ExtraDistance(walk, candidate.ToExit, directToExit);
-                // Charge only the detour added by this stop to the route scored so far.
-                double net = candidate.Value - (extra - extraWalk) * walkCost;
-                if (net > bestNet)
-                {
-                    best = i;
-                    bestWalk = walk;
-                    bestExtraWalk = extra;
-                    bestNet = net;
-                }
-            }
-            if (best < 0)
-                break;
-
-            var picked = candidates[best];
-            candidates.RemoveAll(candidate => candidate.Rock == picked.Rock);
-            first ??= new PickaxeTarget(picked.Rock, picked.Stand, picked.Swings, bestNet);
-            total += bestNet;
-            totalWalk = bestWalk;
-            extraWalk = bestExtraWalk;
-            remainingSwings -= picked.Swings;
-            from = picked.Stand;
-        }
-
-        return first is { } target && (!requireFloorThreshold || total >= config.FloorMinimumNet)
-            ? target with { Net = total } : null;
+        return FindAvailableExplosiveSlingshot(farmer, config, planningHealth) is not null;
     }
-
-    internal static bool HasUsableExplosive(GameLocation mine, Farmer farmer, ModConfig config, int remaining, int planningHealth) =>
-        remaining > 0 && ((CanPlaceBomb(mine, farmer)
-            && BlastTypes.Any(type => type.Id != ExplosiveAmmo && FindBomb(farmer, type.Id) is not null))
-            || FindAvailableExplosiveSlingshot(farmer, config, planningHealth) is not null);
 
     private static Slingshot? FindAvailableExplosiveSlingshot(Farmer farmer, ModConfig config, int planningHealth)
     {
         if (!CanPlanBlastDamage(farmer.health, planningHealth, MaximumDamage(farmer, ExplosiveAmmoRadius), config.MinimumBombHealth))
             return null;
 
-        var looseAmmo = farmer.Items.GetById(ExplosiveAmmo).OfType<StardewObject>().FirstOrDefault(ammo => ammo.Stack > 0);
+        StardewObject? looseAmmo = FindBomb(farmer, ExplosiveAmmo);
         return SelectShotTool(farmer, looseAmmo, out _);
     }
 
@@ -279,9 +285,12 @@ internal static class Mining
         if (mummy.reviveTimer.Value <= MummyFuseMargin || !CanPlaceBomb(mine, farmer))
             return null;
 
-        Rectangle[]? mummyObstacles = null;
-        foreach (var (id, radius) in BlastTypes)
+        Span<(Point Stand, int Distance)> validStands = stackalloc (Point, int)[PlacementOffsets.Length];
+        Point mummyTile = mummy.TilePoint;
+
+        for (int b = 0; b < BlastTypes.Length; b++)
         {
+            var (id, radius) = BlastTypes[b];
             if (id == ExplosiveAmmo || FindBomb(farmer, id) is not { } bomb)
                 continue;
 
@@ -289,24 +298,26 @@ internal static class Mining
             bool canTakeDamage = DecisionRules.CanAcceptDamage(farmer.health, damage, config.MinimumBombHealth);
             bool canPlanDamage = CanPlanBlastDamage(farmer.health, planningHealth, damage, config.MinimumBombHealth);
             bool preferNoRetreat = canTakeDamage || (config.AllowTankBombs && canPlanDamage);
-            foreach (Point center in PlacementOffsets.Select(offset => mummy.TilePoint + offset))
+
+            for (int o = 0; o < PlacementOffsets.Length; o++)
             {
-                if (!mummy.TakesDamageFromHitbox(BlastDamageArea(center, radius)) || !mine.isTileOnMap(center)
-                    || !bomb.canBePlacedHere(mine, center.ToVector2())
-                    || mine.temporarySprites.Any(sprite => sprite.position == center.ToVector2() * TileSize))
+                Point center = mummyTile + PlacementOffsets[o];
+                Vector2 centerTile = center.ToVector2();
+                if (!mummy.TakesDamageFromHitbox(BlastGeometry.BlastDamageArea(center, radius))
+                    || !mine.isTileOnMap(center)
+                    || !bomb.canBePlacedHere(mine, centerTile)
+                    || HasSpriteAtPixel(mine, centerTile * TileSize))
                     continue;
 
-                var stands = PlacementOffsets.Select(offset => center + offset)
-                    .Select(stand => (Stand: stand, Distance: routes.Distance(stand)))
-                    .Where(stand => stand.Distance.HasValue).OrderBy(stand => stand.Distance);
-                foreach (var (stand, distance) in stands)
+                int standCount = CollectSortedStands(routes, center, int.MaxValue, null, validStands);
+                for (int s = 0; s < standCount; s++)
                 {
+                    var (stand, distance) = validStands[s];
                     // Leave time to walk to the placement tile and for the longest native fuse.
-                    if (mummy.reviveTimer.Value <= MummyFuseMargin + distance!.Value * MummyWalkMillisecondsPerTile)
+                    if (mummy.reviveTimer.Value <= MummyFuseMargin + distance * MummyWalkMillisecondsPerTile)
                         break;
 
-                    Point? retreat = preferNoRetreat ? null : FindRetreat(mine, farmer, stand, center, radius,
-                        mummyObstacles ??= Navigation.DownedMummyObstacles(mine, farmer).ToArray());
+                    Point? retreat = preferNoRetreat ? null : FindRetreat(routes, farmer, stand, center, radius);
                     if (preferNoRetreat || retreat is not null)
                         return new Candidate(stand, center, retreat, id, DownedMummy: mummy);
                     if (canPlanDamage)
@@ -326,17 +337,23 @@ internal static class Mining
 
         int maxWalk = (mummy.reviveTimer.Value - MummyShotMargin - 1) / MummyWalkMillisecondsPerTile;
         var impacts = new HashSet<Point>();
+        var orderedImpacts = new List<Point>();
         Point target = mummy.TilePoint;
         for (int x = -ExplosiveAmmoRadius; x <= ExplosiveAmmoRadius; x++)
         for (int y = -ExplosiveAmmoRadius; y <= ExplosiveAmmoRadius; y++)
         {
             Point center = target + new Point(x, y);
-            if (mummy.TakesDamageFromHitbox(BlastDamageArea(center, ExplosiveAmmoRadius)))
+            if (mummy.TakesDamageFromHitbox(BlastGeometry.BlastDamageArea(center, ExplosiveAmmoRadius)))
+            {
                 impacts.Add(center);
+                orderedImpacts.Add(center);
+            }
         }
 
-        foreach (var (stand, aim, impact, distance) in FindShotOptions(mine, farmer, tool, routes,
-            impacts.OrderBy(center => DistanceSquared(center, target)), config.ExplosiveShotRangeTiles, maxWalk))
+        orderedImpacts.Sort((first, second) => DistanceSquared(first, target).CompareTo(DistanceSquared(second, target)));
+
+        foreach (var (stand, aim, impact, distance) in ExplosiveShotPlanner.FindShotOptions(mine, farmer, tool, routes,
+            orderedImpacts, config.ExplosiveShotRangeTiles, maxWalk))
         {
             var shot = new Candidate(stand, impact.Center, null, ExplosiveAmmo, aim, tool, mummy, ShotFlightUpdates: impact.FlightUpdates);
             if (impacts.Contains(impact.Center) && mummy.reviveTimer.Value > MummyShotTime(shot) + distance * MummyWalkMillisecondsPerTile)
@@ -354,18 +371,45 @@ internal static class Mining
         && candidate.DownedMummy is { } mummy && mummy.reviveTimer.Value > MummyShotMargin && mummy.isInvincible();
 
     private static double MummyShotTime(Candidate shot) =>
-        Math.Max(MummyShotMargin, ShotSeconds(shot) * 1000);
+        Math.Max(MummyShotMargin, ExplosiveShotPlanner.ShotSeconds(shot.ShotFlightUpdates) * 1000);
 
     private static bool CanPlaceBomb(GameLocation mine, Farmer farmer) =>
         !Utility.isPlacementForbiddenHere(mine) && !farmer.bathingClothes.Value && !farmer.onBridge.Value;
 
-    private static StardewObject? FindBomb(Farmer farmer, string id) =>
-        farmer.Items.GetById(id).OfType<StardewObject>().FirstOrDefault(bomb => bomb.Stack > 0);
+    private static StardewObject? FindBomb(Farmer farmer, string id)
+    {
+        var items = farmer.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is StardewObject obj && obj.QualifiedItemId == id && obj.Stack > 0)
+                return obj;
+        }
+
+        return null;
+    }
+
+    private static int CountStock(Farmer farmer, string id, out StardewObject? firstStack)
+    {
+        int total = 0;
+        firstStack = null;
+        var items = farmer.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is StardewObject obj && obj.QualifiedItemId == id && obj.Stack > 0)
+            {
+                firstStack ??= obj;
+                total += obj.Stack;
+            }
+        }
+
+        return total;
+    }
 
     internal static BlastPlanner.Plan<Candidate> Plan(GameLocation mine, Farmer farmer, RouteMap routes,
         ModConfig config, int remaining, int planningHealth, bool requireFloorThreshold = false,
         bool findExit = false, IReadOnlyList<Pending>? pending = null, Point? routeRock = null, Func<Point, int?>? toExit = null,
-        Func<Point, bool>? isRejectedStand = null, double? timeValueOverride = null, ShotRelease? lastShot = null)
+        Func<Point, bool>? isRejectedStand = null, double? timeValueOverride = null, ShotRelease? lastShot = null,
+        MiningValue? valuation = null, IReadOnlyDictionary<Point, double>? precomputedStones = null)
     {
         if (remaining <= 0 || (findExit && !routeRock.HasValue && !CanBlastForExit(mine)))
             return new([], 0);
@@ -374,27 +418,74 @@ internal static class Mining
         if (pending is not null && overlapSeconds < OverlapSetupSeconds)
             return new([], 0);
 
-        Dictionary<Point, double> stones = StoneValues(mine, farmer, config, findExit);
-        if (pending is not null)
-            foreach (Pending blast in pending)
-                blast.ReserveCoveredStones(stones);
-        if (stones.Count == 0 || (requireFloorThreshold && config.FloorMinimumNet > 0
-            && stones.Values.Sum() < config.FloorMinimumNet))
+        IReadOnlyDictionary<Point, double> stones;
+        if (precomputedStones is not null && !findExit)
+        {
+            if (pending is { Count: > 0 })
+            {
+                var mutable = new Dictionary<Point, double>(precomputedStones);
+                for (int i = 0; i < pending.Count; i++)
+                    pending[i].ReserveCoveredStones(mutable);
+                stones = mutable;
+            }
+            else
+            {
+                stones = precomputedStones;
+            }
+        }
+        else
+        {
+            Dictionary<Point, double> scanned = ScanStoneValues(mine, farmer, config, findExit, pickaxeOnly: false, valuation);
+            if (pending is not null)
+            {
+                for (int i = 0; i < pending.Count; i++)
+                    pending[i].ReserveCoveredStones(scanned);
+            }
+            stones = scanned;
+        }
+
+        if (stones.Count == 0 || (routeRock is Point requiredRock && !stones.ContainsKey(requiredRock)))
+            return new([], 0);
+
+        if (requireFloorThreshold && config.FloorMinimumNet > 0)
+        {
+            double totalStoneValue = 0;
+            foreach (double value in stones.Values)
+                totalStoneValue += value;
+            if (totalStoneValue < config.FloorMinimumNet)
+                return new([], 0);
+        }
+
+        var map = mine.Map.GetLayer("Back");
+        int mapWidth = map.LayerWidth;
+        int mapHeight = map.LayerHeight;
+        BlastGeometry.StoneGrid? stoneGrid = BlastGeometry.StoneGrid.TryBuild(stones, mapWidth, mapHeight);
+        if (stoneGrid is null)
             return new([], 0);
 
         var candidates = new List<ScoredBlast>();
-        var counts = new Dictionary<string, int>();
-        var map = mine.Map.GetLayer("Back");
-        HashSet<Vector2> occupied = mine.temporarySprites.Select(sprite => sprite.position).ToHashSet();
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         bool canPlace = CanPlaceBomb(mine, farmer);
         int actualHealth = pending is null ? farmer.health : OverlapHealth(farmer, pending);
         int availableHealth = pending is null ? planningHealth : actualHealth;
         double secondsPerTile = Navigation.SecondsPerTile(farmer);
         double maxOverlapWalk = (overlapSeconds - OverlapSetupSeconds) / secondsPerTile;
-        HashSet<Point>? pendingCenters = pending?.Select(blast => blast.Center).ToHashSet();
-        Rectangle[]? mummyObstacles = null;
-        foreach ((string id, int radius) in BlastTypes)
+        int maxWalkTiles = pending is null ? int.MaxValue : (int)Math.Floor(maxOverlapWalk);
+
+        bool[]? occupiedGrid = null;
+        bool builtOccupied = false;
+        bool[]? placeableMask = null;
+        List<Point>? placeableCenters = null;
+        bool[]? centerMark = null;
+        List<Point>? candidateCenters = null;
+        var coveredBuffer = new List<Point>(180);
+
+        Span<(Point Stand, int Distance)> validStands = stackalloc (Point, int)[PlacementOffsets.Length];
+        Span<Point> selectedApproaches = stackalloc Point[MaxApproachesPerBlast];
+
+        for (int b = 0; b < BlastTypes.Length; b++)
         {
+            var (id, radius) = BlastTypes[b];
             int damage = MaximumDamage(farmer, radius);
             bool canTakeDamage = DecisionRules.CanAcceptDamage(actualHealth, damage, config.MinimumBombHealth);
             bool canPlanDamage = CanPlanBlastDamage(actualHealth, availableHealth, damage, config.MinimumBombHealth);
@@ -402,15 +493,14 @@ internal static class Mining
             if (pending is not null && (!canTakeDamage || (id == ExplosiveAmmo && !config.OverlapExplosiveAmmo)))
                 continue;
 
-            StardewObject[] stacks = farmer.Items.GetById(id).OfType<StardewObject>().ToArray();
-            int stock = stacks.Sum(stack => stack.Stack);
+            int stock = CountStock(farmer, id, out StardewObject? firstStack);
             Slingshot? shotTool = null;
             if (id == ExplosiveAmmo)
             {
                 if ((findExit && !routeRock.HasValue) || !canPlanDamage)
                     continue;
 
-                shotTool = SelectShotTool(farmer, stacks.FirstOrDefault(), out int loadedRounds);
+                shotTool = SelectShotTool(farmer, firstStack, out int loadedRounds);
                 if (shotTool is null)
                     continue;
 
@@ -424,38 +514,61 @@ internal static class Mining
 
             counts.Add(id, stock);
             BlastPrice price = PriceOf(id, config);
-            Point[] offsets = BlastOffsets(radius);
-            var coveredByCenter = new Dictionary<Point, Point[]>();
-            for (int y = 0; y < map.LayerHeight; y++)
-            for (int x = 0; x < map.LayerWidth; x++)
-            {
-                Point center = new(x, y);
-                if (pending is not null)
-                {
-                    int dx = Math.Abs(x - routes.Origin.X);
-                    int dy = Math.Abs(y - routes.Origin.Y);
-                    bool withinReach = shotTool is null ? dx + dy <= maxOverlapWalk + 2
-                        : Math.Max(dx, dy) <= maxOverlapWalk + config.ExplosiveShotRangeTiles + 2;
-                    if (pendingCenters!.Contains(center) || !withinReach)
-                        continue;
-                }
-
-                Point[] covered = CoveredStones(center, radius, offsets, map.LayerHeight, stones);
-                if (HasEnoughYield(covered, stones, price, config, findExit, routeRock))
-                    coveredByCenter.Add(center, covered);
-            }
+            Point[] offsets = BlastGeometry.BlastOffsets(radius);
 
             if (shotTool is { } tool)
             {
-                if (coveredByCenter.Count == 0)
+                centerMark ??= new bool[mapWidth * mapHeight];
+                candidateCenters ??= new List<Point>(256);
+                if (routeRock is Point targetRock)
+                    BlastGeometry.CollectCentersCoveringTile(targetRock, radius, offsets, mapWidth, mapHeight,
+                        null, centerMark, candidateCenters);
+                else
+                    BlastGeometry.CollectCentersCoveringAnyStone(stones, radius, offsets, mapWidth, mapHeight,
+                        centerMark, candidateCenters);
+
+                if (candidateCenters.Count == 0)
                     continue;
 
-                Point[] centers = coveredByCenter.Keys
-                    .OrderByDescending(center => DecisionRules.BlastNet(coveredByCenter[center], stones, price.Cost))
-                    .ThenBy(center => DistanceSquared(center, routes.Origin)).ToArray();
-                var targetOrder = RankShotTargets(mine, centers);
+                var coveredByCenter = new Dictionary<Point, Point[]>();
+                var scoredCenters = new List<(Point Center, double Net)>();
+                double shotReachLimit = maxOverlapWalk + config.ExplosiveShotRangeTiles + 2;
+                for (int i = 0; i < candidateCenters.Count; i++)
+                {
+                    Point center = candidateCenters[i];
+                    if (pending is not null)
+                    {
+                        int dx = Math.Abs(center.X - routes.Origin.X);
+                        int dy = Math.Abs(center.Y - routes.Origin.Y);
+                        if (Math.Max(dx, dy) > shotReachLimit || IsPendingCenter(pending, center))
+                            continue;
+                    }
+
+                    if (stoneGrid.TryCollectCovered(center, radius, offsets, mapHeight, price.Cost, price.MinimumNet,
+                        config.FindExitBombMinimumStones, findExit, routeRock, coveredBuffer, out Point[] covered, out double net))
+                    {
+                        coveredByCenter.Add(center, covered);
+                        scoredCenters.Add((center, net));
+                    }
+                }
+
+                if (scoredCenters.Count == 0)
+                    continue;
+
+                Point origin = routes.Origin;
+                scoredCenters.Sort((first, second) =>
+                {
+                    int cmp = second.Net.CompareTo(first.Net);
+                    return cmp != 0 ? cmp : DistanceSquared(first.Center, origin).CompareTo(DistanceSquared(second.Center, origin));
+                });
+
+                var centers = new Point[scoredCenters.Count];
+                for (int i = 0; i < scoredCenters.Count; i++)
+                    centers[i] = scoredCenters[i].Center;
+
+                List<Point> targetOrder = ExplosiveShotPlanner.RankShotTargets(mine, centers);
                 var shots = new Dictionary<Point, Dictionary<Point, ScoredBlast>>();
-                foreach (var (stand, aim, impact, distance) in FindShotOptions(mine, farmer, tool, routes,
+                foreach (var (stand, aim, impact, distance) in ExplosiveShotPlanner.FindShotOptions(mine, farmer, tool, routes,
                     targetOrder, config.ExplosiveShotRangeTiles, pending is null ? int.MaxValue : (int)maxOverlapWalk, isRejectedStand))
                 {
                     if (!coveredByCenter.TryGetValue(impact.Center, out Point[]? covered))
@@ -470,46 +583,84 @@ internal static class Mining
                 }
 
                 foreach (var approaches in shots.Values)
-                    candidates.AddRange(SelectApproaches(approaches.Values, MaxApproachesPerBlast));
+                    AddSelectedApproaches(approaches.Values, MaxApproachesPerBlast, candidates);
             }
             else
             {
-                StardewObject bomb = stacks[0];
-                foreach ((Point center, Point[] covered) in coveredByCenter)
+                if (!builtOccupied)
                 {
-                    if (occupied.Contains(center.ToVector2() * TileSize)
-                        || !bomb.canBePlacedHere(mine, center.ToVector2()))
+                    occupiedGrid = BuildOccupiedGrid(mine, mapWidth, mapHeight);
+                    builtOccupied = true;
+                }
+
+                if (placeableCenters is null)
+                {
+                    placeableMask = new bool[mapWidth * mapHeight];
+                    placeableCenters = BuildPlaceableCenters(routes, mapWidth, mapHeight, pending, maxOverlapWalk,
+                        isRejectedStand, occupiedGrid, placeableMask);
+                }
+
+                List<Point> centersToCheck;
+                if (routeRock is Point targetRock)
+                {
+                    centerMark ??= new bool[mapWidth * mapHeight];
+                    candidateCenters ??= new List<Point>(64);
+                    BlastGeometry.CollectCentersCoveringTile(targetRock, radius, offsets, mapWidth, mapHeight,
+                        placeableMask, centerMark, candidateCenters);
+                    centersToCheck = candidateCenters;
+                }
+                else
+                {
+                    centersToCheck = placeableCenters;
+                }
+
+                StardewObject bomb = firstStack!;
+                int maxApproaches = findExit ? 1 : MaxApproachesPerBlast;
+                for (int i = 0; i < centersToCheck.Count; i++)
+                {
+                    Point center = centersToCheck[i];
+                    if (!stoneGrid.TryCollectCovered(center, radius, offsets, mapHeight, price.Cost, price.MinimumNet,
+                        config.FindExitBombMinimumStones, findExit, routeRock, coveredBuffer, out Point[] covered, out _))
                         continue;
 
-                    var approaches = new List<Point>();
+                    if (!bomb.canBePlacedHere(mine, center.ToVector2()))
+                        continue;
+
+                    int standCount = CollectSortedStands(routes, center, maxWalkTiles, isRejectedStand, validStands);
+                    int approachCount = 0;
                     ScoredBlast? needsHealing = null;
-                    var stands = PlacementOffsets.Select(offset => center + offset)
-                        .Where(stand => isRejectedStand?.Invoke(stand) != true)
-                        .Select(stand => (Stand: stand, Distance: routes.Distance(stand)))
-                        .Where(stand => stand.Distance.HasValue && (pending is null || stand.Distance.Value <= maxOverlapWalk))
-                        .OrderBy(stand => stand.Distance);
-                    foreach (var (stand, distance) in stands)
+                    for (int s = 0; s < standCount; s++)
                     {
-                        if (approaches.Any(tile => SameApproach(tile, stand)))
+                        var (stand, distance) = validStands[s];
+                        bool overlaps = false;
+                        for (int a = 0; a < approachCount; a++)
+                        {
+                            if (SameApproach(selectedApproaches[a], stand))
+                            {
+                                overlaps = true;
+                                break;
+                            }
+                        }
+                        if (overlaps)
                             continue;
 
-                        Point? retreat = preferNoRetreat ? null : FindRetreat(mine, farmer, stand, center, radius,
-                            mummyObstacles ??= Navigation.DownedMummyObstacles(mine, farmer).ToArray());
+                        Point? retreat = preferNoRetreat ? null : FindRetreat(routes, farmer, stand, center, radius);
                         if (!preferNoRetreat && retreat is null)
                         {
                             if (canPlanDamage)
                                 needsHealing ??= new ScoredBlast(new Candidate(stand, center, null, id), covered,
-                                    distance!.Value, price.Cost, price.MinimumNet, damage);
+                                    distance, price.Cost, price.MinimumNet, damage);
                             continue;
                         }
 
                         candidates.Add(new ScoredBlast(new Candidate(stand, center, retreat, id), covered,
-                            distance!.Value, price.Cost, price.MinimumNet, retreat is null ? damage : 0));
-                        approaches.Add(stand);
-                        if (approaches.Count >= (findExit ? 1 : MaxApproachesPerBlast))
+                            distance, price.Cost, price.MinimumNet, retreat is null ? damage : 0));
+                        selectedApproaches[approachCount++] = stand;
+                        if (approachCount >= maxApproaches)
                             break;
                     }
-                    if (approaches.Count == 0 && needsHealing is not null)
+
+                    if (approachCount == 0 && needsHealing is not null)
                         candidates.Add(needsHealing);
                 }
             }
@@ -517,18 +668,25 @@ internal static class Mining
 
         if (findExit)
         {
-            Candidate? exitBlast = candidates.OrderByDescending(candidate => routeRock.HasValue ? 0 : candidate.Stones.Length)
-                .ThenBy(candidate => candidate.Cost).ThenBy(candidate => candidate.Damage)
-                .ThenBy(candidate => candidate.Distance).FirstOrDefault()?.Action;
-            return new(exitBlast is null ? [] : [exitBlast with { RouteRock = routeRock }], 0);
+            ScoredBlast? bestExit = null;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                ScoredBlast candidate = candidates[i];
+                if (bestExit is null || IsBetterExitBlast(candidate, bestExit, routeRock.HasValue))
+                    bestExit = candidate;
+            }
+            return new(bestExit is null ? [] : [bestExit.Action with { RouteRock = routeRock }], 0);
         }
 
         double timeValue = timeValueOverride ?? TimeValuePerSecond(mine, farmer, config);
         bool hasTargets = config.ItemPolicy(mine).HasTargets;
         double magnetTiles = timeValue > 0 ? (double)farmer.GetAppliedMagneticRadius() / TileSize : 0;
-        var exitCorridors = new Dictionary<Point, Point[]>();
-        var stops = candidates.Select(stop =>
+        var exitCorridors = hasTargets && toExit is not null && timeValue > 0
+            ? new Dictionary<Point, Point[]>() : null;
+        var stops = new BlastPlanner.Stop<Point, Candidate>[candidates.Count];
+        for (int i = 0; i < candidates.Count; i++)
         {
+            ScoredBlast stop = candidates[i];
             Candidate action = stop.Action;
             Point end = action.Retreat ?? action.Stand;
             double duration = 0;
@@ -539,21 +697,137 @@ internal static class Mining
                 if (action.ShootingTool is null)
                     duration = Math.Max(0, BombFuseSeconds - overlapSeconds);
                 else if (pending is null)
-                    duration = ShotSeconds(action);
+                    duration = ExplosiveShotPlanner.ShotSeconds(action.ShotFlightUpdates);
                 if (stop.Damage > 0 && !DecisionRules.CanAcceptDamage(actualHealth, stop.Damage, config.MinimumBombHealth))
                     duration += 0.85; // A planned heal happens before the blast.
-                if (hasTargets && toExit is not null && !exitCorridors.ContainsKey(end))
-                    exitCorridors.Add(end, ExitCorridor(routes, toExit, end));
-                pickup = EstimatePickupSeconds(stop.Stones, stones, end, magnetTiles, secondsPerTile,
-                    exitCorridors.GetValueOrDefault(end));
+                Point[]? corridor = null;
+                if (exitCorridors is not null && !exitCorridors.TryGetValue(end, out corridor))
+                    exitCorridors.Add(end, corridor = ExitCorridor(routes, toExit!, end));
+                pickup = EstimatePickupSeconds(stop.Stones, stones, end, magnetTiles, secondsPerTile, corridor);
             }
-            return new BlastPlanner.Stop<Point, Candidate>(action, action.Stand, end, stop.Stones, action.ItemId,
+            stops[i] = new BlastPlanner.Stop<Point, Candidate>(action, action.Stand, end, stop.Stones, action.ItemId,
                 stop.Cost, stop.MinimumNet, stop.Damage, duration, pickup);
-        }).ToArray();
+        }
+
         int stopLimit = pending is not null ? 1 : hasTargets ? Math.Min(2, remaining) : remaining;
         return BlastPlanner.Search(stops, routes.Origin, stones, counts, routes.Distance, stopLimit,
             availableHealth, config.MinimumBombHealth, requireFloorThreshold ? config.FloorMinimumNet : null,
             secondsPerTile, timeValue, toExit);
+    }
+
+    private static bool IsBetterExitBlast(ScoredBlast candidate, ScoredBlast current, bool hasRouteRock)
+    {
+        if (!hasRouteRock && candidate.Stones.Length != current.Stones.Length)
+            return candidate.Stones.Length > current.Stones.Length;
+        if (candidate.Cost != current.Cost)
+            return candidate.Cost < current.Cost;
+        if (candidate.Damage != current.Damage)
+            return candidate.Damage < current.Damage;
+        return candidate.Distance < current.Distance;
+    }
+
+    private static bool[]? BuildOccupiedGrid(GameLocation mine, int mapWidth, int mapHeight)
+    {
+        var sprites = mine.temporarySprites;
+        bool[]? grid = null;
+        for (int i = 0; i < sprites.Count; i++)
+        {
+            Vector2 pos = sprites[i].position;
+            int px = (int)pos.X;
+            int py = (int)pos.Y;
+            if (pos.X == px && pos.Y == py && (px & 63) == 0 && (py & 63) == 0)
+            {
+                int tx = px >> 6;
+                int ty = py >> 6;
+                if ((uint)tx < (uint)mapWidth && (uint)ty < (uint)mapHeight)
+                {
+                    grid ??= new bool[mapWidth * mapHeight];
+                    grid[ty * mapWidth + tx] = true;
+                }
+            }
+        }
+
+        return grid;
+    }
+
+    private static List<Point> BuildPlaceableCenters(RouteMap routes, int mapWidth, int mapHeight,
+        IReadOnlyList<Pending>? pending, double maxOverlapWalk, Func<Point, bool>? isRejectedStand,
+        bool[]? occupiedGrid, bool[] placeableMask)
+    {
+        var result = new List<Point>(256);
+        foreach (Point stand in routes.Tiles)
+        {
+            if (isRejectedStand?.Invoke(stand) == true)
+                continue;
+            if (pending is not null && (!routes.TryGetNode(stand, out int dist, out _) || dist > maxOverlapWalk))
+                continue;
+
+            for (int o = 0; o < PlacementOffsets.Length; o++)
+            {
+                int cx = stand.X + PlacementOffsets[o].X;
+                int cy = stand.Y + PlacementOffsets[o].Y;
+                if ((uint)cx >= (uint)mapWidth || (uint)cy >= (uint)mapHeight)
+                    continue;
+
+                int idx = cy * mapWidth + cx;
+                if (placeableMask[idx] || (occupiedGrid is not null && occupiedGrid[idx]))
+                    continue;
+
+                Point center = new(cx, cy);
+                if (pending is not null && IsPendingCenter(pending, center))
+                    continue;
+
+                placeableMask[idx] = true;
+                result.Add(center);
+            }
+        }
+
+        return result;
+    }
+
+    private static int CollectSortedStands(RouteMap routes, Point center, int maxDistance,
+        Func<Point, bool>? isRejectedStand, Span<(Point Stand, int Distance)> buffer)
+    {
+        int count = 0;
+        for (int o = 0; o < PlacementOffsets.Length; o++)
+        {
+            Point stand = center + PlacementOffsets[o];
+            if (isRejectedStand?.Invoke(stand) == true
+                || !routes.TryGetNode(stand, out int distance, out _)
+                || distance > maxDistance)
+                continue;
+
+            int pos = count++;
+            while (pos > 0 && buffer[pos - 1].Distance > distance)
+            {
+                buffer[pos] = buffer[pos - 1];
+                pos--;
+            }
+            buffer[pos] = (stand, distance);
+        }
+
+        return count;
+    }
+
+    private static bool IsPendingCenter(IReadOnlyList<Pending> pending, Point center)
+    {
+        for (int i = 0; i < pending.Count; i++)
+        {
+            if (pending[i].Center == center)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasSpriteAtPixel(GameLocation mine, Vector2 pixel)
+    {
+        var sprites = mine.temporarySprites;
+        for (int i = 0; i < sprites.Count; i++)
+        {
+            if (sprites[i].position == pixel)
+                return true;
+        }
+        return false;
     }
 
     internal static double TimeValuePerSecond(GameLocation mine, Farmer farmer, ModConfig config) =>
@@ -563,21 +837,21 @@ internal static class Mining
                 Stairs.Has(farmer))
             : config.MiningTimeValuePerSecond;
 
-    private static double ShotSeconds(Candidate action) => 0.25
-        + ShotGeometry.FlightSeconds(action.ShotFlightUpdates, Game1.currentGameTime.ElapsedGameTime.TotalSeconds);
-
-    private static double EstimatePickupSeconds(Point[] covered, Dictionary<Point, double> values, Point end,
+    private static double EstimatePickupSeconds(Point[] covered, IReadOnlyDictionary<Point, double> values, Point end,
         double magnetTiles, double secondsPerTile, Point[]? exitCorridor)
     {
         double value = 0;
         double weightedDistance = 0;
-        foreach (Point stone in covered)
+        for (int i = 0; i < covered.Length; i++)
         {
+            Point stone = covered[i];
             double expectedDrop = values[stone];
             int distance = TileDistance(stone, end);
             if (exitCorridor is not null)
-                foreach (Point step in exitCorridor)
-                    distance = Math.Min(distance, TileDistance(stone, step));
+            {
+                for (int j = 0; j < exitCorridor.Length; j++)
+                    distance = Math.Min(distance, TileDistance(stone, exitCorridor[j]));
+            }
             value += expectedDrop;
             weightedDistance += expectedDrop * Math.Max(0, distance - magnetTiles);
         }
@@ -593,13 +867,16 @@ internal static class Mining
         const int previewTiles = 6;
         var steps = new List<Point>(previewTiles);
         Point tile = start;
-        while (steps.Count < previewTiles && toExit(tile) is > 0 and int distance)
+        while (steps.Count < previewTiles && toExit(tile) is > 0 and int distance && routes.TryGetEdges(tile, out byte edges))
         {
             Point next = tile;
             for (int direction = 0; direction < Navigation.Directions.Length; direction++)
             {
+                if (!RouteMap.HasEdge(edges, direction))
+                    continue;
+
                 Point neighbor = tile + Navigation.Directions[direction];
-                if (routes.HasStep(tile, direction) && toExit(neighbor) == distance - 1)
+                if (toExit(neighbor) == distance - 1)
                 {
                     next = neighbor;
                     break;
@@ -614,23 +891,40 @@ internal static class Mining
         return steps.ToArray();
     }
 
-    private static IEnumerable<ScoredBlast> SelectApproaches(IEnumerable<ScoredBlast> approaches, int maximum)
+    private static void AddSelectedApproaches(ICollection<ScoredBlast> approaches, int maximum, List<ScoredBlast> output)
     {
-        var selected = new List<Point>();
-        foreach (ScoredBlast approach in approaches.OrderBy(candidate => candidate.Distance))
+        int limit = Math.Min(maximum, MaxApproachesPerBlast);
+        if (limit <= 0)
+            return;
+
+        var ordered = new List<ScoredBlast>(approaches);
+        ordered.Sort(static (first, second) => first.Distance.CompareTo(second.Distance));
+        Span<Point> selected = stackalloc Point[MaxApproachesPerBlast];
+        int count = 0;
+        for (int i = 0; i < ordered.Count; i++)
         {
+            ScoredBlast approach = ordered[i];
             Point stand = approach.Action.Stand;
-            if (selected.Any(tile => SameApproach(tile, stand)))
+            bool overlaps = false;
+            for (int j = 0; j < count; j++)
+            {
+                if (SameApproach(selected[j], stand))
+                {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps)
                 continue;
 
-            yield return approach;
-            selected.Add(stand);
-            if (selected.Count >= maximum)
-                yield break;
+            output.Add(approach);
+            selected[count++] = stand;
+            if (count >= limit)
+                return;
         }
     }
 
-    private static bool SameApproach(Point first, Point second) =>
+    internal static bool SameApproach(Point first, Point second) =>
         Math.Abs(first.X - second.X) + Math.Abs(first.Y - second.Y) < 2;
 
     private static bool CanPlanBlastDamage(int currentHealth, int planningHealth, int damage, int reserve) =>
@@ -645,8 +939,9 @@ internal static class Mining
             return 0;
 
         double seconds = 0;
-        foreach (Pending blast in pending)
+        for (int i = 0; i < pending.Count; i++)
         {
+            Pending blast = pending[i];
             if (!config.OverlapExplosiveAmmo && !blast.IsPlacedBomb)
                 return 0;
             seconds = Math.Max(seconds, blast.OverlapSeconds);
@@ -654,33 +949,36 @@ internal static class Mining
         return seconds;
     }
 
-    internal static int OverlapHealth(Farmer farmer, IReadOnlyList<Pending> pending) =>
-        farmer.health - pending.Sum(blast => blast.HasDetonated || blast.RequiresRetreat ? 0 : blast.PotentialDamage(farmer));
+    internal static int OverlapHealth(Farmer farmer, IReadOnlyList<Pending> pending)
+    {
+        int totalDamage = 0;
+        for (int i = 0; i < pending.Count; i++)
+        {
+            Pending blast = pending[i];
+            if (!blast.HasDetonated && !blast.RequiresRetreat)
+                totalDamage += blast.PotentialDamage(farmer);
+        }
+        return farmer.health - totalDamage;
+    }
 
     internal static bool RequiresBlastClearance(Pending blast) => !blast.HasDetonated && blast.RequiresRetreat;
 
-    private static double ShotChargeRemaining(Slingshot? tool, ShotRelease? lastShot)
-    {
-        if (tool is null || lastShot is not ShotRelease release)
-            return 0;
-
-        GameTime clock = Game1.currentGameTime;
-        return Game1.options.useLegacySlingshotFiring
-            ? ShotGeometry.FlightSeconds(DecisionRules.LegacyShotUpdatesRemaining(release.Update, Game1.ticks),
-                clock.ElapsedGameTime.TotalSeconds)
-            : DecisionRules.ShotChargeRemaining(release.Time, clock.TotalGameTime.TotalSeconds, tool.GetRequiredChargeTime());
-    }
-
     private static bool FitsOverlapWindow(Farmer farmer, Candidate action, double overlapSeconds, ShotRelease? lastShot, int walkTiles) =>
         OverlapSetupSeconds + Math.Max(walkTiles * Navigation.SecondsPerTile(farmer),
-            ShotChargeRemaining(action.ShootingTool, lastShot)) <= overlapSeconds;
+            ExplosiveShotPlanner.ShotChargeRemaining(action.ShootingTool, lastShot)) <= overlapSeconds;
 
     internal static RouteMap KeepOutsideBlast(RouteMap routes, Farmer farmer, IReadOnlyList<Pending> pending)
     {
         Rectangle body = farmer.GetBoundingBox();
         body.Offset(Navigation.TileCenter(routes.Origin) - farmer.StandingPixel);
         body.Inflate(Navigation.CenterTolerance, Navigation.CenterTolerance);
-        Pending[] requiringClearance = pending.Where(RequiresBlastClearance).ToArray();
+        var clearanceList = new List<Pending>(pending.Count);
+        for (int i = 0; i < pending.Count; i++)
+        {
+            if (RequiresBlastClearance(pending[i]))
+                clearanceList.Add(pending[i]);
+        }
+        Pending[] requiringClearance = clearanceList.ToArray();
         return routes.FilterCrossings((from, to) =>
         {
             Rectangle start = body;
@@ -688,7 +986,12 @@ internal static class Mining
             Rectangle end = body;
             end.Offset((to - routes.Origin) * new Point(TileSize));
             Rectangle sweep = Rectangle.Union(start, end);
-            return requiringClearance.All(blast => !blast.IntersectsDamage(sweep));
+            for (int i = 0; i < requiringClearance.Length; i++)
+            {
+                if (requiringClearance[i].IntersectsDamage(sweep))
+                    return false;
+            }
+            return true;
         });
     }
 
@@ -698,17 +1001,24 @@ internal static class Mining
         Rectangle playerBox = farmer.GetBoundingBox();
         if (action.Retreat is not null
             || (action.ItemId == ExplosiveAmmo && !config.OverlapExplosiveAmmo)
-            || pending.Any(blast => blast.Center == action.Center || (RequiresBlastClearance(blast) && blast.IntersectsDamage(playerBox)))
             || !FitsOverlapWindow(farmer, action, OverlapWindow(config, pending), lastShot, walkTiles))
             return false;
 
-        int radius = BlastTypes.First(type => type.Id == action.ItemId).Radius;
+        for (int i = 0; i < pending.Count; i++)
+        {
+            Pending blast = pending[i];
+            if (blast.Center == action.Center || (RequiresBlastClearance(blast) && blast.IntersectsDamage(playerBox)))
+                return false;
+        }
+
+        int radius = BlastRadius(action.ItemId);
         return DecisionRules.CanAcceptDamage(OverlapHealth(farmer, pending), MaximumDamage(farmer, radius),
             config.MinimumBombHealth);
     }
 
     internal static BlastStart TryStart(ToolControls controls, GameLocation mine, Farmer farmer, Candidate candidate, ModConfig config,
-        Func<Point, int?> retreatDistance, bool findExit, IReadOnlyList<Pending> pending, ShotRelease? lastShot)
+        Func<Point, int?> retreatDistance, bool findExit, IReadOnlyList<Pending> pending, ShotRelease? lastShot,
+        MiningValue? valuation = null, RouteMap? retreatRoutes = null)
     {
         if (farmer.currentLocation != mine || farmer.TilePoint != candidate.Stand
             || !farmer.CanMove || farmer.UsingTool || farmer.isEating || Game1.eventUp)
@@ -716,7 +1026,7 @@ internal static class Mining
         if (pending.Count >= config.MaxPendingExplosions)
             return BlastStart.Rejected("The concurrent explosive limit has been reached.");
 
-        int radius = BlastTypes.First(type => type.Id == candidate.ItemId).Radius;
+        int radius = BlastRadius(candidate.ItemId);
         if (findExit && !candidate.RouteRock.HasValue && !CanBlastForExit(mine))
             return BlastStart.Rejected("Blasts can no longer open an exit on this floor.");
 
@@ -726,12 +1036,12 @@ internal static class Mining
         {
             if (candidate.ShootingTool is not { } tool || !IsShotTool(tool))
                 return BlastStart.Rejected("The planned slingshot is no longer available.");
-            if (ShotChargeRemaining(tool, lastShot) > 0)
+            if (ExplosiveShotPlanner.ShotChargeRemaining(tool, lastShot) > 0)
                 return new BlastStart(null, "", AwaitingShotCharge: true);
 
             Vector2 origin = tool.GetShootOrigin(farmer);
-            shotCursor = ShotAim(origin, candidate.ShotTarget);
-            if (FindImpact(mine, farmer, tool, origin, shotCursor, config.ExplosiveShotRangeTiles) is not { } impact
+            shotCursor = ExplosiveShotPlanner.ShotAim(origin, candidate.ShotTarget);
+            if (ExplosiveShotPlanner.FindImpact(mine, farmer, tool, origin, shotCursor, config.ExplosiveShotRangeTiles) is not { } impact
                 || !mine.isTileOnMap(impact.Center.ToVector2()))
                 return BlastStart.Rejected("The shot has no reliable first collision from the actual position.");
 
@@ -749,30 +1059,38 @@ internal static class Mining
         {
             double margin = candidate.ItemId == ExplosiveAmmo ? MummyShotTime(candidate) : MummyFuseMargin;
             if (!IsDownedMummyAvailable(mine, mummy) || mummy.reviveTimer.Value <= margin || WaitForMummyShot(candidate)
-                || !mummy.TakesDamageFromHitbox(BlastDamageArea(candidate.Center, radius)))
+                || !mummy.TakesDamageFromHitbox(BlastGeometry.BlastDamageArea(candidate.Center, radius)))
                 return BlastStart.Rejected("The downed mummy is no longer a valid blast target.");
         }
         else
         {
-            Dictionary<Point, double> stones = StoneValues(mine, farmer, config, findExit);
-            foreach (Pending blast in pending)
-                blast.ReserveCoveredStones(stones);
-            covered = CoveredStones(candidate.Center, radius, BlastOffsets(radius), mine.Map.GetLayer("Back").LayerHeight, stones);
+            Dictionary<Point, double> stones = ScanStoneValues(mine, farmer, config, findExit, pickaxeOnly: false, valuation);
+            for (int i = 0; i < pending.Count; i++)
+                pending[i].ReserveCoveredStones(stones);
+            covered = BlastGeometry.CoveredStones(candidate.Center, radius, BlastGeometry.BlastOffsets(radius),
+                mine.Map.GetLayer("Back").LayerHeight, stones);
             BlastPrice price = findExit || covered.Length == 0 ? default : PriceOf(candidate.ItemId, config);
             if (!HasEnoughYield(covered, stones, price, config, findExit, candidate.RouteRock))
                 return BlastStart.Rejected("The current blast area no longer meets the yield requirement.");
         }
 
-        if (candidate.Retreat is Point retreat)
+        Point? effectiveRetreat = candidate.Retreat;
+        if (effectiveRetreat is Point retreat)
         {
-            if (retreatDistance(retreat) is not int steps || steps > MaxRetreatSteps(farmer)
-                || FindRetreat(mine, farmer, candidate.Stand, candidate.Center, radius,
-                    Navigation.DownedMummyObstacles(mine, farmer).ToArray()) != retreat)
-                return BlastStart.Rejected("The planned retreat tile is no longer reachable before detonation.");
+            int maxSteps = MaxRetreatSteps(farmer);
+            if (!BlastGeometry.IsOutsideBlastDamage(farmer, retreat, candidate.Center, radius)
+                || retreatDistance(retreat) is not int steps || steps > maxSteps)
+            {
+                effectiveRetreat = retreatRoutes is not null
+                    ? FindRetreat(retreatRoutes, farmer, candidate.Stand, candidate.Center, radius)
+                    : FindRetreatFromDistances(farmer, candidate.Stand, candidate.Center, radius, maxSteps, retreatDistance);
+                if (effectiveRetreat is null)
+                    return BlastStart.Rejected("The planned retreat tile is no longer reachable before detonation.");
+            }
         }
 
         int damage = MaximumDamage(farmer, radius);
-        BlastStart? healthFailure = candidate.Retreat is null && !DecisionRules.CanAcceptDamage(farmer.health, damage, config.MinimumBombHealth)
+        BlastStart? healthFailure = effectiveRetreat is null && !DecisionRules.CanAcceptDamage(farmer.health, damage, config.MinimumBombHealth)
             ? BlastStart.InsufficientHealth(pending.Count == 0 ? damage : 0) : null;
         if (candidate.ItemId == ExplosiveAmmo)
             return TryFire(controls, mine, farmer, candidate, shotCursor, radius, covered, healthFailure, earliestFlightUpdates);
@@ -795,10 +1113,22 @@ internal static class Mining
             farmer.reduceActiveItemByOne();
         else
             farmer.Items.Reduce(bomb, 1);
-        TemporaryAnimatedSprite? fuse = mine.temporarySprites.LastOrDefault(sprite =>
-            sprite.bombRadius == radius && sprite.owner == farmer && sprite.position == pixel.ToVector2());
+
+        TemporaryAnimatedSprite? fuse = null;
+        Vector2 pixelVec = pixel.ToVector2();
+        var sprites = mine.temporarySprites;
+        for (int i = sprites.Count - 1; i >= 0; i--)
+        {
+            TemporaryAnimatedSprite sprite = sprites[i];
+            if (sprite.bombRadius == radius && sprite.owner == farmer && sprite.position == pixelVec)
+            {
+                fuse = sprite;
+                break;
+            }
+        }
+
         return BlastStart.Started(new Pending(mine, candidate.Center, radius, covered, fuse: fuse,
-            requireStoneBreak: candidate.DownedMummy is null, requiresRetreat: candidate.Retreat is not null));
+            requireStoneBreak: candidate.DownedMummy is null, requiresRetreat: effectiveRetreat is not null), effectiveRetreat);
     }
 
     private static BlastStart TryFire(ToolControls controls, GameLocation mine, Farmer farmer, Candidate candidate, Point cursor,
@@ -867,7 +1197,7 @@ internal static class Mining
         if (candidate.ItemId != ExplosiveAmmo)
             return candidate;
 
-        var looseAmmo = farmer.Items.GetById(ExplosiveAmmo).OfType<StardewObject>().FirstOrDefault(ammo => ammo.Stack > 0);
+        StardewObject? looseAmmo = FindBomb(farmer, ExplosiveAmmo);
         if (candidate.ShootingTool is { } tool && IsShotTool(tool)
             && (LoadedRounds(tool) > 0 || (looseAmmo is not null && tool.canThisBeAttached(looseAmmo)))
             && FindSlot(farmer, item => ReferenceEquals(item, tool)) is not null)
@@ -948,129 +1278,91 @@ internal static class Mining
         const int safeMoveTimeMs = 1600;
         double speed = farmer.hasBuff("19") ? 0
             : (farmer.speed + Math.Min(0, farmer.addedSpeed) + Math.Min(0, farmer.temporarySpeedBuff)) * 0.066;
-        return (int)Math.Clamp(speed * safeMoveTimeMs / TileSize, 0, 8);
+        return (int)Math.Clamp(speed * safeMoveTimeMs / TileSize, 0, MaxRetreatLimit);
     }
 
-    private static Point? FindRetreat(GameLocation mine, Farmer farmer, Point stand, Point center, int radius,
-        Rectangle[] mummyObstacles)
+    internal static Point? FindRetreat(RouteMap routes, Farmer farmer, Point stand, Point center, int radius)
     {
         int maxSteps = MaxRetreatSteps(farmer);
-        if (maxSteps < radius)
+        if (maxSteps < radius || !routes.TryGetEdges(stand, out byte startEdges))
             return null;
 
-        Rectangle damageArea = BlastDamageArea(center, radius);
-        Rectangle farmerBox = farmer.GetBoundingBox();
-        Point standing = farmer.StandingPixel;
-        var seen = new HashSet<Point> { stand };
-        var queue = new Queue<(Point Tile, int Steps)>();
-        queue.Enqueue((stand, 0));
-        while (queue.TryDequeue(out var entry))
+        Rectangle damageArea = BlastGeometry.BlastDamageArea(center, radius);
+        Rectangle baseBox = BlastGeometry.RetreatCollisionBaseBox(farmer);
+        if (!(routes.OriginNeedsDeparture && stand == routes.Origin)
+            && BlastGeometry.IsOutsideBlastDamage(baseBox, stand, damageArea))
+            return stand;
+
+        const int gridSpan = 2 * MaxRetreatLimit + 1;
+        const int maxNodes = 1 + 2 * MaxRetreatLimit * (MaxRetreatLimit + 1);
+        Span<bool> visited = stackalloc bool[gridSpan * gridSpan];
+        Span<RetreatNode> queue = stackalloc RetreatNode[maxNodes];
+        visited[MaxRetreatLimit * gridSpan + MaxRetreatLimit] = true;
+        int head = 0;
+        int tail = 0;
+        queue[tail++] = new RetreatNode(0, 0, 0, startEdges);
+
+        while (head < tail)
         {
-            Point pixel = Navigation.TileCenter(entry.Tile);
-            Rectangle atTile = farmerBox;
-            atTile.Offset(pixel - standing);
-            atTile.Inflate(8, 8);
-            if (!damageArea.Intersects(atTile))
-                return entry.Tile;
-
-            if (entry.Steps >= maxSteps)
-                continue;
-
-            foreach (Point direction in Navigation.Directions)
+            RetreatNode current = queue[head++];
+            int nextSteps = current.Steps + 1;
+            byte edges = current.Edges;
+            for (int dir = 0; dir < Navigation.Directions.Length; dir++)
             {
-                Point next = entry.Tile + direction;
-                if (seen.Contains(next) || !mine.isTileOnMap(next.ToVector2()) || !mine.hasTileAt(next.X, next.Y, "Back")
-                    || Collides(Navigation.TileCenter(next)) || Collides(pixel + direction * new Point(TileSize / 2)))
+                if (!RouteMap.HasEdge(edges, dir))
                     continue;
 
-                seen.Add(next);
-                queue.Enqueue((next, entry.Steps + 1));
+                Point offset = Navigation.Directions[dir];
+                int ndx = current.Dx + offset.X;
+                int ndy = current.Dy + offset.Y;
+                int visIndex = (ndy + MaxRetreatLimit) * gridSpan + (ndx + MaxRetreatLimit);
+                if (visited[visIndex])
+                    continue;
+
+                visited[visIndex] = true;
+                Point next = new(stand.X + ndx, stand.Y + ndy);
+                if (!routes.TryGetEdges(next, out byte nextEdges))
+                    continue;
+
+                if (!(routes.OriginNeedsDeparture && next == routes.Origin)
+                    && BlastGeometry.IsOutsideBlastDamage(baseBox, next, damageArea))
+                    return next;
+
+                if (nextSteps < maxSteps)
+                    queue[tail++] = new RetreatNode((sbyte)ndx, (sbyte)ndy, (byte)nextSteps, nextEdges);
             }
         }
 
         return null;
+    }
 
-        bool Collides(Point pixel)
+    private static Point? FindRetreatFromDistances(Farmer farmer, Point stand, Point center, int radius,
+        int maxSteps, Func<Point, int?> retreatDistance)
+    {
+        if (maxSteps < radius)
+            return null;
+
+        Rectangle damageArea = BlastGeometry.BlastDamageArea(center, radius);
+        Rectangle baseBox = BlastGeometry.RetreatCollisionBaseBox(farmer);
+        Point? best = null;
+        int bestSteps = maxSteps + 1;
+        for (int dy = -maxSteps; dy <= maxSteps; dy++)
         {
-            Rectangle box = farmerBox;
-            box.Offset(pixel - standing);
-            foreach (Rectangle mummy in mummyObstacles)
+            int maxDx = maxSteps - Math.Abs(dy);
+            for (int dx = -maxDx; dx <= maxDx; dx++)
             {
-                if (mummy.Intersects(box))
-                    return true;
+                Point tile = new(stand.X + dx, stand.Y + dy);
+                if (!BlastGeometry.IsOutsideBlastDamage(baseBox, tile, damageArea))
+                    continue;
+                if (retreatDistance(tile) is int steps && steps < bestSteps)
+                {
+                    best = tile;
+                    bestSteps = steps;
+                }
             }
-            return mine.isCollidingPosition(box, Game1.viewport, isFarmer: true, 0, glider: false,
-                farmer, pathfinding: true, skipCollisionEffects: true);
-        }
-    }
-
-    private static Rectangle BlastDamageArea(Point center, int radius) =>
-        new((center.X - radius) * TileSize, (center.Y - radius) * TileSize,
-            (2 * radius + 1) * TileSize, (2 * radius + 1) * TileSize);
-
-    private static IEnumerable<Point> RankShotTargets(GameLocation mine, IReadOnlyList<Point> byYield)
-    {
-        var buildings = mine.Map.GetLayer("Buildings");
-        bool IsSurface(Point tile) => buildings.Tiles[tile.X, tile.Y] is not null
-            || (mine.terrainFeatures.TryGetValue(tile.ToVector2(), out var feature) && !feature.isPassable());
-        Point Region(Point tile) => new(tile.X / ShotTargetRegionSize, tile.Y / ShotTargetRegionSize);
-        return byYield.Where(IsSurface).DistinctBy(Region).Take(MaxShotTargets / 3)
-            .Concat(byYield.DistinctBy(Region).Take(MaxShotTargets / 2))
-            .Concat(byYield).Distinct();
-    }
-
-    private static IEnumerable<(Point Stand, Point Aim, ShotImpact Impact, int Distance)> FindShotOptions(
-        GameLocation mine, Farmer farmer, Slingshot tool, RouteMap routes, IEnumerable<Point> targets,
-        int rangeTiles, int maxWalk, Func<Point, bool>? isRejectedStand = null)
-    {
-        var stands = routes.Tiles.Select(tile => (Tile: tile, Distance: routes.Distance(tile)!.Value))
-            .Where(stand => stand.Distance <= maxWalk && isRejectedStand?.Invoke(stand.Tile) != true)
-            .OrderBy(stand => stand.Distance)
-            .Select(stand => new ShotApproach(stand.Tile, stand.Tile == farmer.TilePoint ? tool.GetShootOrigin(farmer)
-                : tool.AdjustForHeight(Navigation.TileCenter(stand.Tile).ToVector2(), for_cursor: false), stand.Distance))
-            .ToArray();
-        var options = targets.Take(2 * MaxShotTargets)
-            .Select(tile => (Tile: tile, Stands: ShotApproaches(tile, stands, rangeTiles)))
-            .Where(option => option.Stands.Length > 0).Take(MaxShotTargets).ToArray();
-        var traced = new HashSet<(Point Stand, int X, int Y)>();
-        for (int approach = 0; approach < NearestShotApproaches + 8; approach++)
-        for (int sample = 0; sample < ShotGeometry.AimSamples; sample++)
-        foreach (var (tile, approaches) in options)
-        {
-            if (approach >= approaches.Length)
-                continue;
-
-            var (stand, origin, distance) = approaches[approach];
-            Point target = ShotTargetPixel(origin, tile, sample);
-            var (x, y) = ShotGeometry.Heading(target.X - (int)origin.X, target.Y - (int)origin.Y);
-            if ((x == 0 && y == 0) || !traced.Add((stand, x, y)))
-                continue;
-
-            if (FindImpact(mine, farmer, tool, origin, ShotAim(origin, target), rangeTiles) is { } impact)
-                yield return (stand, target, impact, distance);
-            if (traced.Count == MaxShotTraces)
-                yield break;
-        }
-    }
-
-    private static ShotApproach[] ShotApproaches(Point target, IReadOnlyList<ShotApproach> byWalkingDistance, int rangeTiles)
-    {
-        var near = new List<ShotApproach>();
-        var sectors = new ShotApproach?[8];
-        foreach (ShotApproach approach in byWalkingDistance)
-        {
-            Point delta = approach.Stand - target;
-            if (!ShotGeometry.CanReachTile(delta.X, delta.Y, rangeTiles))
-                continue;
-
-            if (near.Count < NearestShotApproaches && near.All(other => !SameApproach(other.Stand, approach.Stand)))
-                near.Add(approach);
-            int sector = ShotGeometry.ApproachSector(delta.X, delta.Y);
-            sectors[sector] ??= approach;
         }
 
-        return near.Take(1).Concat(sectors.OfType<ShotApproach>().OrderBy(option => option.Distance))
-            .Concat(near.Skip(1)).Distinct().ToArray();
+        return best;
     }
 
     private static int DistanceSquared(Point first, Point second)
@@ -1079,131 +1371,27 @@ internal static class Mining
         return delta.X * delta.X + delta.Y * delta.Y;
     }
 
-    private static Point ShotTargetPixel(Vector2 origin, Point tile, int sample)
+    internal static Dictionary<Point, double> ScanStoneValues(GameLocation mine, Farmer farmer, ModConfig config,
+        bool findExit = false, bool pickaxeOnly = false, MiningValue? valuation = null)
     {
-        var (x, y) = ShotGeometry.TargetPixel((int)origin.X, (int)origin.Y, tile.X, tile.Y, sample);
-        return new Point(x, y);
-    }
-
-    private static Point ShotAim(Vector2 origin, Point target)
-    {
-        var (x, y) = ShotGeometry.CursorForTarget(origin.X, origin.Y, target.X, target.Y, Game1.options.useLegacySlingshotFiring);
-        return new Point(x, y);
-    }
-
-    private static ShotImpact? FindImpact(GameLocation mine, Farmer farmer, Slingshot tool, Vector2 origin, Point aim, int rangeTiles)
-    {
-        Vector2 target = tool.AdjustForHeight(aim.ToVector2());
-        bool reverse = Game1.options.useLegacySlingshotFiring;
-        float multiplier = 1f + farmer.buffs.WeaponSpeedMultiplier;
-        if (multiplier <= 0)
-            return null;
-
-        int frameMs = Math.Max(1, Game1.currentGameTime.ElapsedGameTime.Milliseconds);
-        int graceUpdates = 100 / frameMs;
-        bool hasCharacters = mine.characters.Count > 0;
-        bool hasTerrain = mine.terrainFeatures.Any();
-        if (Trace(19f * multiplier) is not { } slower || Trace(20f * multiplier) is not { } faster
-            || slower.Center != faster.Center)
-            return null;
-
-        return slower with { FlightUpdates = Math.Max(slower.FlightUpdates, faster.FlightUpdates),
-            EarliestFlightUpdates = Math.Min(slower.FlightUpdates, faster.FlightUpdates) };
-
-        ShotImpact? Trace(float speed)
-        {
-            Vector2 velocity = Utility.getVelocityTowardPoint(origin, target, speed);
-            if (velocity == Vector2.Zero)
-                return null;
-            if (reverse)
-                velocity = -velocity;
-            Vector2 position = origin - new Vector2(TileSize / 2);
-            int updateLimit = ShotGeometry.FlightUpdateLimit(rangeTiles, speed);
-            for (int tick = 1; tick <= updateLimit; tick++)
-            {
-                position += velocity;
-                if (tick <= graceUpdates)
-                    continue;
-
-                Point pixel = position.ToPoint() + new Point(TileSize / 2);
-                Rectangle area = new(pixel.X - ProjectileBoxWidth / 2, pixel.Y - ProjectileBoxWidth / 2,
-                    ProjectileBoxWidth, ProjectileBoxWidth);
-                NPC? character = hasCharacters ? mine.doesPositionCollideWithCharacter(area) : null;
-                if (character?.IsInvisible == true)
-                    continue;
-
-                bool blocked = character is not null;
-                if (!blocked)
-                {
-                    blocked = (hasTerrain && Utility.getListOfTileLocationsForBordersOfNonTileRectangle(area)
-                        .Any(tile => mine.terrainFeatures.TryGetValue(tile, out var terrain) && !terrain.isPassable()))
-                        || !mine.isTileOnMap(position / TileSize)
-                        || mine.isCollidingPosition(area, Game1.viewport, isFarmer: false, 0, glider: true,
-                            farmer, pathfinding: false, projectile: true, skipCollisionEffects: true);
-                }
-
-                if (blocked)
-                    return new ShotImpact(TileAtPixel(pixel), tick);
-            }
-
-            return null;
-        }
-    }
-
-    private static Point[] BlastOffsets(int radius)
-    {
-        bool[,] outline = Game1.getCircleOutlineGrid(radius);
-        var offsets = new List<Point>();
-        // Use the native outline and the same filled columns as GameLocation.explode.
-        for (int x = 0; x <= 2 * radius; x++)
-        {
-            int outlineCount = 0;
-            for (int y = 0; y <= 2 * radius; y++)
-            {
-                bool onOutline = outline[x, y];
-                if (x == 0 || y == 0 || x == 2 * radius || y == 2 * radius)
-                    outlineCount = onOutline ? 1 : 0;
-                else if (onOutline)
-                    outlineCount += y <= radius ? 1 : -1;
-
-                if (outlineCount > 0 || (onOutline && x > 0 && x < 2 * radius && y > 0 && y < 2 * radius))
-                    offsets.Add(new Point(x, y));
-            }
-        }
-
-        return offsets.ToArray();
-    }
-
-    private static Point[] CoveredStones(Point center, int radius, Point[] offsets, int height, Dictionary<Point, double> values)
-    {
-        Point start = new(Math.Max(0, center.X - radius), Math.Max(0, center.Y - radius));
-        List<Point>? covered = null;
-        bool clipped = start.Y + 2 * radius >= height;
-        foreach (Point offset in offsets)
-        {
-            Point tile = new(start.X + offset.X, Math.Min(height - 1, start.Y + offset.Y));
-            if (values.ContainsKey(tile) && (!clipped || covered is null || !covered.Contains(tile)))
-                (covered ??= []).Add(tile);
-        }
-
-        return covered?.ToArray() ?? [];
-    }
-
-    private static Dictionary<Point, double> StoneValues(GameLocation mine, Farmer farmer, ModConfig config,
-        bool findExit, bool pickaxeOnly = false)
-    {
+        var values = new Dictionary<Point, double>();
         if (findExit)
-            return mine.Objects.Pairs.Where(pair => pair.Value.IsBreakableStone())
-                .ToDictionary(pair => pair.Key.ToPoint(), _ => 1d);
+        {
+            foreach (var pair in mine.Objects.Pairs)
+            {
+                if (pair.Value.IsBreakableStone())
+                    values.Add(pair.Key.ToPoint(), 1d);
+            }
+            return values;
+        }
 
         var estimate = EstimateStoneDrops(mine, farmer);
-        var values = new Dictionary<Point, double>();
         MiningItemPolicy policy = config.ItemPolicy(mine);
-        var valuation = new MiningValue(farmer, config, policy);
-        var geology = new Dictionary<string, double>();
+        valuation ??= new MiningValue(farmer, config, policy);
+        var geology = new Dictionary<string, double>(StringComparer.Ordinal);
         Func<string, double> priceOf = policy.HasTargets
-            ? id => valuation.HarvestScore("(O)" + id)
-            : id => valuation.Get("(O)" + id);
+            ? valuation.HarvestScoreObject
+            : valuation.GetObject;
         foreach (var pair in mine.Objects.Pairs)
         {
             StardewObject stone = pair.Value;
@@ -1225,11 +1413,17 @@ internal static class Mining
     {
         var estimate = EstimateStoneDrops(mine, farmer);
         var values = new List<(Point, double)>();
-        double Price(string id) => valuation.HarvestScore("(O)" + id);
-        foreach (Point tile in covered)
+        var geology = new Dictionary<string, double>(StringComparer.Ordinal);
+        Func<string, double> price = valuation.HarvestScoreObject;
+        for (int i = 0; i < covered.Count; i++)
         {
-            if (mine.Objects.TryGetValue(tile.ToVector2(), out var stone)
-                && estimate(stone.ItemId, Price) is > 0 and var value)
+            Point tile = covered[i];
+            if (!mine.Objects.TryGetValue(tile.ToVector2(), out var stone))
+                continue;
+
+            if (!geology.TryGetValue(stone.ItemId, out double value))
+                geology.Add(stone.ItemId, value = estimate(stone.ItemId, price));
+            if (value > 0)
                 values.Add((tile, value));
         }
         return values;
@@ -1258,12 +1452,10 @@ internal static class Mining
 
         int? festivalRating = Utility.GetDayOfPassiveFestival("DesertFestival") > 0
             ? farmer.team.calicoEggSkullCavernRating.Value : null;
-        return new SkullCavernDrops(shaft.mineLevel - MineShaft.bottomOfMineLevel, rolls.Luck, rolls.DailyLuck,
-            rolls.Mining, rolls.ExtraOre, rolls.Geologist, rolls.MiningMastery, rolls.Prospector, rolls.Excavator,
-            rolls.CoalBlessing, rolls.GeodeBlessing, festivalRating, qiBeans).ValueOf;
+        return new SkullCavernDrops(shaft.mineLevel - MineShaft.bottomOfMineLevel, rolls, festivalRating, qiBeans).ValueOf;
     }
 
-    private static bool IsPickaxeNode(string id, GameLocation mine) => id is "2" or "4" or "6" or "8" or "10" or "12" or "14" or "44"
+    internal static bool IsPickaxeNode(string id, GameLocation mine) => id is "2" or "4" or "6" or "8" or "10" or "12" or "14" or "44"
         or "46" or "95" or "290" or "850" or "751" or "849" or "764" or "765" or "VolcanoGoldNode"
         or "BasicCoalNode0" or "BasicCoalNode1" or "VolcanoCoalNode0" or "VolcanoCoalNode1"
         || VolcanoDrops.IsCinderShardNode(id)
@@ -1272,13 +1464,32 @@ internal static class Mining
     private static bool CanBlastForExit(GameLocation mine) =>
         mine is MineShaft shaft && shaft.shouldCreateLadderOnThisLevel() && !shaft.mustKillAllMonstersToAdvance();
 
-    private static bool HasEnoughYield(Point[] covered, Dictionary<Point, double> values, BlastPrice price,
-        ModConfig config, bool findExit, Point? routeRock) => routeRock is Point rock
-        ? covered.Contains(rock)
-        : covered.Length > 0 && (findExit ? covered.Length >= config.FindExitBombMinimumStones
+    private static bool HasEnoughYield(Point[] covered, IReadOnlyDictionary<Point, double> values, BlastPrice price,
+        ModConfig config, bool findExit, Point? routeRock)
+    {
+        if (routeRock is Point rock)
+        {
+            for (int i = 0; i < covered.Length; i++)
+            {
+                if (covered[i] == rock)
+                    return true;
+            }
+            return false;
+        }
+
+        return covered.Length > 0 && (findExit
+            ? covered.Length >= config.FindExitBombMinimumStones
             : DecisionRules.BlastNet(covered, values, price.Cost) >= price.MinimumNet);
+    }
 
     private static BlastPrice PriceOf(string id, ModConfig config) => new(config.BombCost(id), config.MinimumBlastNet(id));
 
-    private static Point TileAtPixel(Point pixel) => new(pixel.X / TileSize, pixel.Y / TileSize);
+    private static int BlastRadius(string id) => id switch
+    {
+        "(O)286" => 3,
+        "(O)287" => 5,
+        "(O)288" => 7,
+        ExplosiveAmmo => ExplosiveAmmoRadius,
+        _ => throw new ArgumentOutOfRangeException(nameof(id), id, "Unknown blast item id.")
+    };
 }

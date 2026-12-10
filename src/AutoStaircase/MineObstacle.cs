@@ -33,9 +33,7 @@ internal sealed record MineObstacle(object Source, Point Anchor, Tool? Tool)
     {
         bool ordinaryMine = MineExpedition.IsOrdinaryMine(mine);
         Pickaxe? pickaxe = farmer.Stamina > 2 ? ToolSwing.AvailablePickaxe(farmer) : null;
-        Axe? axe = ordinaryMine && farmer.Stamina > 2
-            ? farmer.Items.OfType<Axe>().Where(tool => !tool.InstantUse).MaxBy(tool => tool.UpgradeLevel + tool.additionalPower.Value)
-            : null;
+        Axe? axe = ordinaryMine && farmer.Stamina > 2 ? AvailableAxe(farmer) : null;
         var obstacles = new Dictionary<Point, MineObstacle>();
 
         foreach (var (position, item) in mine.Objects.Pairs)
@@ -78,8 +76,8 @@ internal sealed record MineObstacle(object Source, Point Anchor, Tool? Tool)
         {
             Tool? tool = clump.parentSheetIndex.Value switch
             {
-                600 when AxeLevel(axe) >= 1 => axe,
-                602 when AxeLevel(axe) >= 2 => axe,
+                600 when axe?.UpgradeLevel >= 1 => axe,
+                602 when axe?.UpgradeLevel >= 2 => axe,
                 672 when pickaxe?.UpgradeLevel >= 2 => pickaxe,
                 148 or 622 when pickaxe?.UpgradeLevel >= 3 => pickaxe,
                 752 or 754 or 756 or 758 => pickaxe,
@@ -105,5 +103,27 @@ internal sealed record MineObstacle(object Source, Point Anchor, Tool? Tool)
         _ => true
     };
 
-    private static int AxeLevel(Axe? axe) => axe is null ? -1 : axe.UpgradeLevel + axe.additionalPower.Value;
+    private static Axe? AvailableAxe(Farmer farmer)
+    {
+        Axe? best = null;
+        int bestUpgrade = int.MinValue;
+        int bestPower = int.MinValue;
+        var items = farmer.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is not Axe tool || tool.InstantUse)
+                continue;
+
+            int upgrade = tool.UpgradeLevel;
+            int power = tool.additionalPower.Value;
+            if (best is null || upgrade > bestUpgrade || (upgrade == bestUpgrade && power > bestPower))
+            {
+                best = tool;
+                bestUpgrade = upgrade;
+                bestPower = power;
+            }
+        }
+
+        return best;
+    }
 }
