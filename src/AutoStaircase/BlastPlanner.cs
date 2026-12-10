@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 
 namespace AutoStaircase;
 
@@ -15,12 +16,146 @@ internal static class BlastPlanner
     internal readonly record struct Plan<TAction>(IReadOnlyList<TAction> Actions, double Net);
 
     private readonly record struct Candidate<TTile, TAction>(Stop<TTile, TAction> Stop, int Position, int FromStart,
-        int ToExit, double Net, double ActionCost, double PickupCost);
+        int ToExit, double Net, double ActionCost, double PickupCost, StoneMask Mask);
 
     private sealed record Route(Route? Previous, int Last, int First, ulong Visited, int Health,
         double Net, int Walk, int FirstLeg, double TimeCost, double Score);
 
-    private readonly record struct Expansion<TTile>(Route Route, HashSet<TTile> Claimed);
+    private readonly record struct Expansion(Route Route, StoneMask Claimed);
+
+    private readonly struct StoneMask : IEquatable<StoneMask>
+    {
+        private readonly ulong lo;
+        private readonly ulong hi;
+        private readonly ulong[]? extra;
+
+        internal static StoneMask Empty => default;
+
+        internal StoneMask(ulong lo, ulong hi, ulong[]? extra)
+        {
+            this.lo = lo;
+            this.hi = hi;
+            this.extra = extra;
+        }
+
+        internal StoneMask Union(StoneMask other)
+        {
+            ulong newLo = lo | other.lo;
+            ulong newHi = hi | other.hi;
+            ulong[]? newExtra;
+            if (extra is null)
+                newExtra = other.extra;
+            else if (other.extra is null)
+                newExtra = extra;
+            else
+            {
+                int len = Math.Max(extra.Length, other.extra.Length);
+                newExtra = new ulong[len];
+                for (int i = 0; i < len; i++)
+                {
+                    ulong a = i < extra.Length ? extra[i] : 0;
+                    ulong b = i < other.extra.Length ? other.extra[i] : 0;
+                    newExtra[i] = a | b;
+                }
+            }
+            return new StoneMask(newLo, newHi, newExtra);
+        }
+
+        internal bool Overlaps(StoneMask other)
+        {
+            if (((lo & other.lo) | (hi & other.hi)) != 0)
+                return true;
+            if (extra is null || other.extra is null)
+                return false;
+            int len = Math.Min(extra.Length, other.extra.Length);
+            for (int i = 0; i < len; i++)
+            {
+                if ((extra[i] & other.extra[i]) != 0)
+                    return true;
+            }
+            return false;
+        }
+
+        internal double UnclaimedValue(StoneMask claimed, double[] valueById, out bool anyUnclaimed)
+        {
+            double total = 0;
+            bool found = false;
+
+            ulong bits = lo & ~claimed.lo;
+            if (bits != 0)
+            {
+                found = true;
+                do
+                {
+                    int bit = BitOperations.TrailingZeroCount(bits);
+                    total += valueById[bit];
+                    bits &= bits - 1;
+                } while (bits != 0);
+            }
+
+            bits = hi & ~claimed.hi;
+            if (bits != 0)
+            {
+                found = true;
+                do
+                {
+                    int bit = BitOperations.TrailingZeroCount(bits);
+                    total += valueById[64 + bit];
+                    bits &= bits - 1;
+                } while (bits != 0);
+            }
+
+            if (extra is not null)
+            {
+                ulong[]? claimedExtra = claimed.extra;
+                for (int w = 0; w < extra.Length; w++)
+                {
+                    ulong claimedWord = claimedExtra is not null && w < claimedExtra.Length ? claimedExtra[w] : 0;
+                    bits = extra[w] & ~claimedWord;
+                    if (bits != 0)
+                    {
+                        found = true;
+                        int baseIndex = (w + 2) << 6;
+                        do
+                        {
+                            int bit = BitOperations.TrailingZeroCount(bits);
+                            total += valueById[baseIndex + bit];
+                            bits &= bits - 1;
+                        } while (bits != 0);
+                    }
+                }
+            }
+
+            anyUnclaimed = found;
+            return total;
+        }
+
+        public bool Equals(StoneMask other)
+        {
+            if (lo != other.lo || hi != other.hi)
+                return false;
+            if (ReferenceEquals(extra, other.extra))
+                return true;
+            if (extra is null || other.extra is null || extra.Length != other.extra.Length)
+                return false;
+            return extra.AsSpan().SequenceEqual(other.extra);
+        }
+
+        public override bool Equals(object? obj) => obj is StoneMask other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            if (extra is null)
+                return HashCode.Combine(lo, hi);
+
+            var hc = new HashCode();
+            hc.Add(lo);
+            hc.Add(hi);
+            for (int i = 0; i < extra.Length; i++)
+                hc.Add(extra[i]);
+            return hc.ToHashCode();
+        }
+    }
 
     internal static Plan<TAction> Search<TTile, TAction>(
         IReadOnlyList<Stop<TTile, TAction>> candidates, TTile start, IReadOnlyDictionary<TTile, double> stoneValues,
@@ -39,6 +174,8 @@ internal static class BlastPlanner
             directToExit = 0;
         }
         var viable = new List<Candidate<TTile, TAction>>();
+        var stoneIds = new Dictionary<TTile, int>();
+        var stoneValueList = new List<double>();
         for (int i = 0; i < candidates.Count; i++)
         {
             Stop<TTile, TAction> stop = candidates[i];
@@ -52,12 +189,48 @@ internal static class BlastPlanner
                 continue;
 
             double net = DecisionRules.BlastNet(stop.Stones, stoneValues, stop.Cost);
-            if (net >= stop.MinimumNet)
-                viable.Add(new Candidate<TTile, TAction>(stop, i, fromStart, exitWalk, net,
-                    stop.ActionSeconds * timeValuePerSecond, stop.PickupSeconds * timeValuePerSecond));
+            if (net < stop.MinimumNet)
+                continue;
+
+            ulong lo = 0;
+            ulong hi = 0;
+            ulong[]? extra = null;
+            IReadOnlyList<TTile> stones = stop.Stones;
+            for (int j = 0; j < stones.Count; j++)
+            {
+                TTile tile = stones[j];
+                if (!stoneIds.TryGetValue(tile, out int id))
+                {
+                    id = stoneValueList.Count;
+                    stoneIds.Add(tile, id);
+                    stoneValueList.Add(stoneValues[tile]);
+                }
+
+                if (id < 64)
+                    lo |= 1UL << id;
+                else if (id < 128)
+                    hi |= 1UL << (id - 64);
+                else
+                {
+                    int word = (id - 128) >> 6;
+                    if (extra is null)
+                        extra = new ulong[word + 1];
+                    else if (word >= extra.Length)
+                        Array.Resize(ref extra, word + 1);
+                    extra[word] |= 1UL << (id & 63);
+                }
+            }
+
+            viable.Add(new Candidate<TTile, TAction>(stop, i, fromStart, exitWalk, net,
+                stop.ActionSeconds * timeValuePerSecond, stop.PickupSeconds * timeValuePerSecond,
+                new StoneMask(lo, hi, extra)));
         }
 
-        var shortlist = Shortlist(viable, stoneValues, walkCostPerTile, directToExit);
+        if (viable.Count == 0)
+            return new([], 0);
+
+        double[] valueById = stoneValueList.ToArray();
+        var shortlist = Shortlist(viable, valueById, walkCostPerTile, directToExit);
         var choices = new List<(Candidate<TTile, TAction> Candidate, int RetreatWalk, double TimeCost)>(shortlist.Count);
         foreach (var candidate in shortlist)
         {
@@ -68,12 +241,15 @@ internal static class BlastPlanner
                 choices.Add((candidate, walk, timeCost));
             }
         }
-        var frontier = new[] { new Expansion<TTile>(new Route(null, -1, -1, 0, health, 0, 0, 0, 0, 0), new HashSet<TTile>()) };
+        if (choices.Count == 0)
+            return new([], 0);
+
+        var frontier = new[] { new Expansion(new Route(null, -1, -1, 0, health, 0, 0, 0, 0, 0), StoneMask.Empty) };
         Route? best = null;
         int depthLimit = Math.Min(limit, MaximumStops);
         for (int depth = 0; depth < depthLimit && frontier.Length > 0; depth++)
         {
-            var next = new Dictionary<(ulong Visited, int Last), Expansion<TTile>>();
+            var next = new Dictionary<(ulong Visited, int Last), Expansion>();
             foreach (var state in frontier)
             {
                 Route route = state.Route;
@@ -86,9 +262,17 @@ internal static class BlastPlanner
                         || !CanAffordDamage(route.Health, stop.Damage))
                         continue;
 
-                    double net = DecisionRules.BlastNet(stop.Stones, stoneValues, stop.Cost, state.Claimed);
-                    if (net < stop.MinimumNet || (net == 0 && stop.Stones.All(state.Claimed.Contains)))
-                        continue;
+                    double net;
+                    if (depth == 0)
+                    {
+                        net = option.Candidate.Net;
+                    }
+                    else
+                    {
+                        net = option.Candidate.Mask.UnclaimedValue(state.Claimed, valueById, out bool anyUnclaimed) - stop.Cost;
+                        if (net < stop.MinimumNet || (net == 0 && !anyUnclaimed))
+                            continue;
+                    }
 
                     int? leg = route.Last < 0 ? option.Candidate.FromStart
                         : distance(choices[route.Last].Candidate.Stop.End, stop.Stand);
@@ -107,7 +291,7 @@ internal static class BlastPlanner
                         continue;
                     var expanded = new Route(route, i, route.Last < 0 ? i : route.First, visited,
                         route.Health - stop.Damage, totalNet, totalWalk, firstLeg, totalTimeCost, score);
-                    next[key] = new Expansion<TTile>(expanded, state.Claimed);
+                    next[key] = new Expansion(expanded, state.Claimed);
                     bool qualifies = score > 0 && (!minimumFloorNet.HasValue || score >= minimumFloorNet.Value);
                     if (qualifies && (best is null || Preferred(score, totalWalk, firstLeg, best)))
                         best = expanded;
@@ -118,12 +302,13 @@ internal static class BlastPlanner
                 break;
 
             // Materialize the new claimed rocks only for routes that will actually branch again.
-            frontier = NextFrontier(next.Values).Select(state =>
+            IReadOnlyList<Expansion> kept = NextFrontier(next.Values);
+            frontier = new Expansion[kept.Count];
+            for (int i = 0; i < kept.Count; i++)
             {
-                var claimed = new HashSet<TTile>(state.Claimed);
-                claimed.UnionWith(choices[state.Route.Last].Candidate.Stop.Stones);
-                return new Expansion<TTile>(state.Route, claimed);
-            }).ToArray();
+                Expansion state = kept[i];
+                frontier[i] = new Expansion(state.Route, state.Claimed.Union(choices[state.Route.Last].Candidate.Mask));
+            }
         }
 
         if (best is null)
@@ -158,7 +343,7 @@ internal static class BlastPlanner
             && (walk < current.Walk || (walk == current.Walk && firstLeg < current.FirstLeg)));
 
     private static IReadOnlyList<Candidate<TTile, TAction>> Shortlist<TTile, TAction>(
-        List<Candidate<TTile, TAction>> viable, IReadOnlyDictionary<TTile, double> values, double walkCostPerTile,
+        List<Candidate<TTile, TAction>> viable, double[] valueById, double walkCostPerTile,
         int directToExit)
         where TTile : notnull
     {
@@ -171,45 +356,67 @@ internal static class BlastPlanner
         var ranked = viable.OrderByDescending(c => Score(c, c.Net))
             .ThenBy(c => c.FromStart).ThenBy(c => c.Position).ToArray();
         var result = new List<Candidate<TTile, TAction>>(limit);
-        var comparer = new CoverageComparer<TTile>();
-        var represented = new HashSet<IReadOnlyList<TTile>>(comparer);
-        var representatives = ranked.DistinctBy(c => c.Stop.Stones, comparer).ToArray();
+        var represented = new HashSet<StoneMask>();
+        var representatives = ranked.DistinctBy(c => c.Mask).ToArray();
 
         // Retain less lucrative first blasts that leave a different set of rocks available.
-        var potential = representatives.Select(c => c.Net).ToArray();
-        for (int i = 0; i < Math.Min(8, representatives.Length); i++)
+        var potential = new double[representatives.Length];
+        for (int i = 0; i < representatives.Length; i++)
+            potential[i] = representatives[i].Net;
+
+        int greedyLimit = Math.Min(8, representatives.Length);
+        for (int i = 0; i < greedyLimit; i++)
         {
-            int best = 0;
-            for (int j = 1; j < representatives.Length; j++)
+            int best = -1;
+            double bestRank = double.NegativeInfinity;
+            for (int j = 0; j < representatives.Length; j++)
             {
-                if (Rank(j) > Rank(best))
+                if (double.IsNegativeInfinity(potential[j]))
+                    continue;
+
+                double rank = Rank(j);
+                if (best < 0 || rank > bestRank)
+                {
                     best = j;
+                    bestRank = rank;
+                }
             }
+
+            if (best < 0)
+                break;
 
             var selected = representatives[best];
             result.Add(selected);
-            represented.Add(selected.Stop.Stones);
+            represented.Add(selected.Mask);
             potential[best] = double.NegativeInfinity;
-            var claimed = new HashSet<TTile>(selected.Stop.Stones);
+            StoneMask claimed = selected.Mask;
             for (int j = 0; j < representatives.Length; j++)
             {
-                var option = representatives[j].Stop;
-                potential[j] = Math.Min(potential[j], DecisionRules.BlastNet(option.Stones, values, option.Cost, claimed));
+                if (double.IsNegativeInfinity(potential[j]))
+                    continue;
+
+                var option = representatives[j];
+                if (!option.Mask.Overlaps(claimed))
+                    continue;
+
+                double netAfter = option.Mask.UnclaimedValue(claimed, valueById, out _) - option.Stop.Cost;
+                if (netAfter < potential[j])
+                    potential[j] = netAfter;
             }
         }
 
         AddDistinct(ranked, 22);
 
         // Keep alternative approaches or consumables for coverage already represented in the list.
-        var alternatives = new HashSet<IReadOnlyList<TTile>>(comparer);
+        var alternatives = new HashSet<StoneMask>();
         foreach (var option in ranked)
         {
-            if (!represented.Contains(option.Stop.Stones) || alternatives.Contains(option.Stop.Stones)
-                || result.Any(kept => SameApproach(kept.Stop, option.Stop)))
+            if (!represented.Contains(option.Mask) || alternatives.Contains(option.Mask)
+                || result.Any(kept => SameApproach(kept, option)))
                 continue;
 
             result.Add(option);
-            alternatives.Add(option.Stop.Stones);
+            alternatives.Add(option.Mask);
             if (alternatives.Count == 6)
                 break;
         }
@@ -223,11 +430,12 @@ internal static class BlastPlanner
             DecisionRules.PickupNet(net, DecisionRules.ExtraDistance(candidate.FromStart, candidate.ToExit, directToExit),
                 walkCostPerTile, candidate.ActionCost + candidate.PickupCost);
 
-        void AddDistinct(IEnumerable<Candidate<TTile, TAction>> ordered, int count)
+        void AddDistinct(Candidate<TTile, TAction>[] ordered, int count)
         {
-            foreach (var option in ordered)
+            for (int i = 0; i < ordered.Length; i++)
             {
-                if (!represented.Add(option.Stop.Stones))
+                var option = ordered[i];
+                if (!represented.Add(option.Mask))
                     continue;
 
                 result.Add(option);
@@ -236,55 +444,40 @@ internal static class BlastPlanner
             }
         }
 
-        bool SameApproach(Stop<TTile, TAction> first, Stop<TTile, TAction> second) => first.ItemId == second.ItemId
-            && EqualityComparer<TTile>.Default.Equals(first.Stand, second.Stand)
-            && EqualityComparer<TTile>.Default.Equals(first.End, second.End)
-            && comparer.Equals(first.Stones, second.Stones);
+        static bool SameApproach(Candidate<TTile, TAction> first, Candidate<TTile, TAction> second) =>
+            first.Stop.ItemId == second.Stop.ItemId
+            && EqualityComparer<TTile>.Default.Equals(first.Stop.Stand, second.Stop.Stand)
+            && EqualityComparer<TTile>.Default.Equals(first.Stop.End, second.Stop.End)
+            && first.Mask.Equals(second.Mask);
     }
 
-    private static IEnumerable<Expansion<TTile>> NextFrontier<TTile>(IEnumerable<Expansion<TTile>> routes)
+    private static IReadOnlyList<Expansion> NextFrontier(IEnumerable<Expansion> routes)
     {
         var byScore = routes.OrderByDescending(state => state.Route.Score)
             .ThenBy(state => state.Route.Walk).ThenBy(state => state.Route.FirstLeg).ToArray();
         if (byScore.Length <= 36)
             return byScore;
 
-        var result = byScore.Take(24).ToList();
-        var included = result.Select(state => (state.Route.Visited, state.Route.Last)).ToHashSet();
-        Add(byScore.DistinctBy(state => state.Route.First), 12);
+        var result = new List<Expansion>(36);
+        var included = new HashSet<(ulong Visited, int Last)>(36);
+        for (int i = 0; i < 24; i++)
+        {
+            Expansion state = byScore[i];
+            result.Add(state);
+            included.Add((state.Route.Visited, state.Route.Last));
+        }
+
+        var seenFirst = new HashSet<int>();
+        int remaining = 12;
+        for (int i = 0; i < byScore.Length && remaining > 0; i++)
+        {
+            Expansion state = byScore[i];
+            if (!seenFirst.Add(state.Route.First) || !included.Add((state.Route.Visited, state.Route.Last)))
+                continue;
+
+            result.Add(state);
+            remaining--;
+        }
         return result;
-
-        void Add(IEnumerable<Expansion<TTile>> ordered, int count)
-        {
-            foreach (var state in ordered)
-            {
-                if (!included.Add((state.Route.Visited, state.Route.Last)))
-                    continue;
-
-                result.Add(state);
-                if (--count == 0)
-                    return;
-            }
-        }
-    }
-
-    private sealed class CoverageComparer<TTile> : IEqualityComparer<IReadOnlyList<TTile>> where TTile : notnull
-    {
-        public bool Equals(IReadOnlyList<TTile>? first, IReadOnlyList<TTile>? second) => ReferenceEquals(first, second)
-            || (first is not null && second is not null && first.Count == second.Count
-                && (first.SequenceEqual(second) || first.All(second.Contains)));
-
-        public int GetHashCode(IReadOnlyList<TTile> stones)
-        {
-            int sum = 0;
-            int xor = 0;
-            foreach (TTile tile in stones)
-            {
-                int hash = EqualityComparer<TTile>.Default.GetHashCode(tile);
-                sum = unchecked(sum + hash);
-                xor ^= hash;
-            }
-            return HashCode.Combine(stones.Count, sum, xor);
-        }
     }
 }

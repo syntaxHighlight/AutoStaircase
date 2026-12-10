@@ -7,7 +7,7 @@ internal static class GeodeValue
 {
     internal readonly record struct Drop(double Chance, double Value);
 
-    internal static bool Supports(string id) => id is "(O)535" or "(O)536" or "(O)537" or "(O)749";
+    internal static bool Supports(string id) => id is "(O)535" or "(O)536" or "(O)537" or "(O)749" or "(O)275" or "(O)791";
 
     internal static double Expected(string id, bool mixWithDefault, IEnumerable<Drop> drops,
         int deepestMineLevel, bool qiBeans, Func<string, double> price)

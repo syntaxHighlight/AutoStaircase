@@ -287,6 +287,103 @@ public sealed class BlastPlannerTests
         Assert.Equal(new[] { "second" }, Search(options, values, minimum: 95, distance: Distance));
     }
 
+    [Fact]
+    public void TracksMoreThan128StonesAccuratelyAcrossShortlistMaskOpsAndMultiStepSearch()
+    {
+        var values = new Dictionary<int, double>();
+        var options = new List<BlastPlanner.Stop<int, string>>();
+
+        // Register 152 stones (ids 0..151: lo, hi, and lower bits of extra[0]).
+        for (int i = 0; i < 38; i++)
+        {
+            var stones = new int[4];
+            for (int k = 0; k < 4; k++)
+            {
+                int stone = i * 4 + k + 1;
+                values[stone] = 1;
+                stones[k] = stone;
+            }
+            options.Add(Stop($"filler{i}", 100 + i, stones));
+        }
+
+        // Stones 153 & 154 -> ids 152 & 153 (extra[0] only, extra.Length == 1).
+        values[153] = 60;
+        values[154] = 80;
+        options.Add(Stop("first", 1, new[] { 153, 154 }, cost: 30, minimum: 80));
+        options.Add(Stop("firstSlow", 1, new[] { 153, 154 }, cost: 30, minimum: 80) with { ActionSeconds = 5 });
+
+        // Register stones 155..194 -> ids 154..193 (crosses 192 boundary into extra[1]).
+        for (int i = 0; i < 10; i++)
+        {
+            var stones = new int[4];
+            for (int k = 0; k < 4; k++)
+            {
+                int stone = 155 + i * 4 + k;
+                values[stone] = 1;
+                stones[k] = stone;
+            }
+            options.Add(Stop($"filler{38 + i}", 150 + i, stones));
+        }
+
+        // Stones 195..197 -> ids 194..196 (extra[1], extra.Length == 2).
+        values[195] = 60;
+        values[196] = 80;
+        values[197] = 80;
+        options.Add(Stop("second", 8, new[] { 195, 196 }, cost: 30, minimum: 80));
+        options.Add(Stop("greedy", 1, new[] { 153, 195 }, cost: 0, minimum: 80));
+        options.Add(Stop("third", 9, new[] { 153, 195, 197 }, cost: 40, minimum: 35));
+
+        var stock = new Dictionary<string, int> { ["bomb"] = 3 };
+        var plan = BlastPlanner.Search(options.ToArray(), 0, values, stock, (from, to) => Math.Abs(to - from),
+            3, 100, 35, 170, 1, 10);
+
+        Assert.Equal(new[] { "first", "second", "third" }, plan.Actions);
+        Assert.Equal(170, plan.Net);
+
+        var missedFloor = BlastPlanner.Search(options.ToArray(), 0, values, stock, (from, to) => Math.Abs(to - from),
+            3, 100, 35, 171, 1, 10);
+        Assert.Empty(missedFloor.Actions);
+        Assert.Equal(0, missedFloor.Net);
+    }
+
+    [Fact]
+    public void SkipsFullyCoveredZeroGainCandidatesInsteadOfAddingRedundantStops()
+    {
+        var simpleValues = new Dictionary<int, double> { [1] = 60, [2] = 60 };
+        var simpleOptions = new[]
+        {
+            Stop("cover", 1, new[] { 1, 2 }),
+            Stop("redundant", 1, new[] { 1 })
+        };
+
+        Assert.Equal(new[] { "cover" }, Search(simpleOptions, simpleValues, slots: 2, timeValuePerSecond: 0));
+
+        // 25 redundant stops covering the same rock {1} at tile 1 would produce 26*25 zero-gain depth-1
+        // pairs with score 90, saturating NextFrontier (top 24 + 12 seenFirst) and evicting ["cover", "step2"]
+        // (score 85) if not skipped via (net == 0 && !anyUnclaimed).
+        var values = new Dictionary<int, double>
+        {
+            [1] = 100, [2] = 85, [3] = 80
+        };
+        var options = new List<BlastPlanner.Stop<int, string>>
+        {
+            Stop("cover", 1, new[] { 1 })
+        };
+
+        for (int i = 0; i < 25; i++)
+            options.Add(Stop($"redundant{i}", 1, new[] { 1 }));
+
+        options.Add(Stop("step2", 10, new[] { 2 }));
+        options.Add(Stop("step3", 11, new[] { 3 }));
+
+        var stock = new Dictionary<string, int> { ["bomb"] = 3 };
+        var plan = BlastPlanner.Search(options.ToArray(), 0, values, stock, (from, to) => Math.Abs(to - from),
+            3, 100, 35, 155, 1, 10);
+
+        Assert.Equal(new[] { "cover", "step2", "step3" }, plan.Actions);
+        Assert.Equal(155, plan.Net);
+    }
+
     private static BlastPlanner.Stop<int, string> Stop(string action, int tile, int[] rocks, int cost = 0, int minimum = 0)
         => new(action, tile, tile, rocks, "bomb", cost, minimum, 0);
 

@@ -44,4 +44,26 @@ public sealed class GeodeValueTests
 
         Assert.Equal(120, GeodeValue.Expected("(O)535", false, drops, 100, true, id => id == "(O)890" ? 150 : 0), 8);
     }
+
+    [Theory]
+    [InlineData("(O)275", true)]
+    [InlineData("(O)791", true)]
+    [InlineData("(O)390", false)]
+    public void SupportsArtifactTroveAndGoldenCoconut(string id, bool expected)
+    {
+        Assert.Equal(expected, GeodeValue.Supports(id));
+    }
+
+    [Theory]
+    [InlineData("(O)275")]
+    [InlineData("(O)791")]
+    public void ArtifactTroveAndGoldenCoconutAreValuedByTheirContents(string id)
+    {
+        GeodeValue.Drop[] fullTable = { new(0.2, 500), new(0.5, 200), new(1.0, 50) };
+        Assert.Equal(200, GeodeValue.Expected(id, false, fullTable, 100, false, _ => 0), 8);
+
+        GeodeValue.Drop[] partialTable = { new(0.5, 200) };
+        Assert.Equal(112.43,
+            GeodeValue.Expected(id, false, partialTable, 100, false, itemId => itemId == "(O)386" ? 100 : 0), 8);
+    }
 }

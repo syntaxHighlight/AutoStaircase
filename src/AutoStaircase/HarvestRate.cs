@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace AutoStaircase;
@@ -17,15 +18,10 @@ internal sealed class HarvestRate
     internal void Observe(double collectedValue, double paidSeconds)
     {
         if (samples.Count == WindowSize)
-        {
-            var expired = samples.Dequeue();
-            value -= expired.Value;
-            seconds -= expired.Seconds;
-        }
+            samples.Dequeue();
 
-        samples.Enqueue((collectedValue, paidSeconds));
-        value += collectedValue;
-        seconds += paidSeconds;
+        samples.Enqueue((Math.Max(0, collectedValue), Math.Max(0, paidSeconds)));
+        RecalculateTotals();
     }
 
     internal void Reset()
@@ -35,12 +31,25 @@ internal sealed class HarvestRate
         seconds = 0;
     }
 
+    private void RecalculateTotals()
+    {
+        double totalValue = 0;
+        double totalSeconds = 0;
+        foreach (var sample in samples)
+        {
+            totalValue += sample.Value;
+            totalSeconds += sample.Seconds;
+        }
+        value = Math.Max(0, totalValue);
+        seconds = Math.Max(0, totalSeconds);
+    }
+
     internal static double CollectedValue(IReadOnlyDictionary<string, int> previous,
         IReadOnlyDictionary<string, int> current, IReadOnlyDictionary<string, double> prices)
     {
         double collected = 0;
         foreach (var (id, count) in current)
-            collected += System.Math.Max(0, count - previous.GetValueOrDefault(id)) * prices[id];
+            collected += Math.Max(0, count - previous.GetValueOrDefault(id)) * prices[id];
         return collected;
     }
 }

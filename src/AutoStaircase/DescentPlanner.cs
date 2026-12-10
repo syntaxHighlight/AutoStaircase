@@ -21,19 +21,31 @@ internal static class DescentPlanner
         var exits = knownExits ?? Stairs.GetExits(mine);
         int? shaftFallLevels = null;
         Action? best = null;
+        (long EquivalentWalkTiles, int NegativeExtraFloors, bool Place, bool Jump) bestRank = default;
         foreach (MineExit exit in exits)
         {
-            if (!Allows(exit) || !Stairs.IsWithinReach(farmer, exit.Tile)
-                || !Improves(place: false, shaft: exit.IsShaft, walkTiles: 0))
+            if (!Allows(exit) || !Stairs.IsWithinReach(farmer, exit.Tile))
+                continue;
+
+            var rank = Rank(place: false, shaft: exit.IsShaft, walkTiles: 0);
+            if (!IsBetter(rank))
                 continue;
 
             best = new Action(origin, exit.Tile, Place: false, Shaft: exit.IsShaft, WalkTiles: 0);
+            bestRank = rank;
         }
 
         bool canPlace = allowPlacement && avoidStanding is null;
-        if (canPlace && Improves(place: true, shaft: false, walkTiles: 0)
-            && FindPlacementBeside(mine, farmer, origin, hasRejectedPlacement, requirePlaceable: true) is Point nearby)
-            best = new Action(origin, nearby, Place: true, Shaft: false, WalkTiles: 0);
+        if (canPlace)
+        {
+            var placeHereRank = Rank(place: true, shaft: false, walkTiles: 0);
+            if (IsBetter(placeHereRank)
+                && FindPlacementBeside(mine, farmer, origin, hasRejectedPlacement, requirePlaceable: true) is Point nearby)
+            {
+                best = new Action(origin, nearby, Place: true, Shaft: false, WalkTiles: 0);
+                bestRank = placeHereRank;
+            }
+        }
 
         RouteMap? map = null;
         foreach (MineExit exit in exits)
@@ -44,22 +56,26 @@ internal static class DescentPlanner
             // An exit can be used from any neighbor, even diagonally, but route steps are orthogonal.
             Point delta = exit.Tile - origin;
             int lowerBound = Math.Max(0, Math.Abs(delta.X) - 1) + Math.Max(0, Math.Abs(delta.Y) - 1);
-            if (!Improves(place: false, shaft: exit.IsShaft, walkTiles: lowerBound))
+            if (!IsBetter(Rank(place: false, shaft: exit.IsShaft, walkTiles: lowerBound)))
                 continue;
 
             map ??= getMap();
             foreach (Point offset in Adjacent)
             {
                 Point stand = exit.Tile + offset;
-                if (stand == avoidStanding || map.Distance(stand) is not int walkTiles
-                    || !Improves(place: false, shaft: exit.IsShaft, walkTiles) || isRejectedWalk(map, stand))
+                if (stand == avoidStanding || map.Distance(stand) is not int walkTiles)
+                    continue;
+
+                var rank = Rank(place: false, shaft: exit.IsShaft, walkTiles);
+                if (!IsBetter(rank) || isRejectedWalk(map, stand))
                     continue;
 
                 best = new Action(stand, exit.Tile, Place: false, Shaft: exit.IsShaft, WalkTiles: walkTiles);
+                bestRank = rank;
             }
         }
 
-        if (!canPlace || !Improves(place: true, shaft: false, walkTiles: 0))
+        if (!canPlace || !IsBetter(Rank(place: true, shaft: false, walkTiles: 0)))
             return best;
 
         map ??= getMap();
@@ -67,7 +83,7 @@ internal static class DescentPlanner
         foreach (Point stand in map.Tiles)
         {
             int walkTiles = map.Distance(stand)!.Value;
-            if (!Improves(place: true, shaft: false, walkTiles))
+            if (!IsBetter(Rank(place: true, shaft: false, walkTiles)))
                 break;
 
             if (isRejectedWalk(map, stand) || (stand == origin
@@ -84,10 +100,11 @@ internal static class DescentPlanner
 
         int ShaftFallLevels() => shaftFallLevels ??= getUsableShaftFallLevels();
 
-        bool Improves(bool place, bool shaft, int walkTiles) => best is null
-            || DescentChoice.Rank(place, shaft ? ShaftFallLevels() : 0, walkTiles, config.StairDetourLimit, config.ShaftDetourPerFloor)
-                .CompareTo(DescentChoice.Rank(best.Place, best.Shaft ? ShaftFallLevels() : 0, best.WalkTiles,
-                    config.StairDetourLimit, config.ShaftDetourPerFloor)) < 0;
+        (long EquivalentWalkTiles, int NegativeExtraFloors, bool Place, bool Jump) Rank(bool place, bool shaft, int walkTiles) =>
+            DescentChoice.Rank(place, shaft ? ShaftFallLevels() : 0, walkTiles, config.StairDetourLimit, config.ShaftDetourPerFloor);
+
+        bool IsBetter((long EquivalentWalkTiles, int NegativeExtraFloors, bool Place, bool Jump) candidate) =>
+            best is null || candidate.CompareTo(bestRank) < 0;
     }
 
     internal static Point? FindPlacementBeside(MineShaft mine, Farmer farmer, Point stand,

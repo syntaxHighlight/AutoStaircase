@@ -6,26 +6,45 @@ namespace AutoStaircase;
 // here are from GameLocation.OnStoneDestroyed, GameLocation.breakStone and MineShaft.checkStoneForItems.
 internal readonly record struct SkullCavernDrops(
     int Floor,
-    int Luck = 0,
-    double DailyLuck = 0,
-    int Mining = 0,
-    int ExtraOre = 0,
-    bool Geologist = false,
-    bool MiningMastery = false,
-    bool Prospector = false,
-    bool Excavator = false,
-    bool CoalBlessing = false,
-    bool GeodeBlessing = false,
+    MineStoneRolls Rolls,
     int? FestivalRating = null,
     bool QiBeans = false)
 {
+    internal SkullCavernDrops(
+        int Floor,
+        int Luck = 0,
+        double DailyLuck = 0,
+        int Mining = 0,
+        int ExtraOre = 0,
+        bool Geologist = false,
+        bool MiningMastery = false,
+        bool Prospector = false,
+        bool Excavator = false,
+        bool CoalBlessing = false,
+        bool GeodeBlessing = false,
+        int? FestivalRating = null,
+        bool QiBeans = false)
+        : this(Floor, new MineStoneRolls(Luck, DailyLuck, Mining, ExtraOre, Geologist, MiningMastery,
+            Prospector, Excavator, CoalBlessing, GeodeBlessing), FestivalRating, QiBeans)
+    {
+    }
+
+    public int Luck { get => Rolls.Luck; init => Rolls = Rolls with { Luck = value }; }
+    public double DailyLuck { get => Rolls.DailyLuck; init => Rolls = Rolls with { DailyLuck = value }; }
+    public int Mining { get => Rolls.Mining; init => Rolls = Rolls with { Mining = value }; }
+    public int ExtraOre { get => Rolls.ExtraOre; init => Rolls = Rolls with { ExtraOre = value }; }
+    public bool Geologist { get => Rolls.Geologist; init => Rolls = Rolls with { Geologist = value }; }
+    public bool MiningMastery { get => Rolls.MiningMastery; init => Rolls = Rolls with { MiningMastery = value }; }
+    public bool Prospector { get => Rolls.Prospector; init => Rolls = Rolls with { Prospector = value }; }
+    public bool Excavator { get => Rolls.Excavator; init => Rolls = Rolls with { Excavator = value }; }
+    public bool CoalBlessing { get => Rolls.CoalBlessing; init => Rolls = Rolls with { CoalBlessing = value }; }
+    public bool GeodeBlessing { get => Rolls.GeodeBlessing; init => Rolls = Rolls with { GeodeBlessing = value }; }
+
     internal double ValueOf(string stoneId, Func<string, double> price)
     {
-        var rolls = new MineStoneRolls(Luck, DailyLuck, Mining, ExtraOre, Geologist, MiningMastery,
-            Prospector, Excavator, CoalBlessing, GeodeBlessing);
-        double stoneValue = rolls.NodeValue(stoneId, price) ?? (stoneId is "CalicoEggStone_0" or "CalicoEggStone_1" or "CalicoEggStone_2"
-            ? (rolls.OreQuantity - ExtraOre) * price("CalicoEgg")
-            : OrdinaryRockValue(stoneId, price, rolls));
+        double stoneValue = Rolls.NodeValue(stoneId, price) ?? (stoneId is "CalicoEggStone_0" or "CalicoEggStone_1" or "CalicoEggStone_2"
+            ? (Rolls.OreQuantity - Rolls.ExtraOre) * price("CalicoEgg")
+            : OrdinaryRockValue(stoneId, price));
 
         if (FestivalRating is not null)
             stoneValue += Math.Min(0.5, 0.01 + (Floor - 1) * 0.0005) * 2 * price("CalicoEgg");
@@ -34,7 +53,7 @@ internal readonly record struct SkullCavernDrops(
         return stoneValue;
     }
 
-    private double OrdinaryRockValue(string stoneId, Func<string, double> price, MineStoneRolls rolls)
+    private double OrdinaryRockValue(string stoneId, Func<string, double> price)
     {
         double iridiumChance = MineStoneRolls.Chance(0.01 + Floor / 2000d);
         double mixedOreValue = 0.75 * price("384") + 0.1875 * price("380") + 0.0625 * price("378");
@@ -45,7 +64,7 @@ internal readonly record struct SkullCavernDrops(
             oreValue = eggChance * price("CalicoEgg") + (1 - eggChance) * oreValue;
         }
 
-        return rolls.OrdinaryRockValue(stoneId, price, oreValue, "749", omniGeode: true);
+        return Rolls.OrdinaryRockValue(stoneId, price, oreValue, "749", omniGeode: true);
     }
 }
 
@@ -140,13 +159,60 @@ internal readonly record struct MineStoneRolls(int Luck, double DailyLuck, int M
             + (1 - oreChance) * 0.5 * price("390");
     }
 
+    private static readonly string[] FossilArtifactIds =
+        ["579", "580", "581", "582", "583", "584", "585", "586", "587", "588", "589"];
+
     private static double FossilValue(Func<string, double> price)
     {
         double artifactValue = 0;
-        for (int id = 579; id <= 589; id++)
-            artifactValue += price(id.ToString());
-        return 0.1 * price("823") + 0.9 * 0.015 * price("824") + 0.9 * 0.985 * 0.1 * artifactValue / 11;
+        foreach (string id in FossilArtifactIds)
+            artifactValue += price(id);
+        return 0.1 * price("823") + 0.9 * 0.015 * price("824") + 0.9 * 0.985 * 0.1 * artifactValue / FossilArtifactIds.Length;
     }
+
+    internal static string QualifyObjectId(string itemId) => itemId switch
+    {
+        "60" => "(O)60",
+        "62" => "(O)62",
+        "64" => "(O)64",
+        "66" => "(O)66",
+        "68" => "(O)68",
+        "70" => "(O)70",
+        "72" => "(O)72",
+        "74" => "(O)74",
+        "330" => "(O)330",
+        "378" => "(O)378",
+        "380" => "(O)380",
+        "382" => "(O)382",
+        "384" => "(O)384",
+        "386" => "(O)386",
+        "390" => "(O)390",
+        "535" => "(O)535",
+        "536" => "(O)536",
+        "537" => "(O)537",
+        "579" => "(O)579",
+        "580" => "(O)580",
+        "581" => "(O)581",
+        "582" => "(O)582",
+        "583" => "(O)583",
+        "584" => "(O)584",
+        "585" => "(O)585",
+        "586" => "(O)586",
+        "587" => "(O)587",
+        "588" => "(O)588",
+        "589" => "(O)589",
+        "719" => "(O)719",
+        "749" => "(O)749",
+        "823" => "(O)823",
+        "824" => "(O)824",
+        "827" => "(O)827",
+        "848" => "(O)848",
+        "881" => "(O)881",
+        "890" => "(O)890",
+        "909" => "(O)909",
+        "CalicoEgg" => "(O)CalicoEgg",
+        _ => itemId.StartsWith('(') ? itemId : "(O)" + itemId
+    };
 
     internal static double Chance(double value) => Math.Clamp(value, 0, 1);
 }

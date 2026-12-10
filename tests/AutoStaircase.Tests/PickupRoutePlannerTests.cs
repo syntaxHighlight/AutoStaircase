@@ -350,6 +350,139 @@ public sealed class PickupRoutePlannerTests
         Assert.True(planner.Best.Score >= 455);
     }
 
+    [Theory]
+    [InlineData(89f, 44f)]
+    [InlineData(92f, 42f)]
+    [InlineData(96f, 48f)]
+    [InlineData(98f, 44f)]
+    public void HandlesStandingPixelNearExitBoundaryWithSidewaysOffsetWithoutNaNOrReversal(float startX, float startY)
+    {
+        Cell exit = new(1, 0);
+        var graph = new Dictionary<Cell, Node> { [Start] = new(Right, 1), [exit] = new(0, 0) };
+        var standingPixel = new Vector2(startX, startY);
+        var prize = At(1, 152, 32, 100);
+        var plan = Search(new PickupRoutePlanner(tile => graph.TryGetValue(tile, out Node node) ? node : null,
+            Start, standingPixel, exit, [prize], 64, 16, 1, 0));
+
+        Assert.NotNull(plan);
+        Assert.Equal(new[] { new Step(exit, 0) }, plan.Steps);
+        Assert.Equal(new[] { 1 }, plan.CoveredIds);
+        Assert.True(double.IsFinite(plan.Score));
+        Assert.Equal(prize.Value, plan.Score);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RestoresDetourPruningAfterCollectingAllPriorityDropsWhileKeepingOnRouteOrdinaryDrops(bool required)
+    {
+        Cell up = new(0, -1);
+        Cell priorityCell = new(1, -1);
+        Cell mid = new(1, 0);
+        Cell branch = new(2, 0);
+        Cell detourCell = new(2, 1);
+        Cell exit = new(3, 0);
+        var graph = new Dictionary<Cell, Node>
+        {
+            [Start] = new(Up, 3),
+            [up] = new(Right | Down, 4),
+            [priorityCell] = new(Down | Left, 3),
+            [mid] = new(Up | Right, 2),
+            [branch] = new(Left | Right | Down, 1),
+            [detourCell] = new(Up, 2),
+            [exit] = new(Left, 0)
+        };
+
+        var drops = new[]
+        {
+            At(1, priorityCell.Center.X, priorityCell.Center.Y, 100) with { Special = !required, Required = required },
+            At(2, branch.Center.X, branch.Center.Y, 100),
+            At(3, detourCell.Center.X, detourCell.Center.Y, 5000)
+        };
+
+        var plan = Search(Planner(graph, drops, exit, radius: 32, speed: 16, timeValuePerTick: 1, ordinaryDetourCap: 0));
+
+        Assert.NotNull(plan);
+        Assert.Equal(new[] { 1, 2 }, plan.CoveredIds.OrderBy(id => id));
+        Assert.Equal(new[] { new Step(up, 0), new Step(priorityCell, 0), new Step(mid, 0), new Step(branch, 0) },
+            plan.Steps);
+    }
+
+    [Fact]
+    public void CachesExternalGetNodeCallbacksPerCellWithinASearch()
+    {
+        Cell east = new(1, 0);
+        Cell south = new(0, 1);
+        Cell exit = new(1, 1);
+        Cell deadEnd = new(2, 0);
+        Cell wall = new(1, -1);
+        var graph = new Dictionary<Cell, Node>
+        {
+            [Start] = new(Right | Down, 2),
+            [east] = new(Up | Right | Down | Left, 1),
+            [south] = new(Up | Right, 1),
+            [exit] = new(Up | Left, 0),
+            [deadEnd] = new(Left, null)
+        };
+
+        var callbackCounts = new Dictionary<Cell, int>();
+        Node? CountingGetNode(Cell tile)
+        {
+            callbackCounts[tile] = callbackCounts.GetValueOrDefault(tile) + 1;
+            return graph.TryGetValue(tile, out Node node) ? node : null;
+        }
+
+        var drops = new[]
+        {
+            At(1, east.Center.X, east.Center.Y, 50),
+            At(2, south.Center.X, south.Center.Y, 80),
+            At(3, exit.Center.X, exit.Center.Y, 100)
+        };
+
+        var plan = Search(new PickupRoutePlanner(CountingGetNode, Start, Start.Center, exit, drops, 20, 16, 1, 4));
+
+        Assert.NotNull(plan);
+        Assert.Equal(1, callbackCounts[Start]);
+        Assert.Equal(1, callbackCounts[exit]);
+        Assert.Equal(1, callbackCounts[wall]);
+        Assert.Equal(1, callbackCounts[deadEnd]);
+        Assert.All(callbackCounts, entry => Assert.Equal(1, entry.Value));
+    }
+
+    [Fact]
+    public void DistinguishesCollectedSubsetsInStateKeyBeyond64Drops()
+    {
+        Cell upper = new(1, 0);
+        Cell lower1 = new(0, 1);
+        Cell lower2 = new(0, 2);
+        Cell lower3 = new(1, 2);
+        Cell merge = new(1, 1);
+        Cell exit = new(2, 1);
+        var graph = new Dictionary<Cell, Node>
+        {
+            [Start] = new(Right | Down, 3),
+            [upper] = new(Down, 2),
+            [lower1] = new(Down, 4),
+            [lower2] = new(Right, 3),
+            [lower3] = new(Up, 2),
+            [merge] = new(Right, 1),
+            [exit] = new(Left, 0)
+        };
+
+        var drops = new List<Drop>(67);
+        for (int id = 1; id <= 64; id++)
+            drops.Add(At(id, 2000 + id * 10, 2000, 1));
+        drops.Add(At(65, upper.Center.X, upper.Center.Y, 10));
+        drops.Add(At(66, lower2.Center.X, lower2.Center.Y, 300));
+        drops.Add(At(67, exit.Center.X, exit.Center.Y, 100) with { Required = true });
+
+        var plan = Search(Planner(graph, drops, exit, radius: 20, speed: 16, timeValuePerTick: 1, ordinaryDetourCap: 4));
+
+        Assert.NotNull(plan);
+        Assert.Equal(new[] { 66, 67 }, plan.CoveredIds.OrderBy(id => id));
+        Assert.Equal(392, plan.Score);
+    }
+
     private static (Dictionary<Cell, Node> Graph, IReadOnlyList<Drop> Drops, Cell Exit) LongCorridors()
     {
         Cell merge = new(16, 0);

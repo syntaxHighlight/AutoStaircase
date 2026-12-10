@@ -31,7 +31,6 @@ internal sealed class PickupRoutePlanner
     private const int ExitSeedWaitSteps = 5;
     private const int ExitSeedMoves = 16;
     private const int ExitForkMoves = 24;
-    private const int WorkUnitsPerExpansion = 192;
     private static readonly Cell[] Directions = [new(0, -1), new(1, 0), new(0, 1), new(-1, 0)];
     private static readonly Comparer<BeamEntry> RouteOrder = Comparer<BeamEntry>.Create((a, b) =>
     {
@@ -45,139 +44,223 @@ internal sealed class PickupRoutePlanner
         return rank != 0 ? rank : a.Sequence.CompareTo(b.Sequence);
     });
 
-    private sealed record Pile(Chunk?[] Chunks, Vector2 Center, bool Moving, int Signature);
+    private sealed class Pile
+    {
+        internal readonly Chunk SingleChunk;
+        internal readonly Chunk?[]? Chunks;
+        internal readonly Vector2 Center;
+        internal readonly bool Moving;
+        internal readonly int Signature;
+
+        internal Pile(Chunk single, bool moving, int signature)
+        {
+            SingleChunk = single;
+            Chunks = null;
+            Center = single.Position;
+            Moving = moving;
+            Signature = signature;
+        }
+
+        internal Pile(Chunk?[] chunks, Vector2 center, bool moving, int signature)
+        {
+            Chunks = chunks;
+            Center = center;
+            Moving = moving;
+            Signature = signature;
+        }
+    }
 
     private sealed record Route(Route? Previous, Step Step, Vector2 Pixel, Node Node, Pile?[] Piles,
-        int Moves, int Waited, int Elapsed, double Value, int Covered, int Required, int PriorityDetour, int Signature)
+        int Moves, int Waited, int Elapsed, double Value, int Covered, int Required, int PriorityCovered,
+        int PriorityDetour, ulong CoveredMask, int Signature)
     {
-        internal StateKey Key => new(Step.Tile, Pixel, PriorityDetour, Signature);
+        internal StateKey Key => new(Step.Tile, Pixel, PriorityDetour, CoveredMask, Signature);
     }
 
     // Reaching one tile by another corridor can change both collected piles and their remaining motion.
-    private readonly record struct StateKey(Cell Tile, Vector2 Pixel, int PriorityDetour, int Signature);
+    private readonly record struct StateKey(Cell Tile, Vector2 Pixel, int PriorityDetour, ulong CoveredMask, int Signature);
     private readonly record struct BeamEntry(double Progress, double Rank, int Sequence, Route Route);
     private readonly record struct Projection(Route Route, double Potential, double RequiredProgress);
 
     private readonly Func<Cell, Node?> getNode;
+    private readonly Dictionary<Cell, Node?> nodeCache = [];
+    private readonly Cell start;
+    private readonly Vector2 standingPixel;
+    private readonly Cell? exit;
     private readonly float magnetRadius;
     private readonly float pixelsPerTick;
     private readonly double timeValuePerTick;
     private readonly int ordinaryDetourCap;
     private readonly int ticksPerTile;
-    private readonly IEnumerator<bool> search;
     private readonly List<Drop> activeDrops = [];
+    private IReadOnlyList<Drop>? initialDrops;
+    private Pile?[] initialPiles = [];
+    private IEnumerator<bool>? beam;
+    private IEnumerator<bool>? seed;
+    private int seedBatch;
+    private int seedBatchRemaining;
+    private int totalPriority;
     private int? directDistance;
     private int bestRequired;
     private int bestTotalUpdates;
     private int bestElapsed;
+    private bool initialized;
     private bool finished;
 
     internal PickupRoutePlanner(Func<Cell, Node?> getNode, Cell start, Vector2 standingPixel, Cell? exit,
         IReadOnlyList<Drop> drops, float magnetRadius, float pixelsPerTick, double timeValuePerTick, int ordinaryDetourCap)
     {
         this.getNode = getNode;
+        this.start = start;
+        this.standingPixel = standingPixel;
+        this.exit = exit;
+        initialDrops = drops;
         this.magnetRadius = magnetRadius;
         this.pixelsPerTick = Math.Max(0.25f, pixelsPerTick);
         this.timeValuePerTick = timeValuePerTick;
         this.ordinaryDetourCap = ordinaryDetourCap;
         ticksPerTile = WalkUpdates(TileSize);
-        search = Search(start, standingPixel, exit, drops).GetEnumerator();
     }
 
     internal Plan? Best { get; private set; }
 
     internal bool Advance(long deadlineTimestamp, int expansions)
     {
-        // Each yield charges a bounded unit of simulation/scanning. A candidate can span several calls.
-        long workUnits = (long)expansions * WorkUnitsPerExpansion;
-        while (!finished && expansions > 0 && workUnits-- > 0 && Stopwatch.GetTimestamp() < deadlineTimestamp)
+        while (!finished && expansions > 0 && Stopwatch.GetTimestamp() < deadlineTimestamp)
         {
-            if (!search.MoveNext())
+            if (!initialized)
             {
-                search.Dispose();
+                Initialize();
+                if (finished)
+                    return true;
+            }
+
+            if (seed is not null && seedBatchRemaining > 0)
+            {
+                if (seed.MoveNext())
+                {
+                    expansions--;
+                    seedBatchRemaining--;
+                    if (seedBatchRemaining == 0 && beam is null)
+                        seedBatchRemaining = seedBatch;
+                }
+                else
+                {
+                    seed.Dispose();
+                    seed = null;
+                    if (beam is null)
+                        finished = true;
+                }
+            }
+            else if (beam is not null)
+            {
+                if (beam.MoveNext())
+                {
+                    expansions--;
+                    if (seed is not null)
+                        seedBatchRemaining = seedBatch;
+                }
+                else
+                {
+                    beam.Dispose();
+                    beam = null;
+                    if (seed is not null)
+                        seedBatchRemaining = seedBatch;
+                    else
+                        finished = true;
+                }
+            }
+            else
+            {
                 finished = true;
             }
-            else if (search.Current)
-                expansions--;
         }
 
         return finished;
     }
 
-    private IEnumerable<bool> Search(Cell start, Vector2 standingPixel, Cell? exit, IReadOnlyList<Drop> drops)
+    private Node? GetNode(Cell cell)
     {
-        if (getNode(start) is not Node startNode)
-            yield break;
+        if (nodeCache.TryGetValue(cell, out Node? cached))
+            return cached;
+
+        Node? node = getNode(cell);
+        nodeCache.Add(cell, node);
+        return node;
+    }
+
+    private void Initialize()
+    {
+        initialized = true;
+        IReadOnlyList<Drop> drops = initialDrops!;
+        initialDrops = null;
+
+        if (GetNode(start) is not Node startNode)
+        {
+            finished = true;
+            return;
+        }
 
         directDistance = exit is null ? null : startNode.ExitDistance;
-        bool hasPriority = false;
         bool canBuildPull = false;
-        var startingPiles = new List<Pile?>();
-        var startingSignature = new HashCode();
-        foreach (Drop drop in drops)
+        var startingPiles = new List<Pile?>(drops.Count);
+        for (int d = 0; d < drops.Count; d++)
         {
-            yield return false;
+            Drop drop = drops[d];
             if (!drop.Ready || drop.Chunks.Count == 0)
                 continue;
 
-            var chunks = new Chunk?[drop.Chunks.Count];
-            Vector2 sum = default;
-            var signature = new HashCode();
-            bool moving = false;
-            for (int i = 0; i < chunks.Length; i++)
+            Pile pile;
+            if (drop.Chunks.Count == 1)
             {
-                if ((i & 7) == 0)
-                    yield return false;
-                Chunk chunk = drop.Chunks[i];
-                chunks[i] = chunk;
-                sum += chunk.Position;
-                moving |= chunk.Velocity != Vector2.Zero;
-                signature.Add(chunk);
+                Chunk chunk = drop.Chunks[0];
+                bool moving = chunk.Velocity != Vector2.Zero;
+                pile = new Pile(chunk, moving, ComputeSingleSignature(chunk));
+            }
+            else
+            {
+                var chunks = new Chunk?[drop.Chunks.Count];
+                Vector2 sum = default;
+                bool moving = false;
+                for (int i = 0; i < chunks.Length; i++)
+                {
+                    Chunk chunk = drop.Chunks[i];
+                    chunks[i] = chunk;
+                    sum += chunk.Position;
+                    moving |= chunk.Velocity != Vector2.Zero;
+                }
+
+                pile = new Pile(chunks, sum / chunks.Length, moving, ComputeMultiSignature(chunks));
             }
 
-            var pile = new Pile(chunks, sum / chunks.Length, moving, signature.ToHashCode());
             startingPiles.Add(pile);
-            startingSignature.Add(pile.Signature);
             activeDrops.Add(drop);
-            hasPriority |= drop.Required || drop.Special;
+            if (drop.Required || drop.Special)
+                totalPriority++;
             Vector2 delta = pile.Center - standingPixel;
             canBuildPull |= (drop.Essential || InBox(delta, magnetRadius)) && !InBox(delta, PickupRadius);
         }
 
         if (activeDrops.Count == 0)
-            yield break;
-
-        var initial = new Route(null, new Step(start, 0), standingPixel, startNode, startingPiles.ToArray(),
-            0, 0, 0, 0, 0, 0, 0, startingSignature.ToHashCode());
-
-        using IEnumerator<bool> beam = SearchBeam(initial, hasPriority).GetEnumerator();
-        using IEnumerator<bool> seed = (canBuildPull ? SearchExitSeed(initial) : SearchExitBranches(initial)).GetEnumerator();
-        bool beamActive = true;
-        bool seedActive = directDistance > 0;
-        int seedBatch = canBuildPull ? 2 : 4;
-        while (beamActive || seedActive)
         {
-            // Both searches yield within trajectory work and consume the same frame budget.
-            for (int attempt = 0; attempt < seedBatch && seedActive; attempt++)
-            {
-                while ((seedActive = seed.MoveNext()))
-                {
-                    yield return seed.Current;
-                    if (seed.Current)
-                        break;
-                }
-            }
+            finished = true;
+            return;
+        }
 
-            while (beamActive && (beamActive = beam.MoveNext()))
-            {
-                yield return beam.Current;
-                if (beam.Current)
-                    break;
-            }
+        initialPiles = startingPiles.ToArray();
+        var initial = new Route(null, new Step(start, 0), standingPixel, startNode, initialPiles,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+        beam = SearchBeam(initial).GetEnumerator();
+        if (directDistance > 0)
+        {
+            seed = (canBuildPull ? SearchExitSeed(initial) : SearchExitBranches(initial)).GetEnumerator();
+            seedBatch = canBuildPull ? 2 : 4;
+            seedBatchRemaining = seedBatch;
         }
     }
 
-    private IEnumerable<bool> SearchBeam(Route initial, bool hasPriority)
+    private IEnumerable<bool> SearchBeam(Route initial)
     {
         var seen = new Dictionary<StateKey, (int Elapsed, int Moves)> { [initial.Key] = (0, 0) };
         var frontier = new List<Route> { initial };
@@ -195,10 +278,9 @@ internal sealed class PickupRoutePlanner
                     if (wait && current.Waited >= MaxWaitUpdates || !wait && (current.Node.DirectionMask & (1 << direction)) == 0)
                         continue;
 
-                    yield return false;
                     Cell offset = wait ? default : Directions[direction];
                     Cell destination = new(from.X + offset.X, from.Y + offset.Y);
-                    if ((wait ? current.Node : getNode(destination)) is not Node node || directDistance.HasValue && !node.ExitDistance.HasValue)
+                    if ((wait ? current.Node : GetNode(destination)) is not Node node || directDistance.HasValue && !node.ExitDistance.HasValue)
                     {
                         yield return true;
                         continue;
@@ -206,21 +288,13 @@ internal sealed class PickupRoutePlanner
 
                     int moves = current.Moves + (wait ? 0 : 1);
                     int extraMoves = ExtraMoves(moves, node);
-                    if (!hasPriority && extraMoves > ordinaryDetourCap)
+                    if (current.PriorityCovered == totalPriority && extraMoves > Math.Max(ordinaryDetourCap, current.PriorityDetour))
                     {
                         yield return true;
                         continue;
                     }
 
-                    Projection projection = default;
-                    foreach (Projection? update in Project(current, new Step(destination, wait ? WaitStep : 0), node))
-                    {
-                        if (update is Projection result)
-                            projection = result;
-                        else
-                            yield return false;
-                    }
-
+                    Projection projection = Project(current, new Step(destination, wait ? WaitStep : 0), node);
                     Route route = projection.Route;
                     StateKey key = route.Key;
                     if (route.Covered < activeDrops.Count && (!seen.TryGetValue(key, out var earlier) || earlier.Elapsed > route.Elapsed || earlier.Moves > moves))
@@ -263,16 +337,9 @@ internal sealed class PickupRoutePlanner
         for (int waitStep = 0; waitStep < ExitSeedWaitSteps; waitStep++)
         {
             Route latest = prefixes[^1];
-            Route settled = latest;
-            foreach (Projection? update in Project(latest, new Step(initial.Step.Tile, WaitStep), initial.Node))
-            {
-                if (update is Projection result)
-                    settled = result.Route;
-                else
-                    yield return false;
-            }
+            Route settled = Project(latest, new Step(initial.Step.Tile, WaitStep), initial.Node).Route;
             yield return true;
-            if (settled.Signature == latest.Signature || settled.Covered == activeDrops.Count)
+            if (ReferenceEquals(settled.Piles, latest.Piles) || settled.Covered == activeDrops.Count)
                 break;
 
             prefixes.Add(settled);
@@ -289,10 +356,9 @@ internal sealed class PickupRoutePlanner
                 if ((node.DirectionMask & (1 << direction)) == 0)
                     continue;
 
-                yield return false;
                 Cell offset = Directions[direction];
                 Cell candidate = new(tile.X + offset.X, tile.Y + offset.Y);
-                Node? candidateNode = getNode(candidate);
+                Node? candidateNode = GetNode(candidate);
                 yield return true;
                 if (candidateNode is Node valid && valid.ExitDistance == node.ExitDistance - 1)
                 {
@@ -308,14 +374,9 @@ internal sealed class PickupRoutePlanner
             node = nextNode;
             for (int i = prefixes.Count - 1; i >= 0; i--)
             {
-                foreach (Projection? update in Project(prefixes[i], new Step(tile, 0), node))
-                {
-                    if (update is Projection result)
-                        prefixes[i] = result.Route;
-                    else
-                        yield return false;
-                }
-                if (prefixes[i].Covered == activeDrops.Count)
+                Route advanced = Project(prefixes[i], new Step(tile, 0), node).Route;
+                prefixes[i] = advanced;
+                if (advanced.Covered == activeDrops.Count)
                     prefixes.RemoveAt(i);
                 yield return true;
             }
@@ -347,23 +408,15 @@ internal sealed class PickupRoutePlanner
                     if (route.Previous?.Step.Tile == tile)
                         continue;
 
-                    yield return false;
-                    if (getNode(tile) is not Node node || node.ExitDistance != remaining - 1)
+                    if (GetNode(tile) is not Node node || node.ExitDistance != remaining - 1)
                     {
                         yield return true;
                         continue;
                     }
 
-                    foreach (Projection? update in Project(route, new Step(tile, 0), node))
-                    {
-                        if (update is Projection result)
-                        {
-                            if (result.Route.Covered < activeDrops.Count)
-                                next.Add(result.Route);
-                        }
-                        else
-                            yield return false;
-                    }
+                    Route advanced = Project(route, new Step(tile, 0), node).Route;
+                    if (advanced.Covered < activeDrops.Count)
+                        next.Add(advanced);
                     yield return true;
                     if (move > 0)
                         break;
@@ -377,7 +430,7 @@ internal sealed class PickupRoutePlanner
         }
     }
 
-    private IEnumerable<Projection?> Project(Route current, Step step, Node node)
+    private Projection Project(Route current, Step step, Node node)
     {
         bool wait = step.WaitUpdates > 0;
         Cell from = current.Step.Tile;
@@ -390,40 +443,64 @@ internal sealed class PickupRoutePlanner
         double value = current.Value;
         int required = current.Required;
         int covered = current.Covered;
+        int priorityCovered = current.PriorityCovered;
         int priorityDetour = current.PriorityDetour;
+        ulong coveredMask = current.CoveredMask;
         double potential = 0;
         double requiredDistance = double.PositiveInfinity;
-        var piles = new Pile?[activeDrops.Count];
+        Pile?[]? piles = null;
         var signature = new HashCode();
-        for (int i = 0; i < piles.Length; i++)
+        bool hasSignature = false;
+        Pile?[] currentPiles = current.Piles;
+        for (int i = 0; i < currentPiles.Length; i++)
         {
-            yield return null;
             Drop drop = activeDrops[i];
-            if (current.Piles[i] is not Pile before)
+            if (currentPiles[i] is not Pile before)
             {
-                signature.Add(0);
+                if (i >= 64)
+                {
+                    signature.Add(-(i + 1));
+                    hasSignature = true;
+                }
                 continue;
             }
 
             Pile? after = before;
             if (before.Moving || drop.Essential || motion.Contains(before.Center, magnetRadius))
+                after = Pull(before, motion, drop.Essential, current.Moves == 0 && wait);
+
+            if (!ReferenceEquals(after, before))
             {
-                Pile? result = null;
-                foreach (bool _ in Pull(before, motion, drop.Essential, current.Moves == 0 && wait, pile => result = pile))
-                    yield return null;
-                after = result;
+                piles ??= (Pile?[])currentPiles.Clone();
+                piles[i] = after;
             }
 
-            piles[i] = after;
-            signature.Add(after?.Signature ?? 0);
             if (after is null)
             {
                 covered++;
                 value += drop.Value;
-                required += drop.Required ? 1 : 0;
+                if (i < 64)
+                    coveredMask |= 1UL << i;
+                else
+                {
+                    signature.Add(-(i + 1));
+                    hasSignature = true;
+                }
+                if (drop.Required)
+                    required++;
                 if (drop.Required || drop.Special)
-                    priorityDetour = extraMoves;
+                {
+                    priorityCovered++;
+                    priorityDetour = Math.Max(priorityDetour, extraMoves);
+                }
                 continue;
+            }
+
+            if (!ReferenceEquals(after, initialPiles[i]) && after.Signature != initialPiles[i]!.Signature)
+            {
+                signature.Add(i);
+                signature.Add(after.Signature);
+                hasSignature = true;
             }
 
             Vector2 delta = Vector2.Abs(after.Center - end);
@@ -433,9 +510,11 @@ internal sealed class PickupRoutePlanner
                 requiredDistance = Math.Min(requiredDistance, distance);
         }
 
-        var route = new Route(current, step, end, node, piles, moves, current.Waited + step.WaitUpdates,
-            current.Elapsed + motion.Updates, value, covered, required, priorityDetour,
-            signature.ToHashCode());
+        Pile?[] nextPiles = piles ?? currentPiles;
+        int routeSignature = hasSignature ? signature.ToHashCode() : 0;
+        var route = new Route(current, step, end, node, nextPiles, moves, current.Waited + step.WaitUpdates,
+            current.Elapsed + motion.Updates, value, covered, required, priorityCovered, priorityDetour,
+            coveredMask, routeSignature);
         // A priority pile can justify its own detour. An ordinary pickup may add value
         // along that detour, but cannot use it to justify more walking.
         if (covered > current.Covered && extraMoves <= Math.Max(ordinaryDetourCap, priorityDetour))
@@ -463,11 +542,9 @@ internal sealed class PickupRoutePlanner
 
                 var ids = new HashSet<int>();
                 var firstLegIds = new HashSet<int>();
-                for (int i = 0; i < piles.Length; i++)
+                for (int i = 0; i < nextPiles.Length; i++)
                 {
-                    if ((i & 7) == 0)
-                        yield return null;
-                    if (piles[i] is null)
+                    if (nextPiles[i] is null)
                         ids.Add(activeDrops[i].Id);
                     if (firstLeg.Piles[i] is null)
                         firstLegIds.Add(activeDrops[i].Id);
@@ -481,7 +558,7 @@ internal sealed class PickupRoutePlanner
         }
 
         double requiredProgress = double.IsFinite(requiredDistance) ? 1 / (1 + requiredDistance / TileSize) : 0;
-        yield return new Projection(route, potential, requiredProgress);
+        return new Projection(route, potential, requiredProgress);
     }
 
     private int ExtraMoves(int moves, Node node) =>
@@ -507,38 +584,76 @@ internal sealed class PickupRoutePlanner
         return totalUpdates < bestTotalUpdates || totalUpdates == bestTotalUpdates && route.Elapsed < bestElapsed;
     }
 
-    private IEnumerable<bool> Pull(Pile pile, Trajectory motion, bool essential, bool knownPosition, Action<Pile?> finish)
+    private Pile? Pull(Pile pile, Trajectory motion, bool essential, bool knownPosition)
     {
-        Chunk?[]? chunks = null;
-        Vector2 center = pile.Center;
-        bool moving = pile.Moving;
         float allowance = knownPosition ? 0 : CenterTolerance;
         float attractionRadius = Math.Max(0, magnetRadius - allowance);
         float pickupRadius = PickupRadius - allowance;
-        var signature = new HashCode();
-        for (int tick = 1; tick <= motion.Updates; tick++)
+        int updates = motion.Updates;
+
+        if (pile.Chunks is null)
         {
-            if ((tick & 7) == 0)
-                yield return false;
+            Vector2 position = pile.SingleChunk.Position;
+            Vector2 velocity = pile.SingleChunk.Velocity;
+            bool moving = pile.Moving;
+            bool modified = false;
+            for (int tick = 1; tick <= updates; tick++)
+            {
+                Vector2 player = motion.At(tick);
+                bool attached = essential || InBox(position - player, attractionRadius);
+                if (!attached && !moving)
+                    continue;
+
+                modified = true;
+                if (attached)
+                {
+                    Vector2 delta = player - position;
+                    velocity.X = Accelerate(velocity.X, delta.X);
+                    velocity.Y = Accelerate(velocity.Y, delta.Y);
+                }
+
+                position += velocity;
+                if (attached && InBox(position - player, pickupRadius))
+                    return null;
+
+                // Without a pull the original chunk can hit its resting line. Approximate a short coast
+                // to rest, retaining the motion already gained before the player left its radius.
+                if (!attached)
+                {
+                    velocity *= 0.5f;
+                    if (InBox(velocity, 0.25f))
+                        velocity = default;
+                }
+
+                moving = velocity != Vector2.Zero;
+            }
+
+            if (!modified)
+                return pile;
+
+            var updated = new Chunk(position, velocity);
+            return new Pile(updated, moving, ComputeSingleSignature(updated));
+        }
+
+        Chunk?[]? chunks = null;
+        Vector2 center = pile.Center;
+        bool multiMoving = pile.Moving;
+        int activeCount = 0;
+        for (int tick = 1; tick <= updates; tick++)
+        {
             Vector2 player = motion.At(tick);
             bool attached = essential || InBox(center - player, attractionRadius);
-            if (!attached && !moving)
+            if (!attached && !multiMoving)
                 continue;
 
-            signature = new HashCode();
-            moving = false;
+            multiMoving = false;
             Vector2 sum = default;
             int count = 0;
             chunks ??= (Chunk?[])pile.Chunks.Clone();
             for (int i = 0; i < chunks.Length; i++)
             {
-                if ((i & 7) == 0)
-                    yield return false;
                 if (chunks[i] is not Chunk chunk)
-                {
-                    signature.Add(0);
                     continue;
-                }
 
                 Vector2 velocity = chunk.Velocity;
                 if (attached)
@@ -552,12 +667,9 @@ internal sealed class PickupRoutePlanner
                 if (attached && InBox(position - player, pickupRadius))
                 {
                     chunks[i] = null;
-                    signature.Add(0);
                     continue;
                 }
 
-                // Without a pull the original chunk can hit its resting line. Approximate a short coast
-                // to rest, retaining the motion already gained before the player left its radius.
                 if (!attached)
                 {
                     velocity *= 0.5f;
@@ -565,24 +677,62 @@ internal sealed class PickupRoutePlanner
                         velocity = default;
                 }
 
-                var updated = new Chunk(position, velocity);
-                chunks[i] = updated;
-                signature.Add(updated);
+                chunks[i] = new Chunk(position, velocity);
                 sum += position;
-                moving |= velocity != Vector2.Zero;
+                multiMoving |= velocity != Vector2.Zero;
                 count++;
             }
 
             if (count == 0)
-            {
-                finish(null);
-                yield break;
-            }
+                return null;
 
+            activeCount = count;
             center = sum / count;
         }
 
-        finish(chunks is null ? pile : new Pile(chunks, center, moving, signature.ToHashCode()));
+        if (chunks is null)
+            return pile;
+
+        if (activeCount == 1)
+        {
+            for (int i = 0; i < chunks.Length; i++)
+            {
+                if (chunks[i] is Chunk sole)
+                    return new Pile(sole, multiMoving, ComputeSingleSignature(sole));
+            }
+        }
+
+        return new Pile(chunks, center, multiMoving, ComputeMultiSignature(chunks));
+    }
+
+    private static int ComputeSingleSignature(Chunk chunk)
+    {
+        int qx = (int)MathF.Floor(chunk.Position.X * 0.5f);
+        int qy = (int)MathF.Floor(chunk.Position.Y * 0.5f);
+        int qvx = (int)MathF.Round(chunk.Velocity.X * 2f);
+        int qvy = (int)MathF.Round(chunk.Velocity.Y * 2f);
+        return HashCode.Combine(1, qx, qy, qvx, qvy);
+    }
+
+    private static int ComputeMultiSignature(Chunk?[] chunks)
+    {
+        var hc = new HashCode();
+        hc.Add(chunks.Length);
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            if (chunks[i] is Chunk chunk)
+            {
+                hc.Add((int)MathF.Floor(chunk.Position.X * 0.5f));
+                hc.Add((int)MathF.Floor(chunk.Position.Y * 0.5f));
+                hc.Add((int)MathF.Round(chunk.Velocity.X * 2f));
+                hc.Add((int)MathF.Round(chunk.Velocity.Y * 2f));
+            }
+            else
+            {
+                hc.Add(0);
+            }
+        }
+        return hc.ToHashCode();
     }
 
     private int WalkUpdates(float pixels) => (int)MathF.Ceiling(pixels / pixelsPerTick);
@@ -614,23 +764,34 @@ internal sealed class PickupRoutePlanner
             float along = Vector2.Dot(delta, axis);
             Vector2 sideways = delta - along * axis;
             if (sideways == Vector2.Zero)
-                return new Trajectory(start, end, end, end, (int)MathF.Ceiling(along / speed), 0, 0);
+            {
+                float distance = MathF.Abs(along);
+                int outward = distance > 0 ? (int)MathF.Ceiling(distance / speed) : 0;
+                return new Trajectory(start, end, end, end, outward, 0, 0);
+            }
 
             // Navigation departs through the legal edge before aligning across the next tile.
-            Vector2 beforeAlign = start + axis * (along - CenterTolerance);
+            float outwardDistance = Math.Max(0f, along - CenterTolerance);
+            Vector2 beforeAlign = start + axis * outwardDistance;
             Vector2 afterAlign = beforeAlign + sideways;
-            return new Trajectory(start, beforeAlign, afterAlign, end, (int)MathF.Ceiling((along - CenterTolerance) / speed),
-                (int)MathF.Ceiling(sideways.Length() / speed), (int)MathF.Ceiling(CenterTolerance / speed));
+            float finishDistance = MathF.Abs(along - outwardDistance);
+            int outwardUpdates = outwardDistance > 0 ? (int)MathF.Ceiling(outwardDistance / speed) : 0;
+            int alignUpdates = (int)MathF.Ceiling(sideways.Length() / speed);
+            int finishUpdates = finishDistance > 0 ? (int)MathF.Ceiling(finishDistance / speed) : 0;
+            return new Trajectory(start, beforeAlign, afterAlign, end, outwardUpdates, alignUpdates, finishUpdates);
         }
 
         internal Vector2 At(int update)
         {
-            if (update <= Outward)
+            if (Outward > 0 && update <= Outward)
                 return Vector2.Lerp(Start, BeforeAlign, (float)update / Outward);
             update -= Outward;
-            if (update <= Align)
+            if (Align > 0 && update <= Align)
                 return Vector2.Lerp(BeforeAlign, AfterAlign, (float)update / Align);
-            return Vector2.Lerp(AfterAlign, End, (float)(update - Align) / Finish);
+            update -= Align;
+            if (Finish > 0)
+                return Vector2.Lerp(AfterAlign, End, (float)update / Finish);
+            return End;
         }
 
         internal bool Contains(Vector2 center, float radius)
