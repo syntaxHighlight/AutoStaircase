@@ -256,6 +256,11 @@ internal sealed class Survival(ToolControls controls)
             projectileSidestep = null;
         }
 
+        if (focus is { } target && FloorCombat.NeedsSeparation(player, target) && projectileRouteTile is Point retreat
+            && retreat != player.TilePoint && (projectiles is null || !projectiles.Hits(Navigation.TileCenter(retreat) - player.StandingPixel))
+            && tryProjectileStep(retreat))
+            return (SurvivalStatus.Evading, null);
+
         var combat = TryDefend(location, player, nextRouteTile, config,
             allowWeaponSpecials && !player.onBridge.Value, focus);
         if (combat.Status != SurvivalStatus.Ready)

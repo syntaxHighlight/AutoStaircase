@@ -138,38 +138,6 @@ internal sealed partial class DescentRun
         ReplanFloor();
     }
 
-    private bool PlanLavaLurkHunt(VolcanoDungeon volcano, Farmer farmer, ModConfig config)
-    {
-        if (!ItemPolicy(config).IsHarvestTarget(DragonToothId))
-            return false;
-
-        RouteMap map = SafeRoutes(volcano, farmer);
-        (LavaLurk Monster, FloorCombat.LavaLurkApproach Approach)? best = null;
-        var bestCost = (Waiting: true, Distance: int.MaxValue);
-        foreach (LavaLurk lurk in volcano.characters.OfType<LavaLurk>())
-        {
-            if (lurk.Health <= 0 || attemptedFloorMonsters.Contains(lurk)
-                || FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk, map, config) is not { } approach
-                || (approach.Attack ?? approach.Shore) is not Point tile || map.Distance(tile) is not int distance)
-                continue;
-
-            var cost = (approach.Attack is null, distance);
-            if (cost.CompareTo(bestCost) < 0)
-            {
-                best = (lurk, approach);
-                bestCost = cost;
-            }
-        }
-
-        if (best is not { } target)
-            return false;
-
-        BeginFloorFight(target.Monster, usesExitAttempt: false, farmer.StandingPixel);
-        ChangePhase(Phase.FightFloorMonster);
-        ApproachLavaLurk(volcano, farmer, floorCombat!, map, target.Approach);
-        return true;
-    }
-
     private bool PlanCinderShardHarvest(VolcanoDungeon volcano, Farmer farmer, ModConfig config)
     {
         if (!ItemPolicy(config).IsHarvestTarget(VolcanoDrops.CinderShardId)
@@ -225,10 +193,11 @@ internal sealed partial class DescentRun
     private void RefreshLavaLurkApproach(VolcanoDungeon volcano, Farmer farmer, ModConfig config, FloorCombat fight, LavaLurk lurk)
     {
         RouteMap map = SafeRoutes(volcano, farmer);
-        if (fight.HasApproach && fight.TargetTile == lurk.TilePoint && map.Distance(stand).HasValue)
+        if (fight.HasApproach && !fight.TargetChanged && map.Distance(stand).HasValue
+            && FloorCombat.CanStandClear(farmer, stand, lurk))
             return;
 
-        fight.TargetTile = lurk.TilePoint;
+        fight.ObserveTargetPosition();
         ApproachLavaLurk(volcano, farmer, fight, map, FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk, map, config));
     }
 
@@ -239,7 +208,8 @@ internal sealed partial class DescentRun
         {
             goals.RemoveWhere(tile => DescentWalkFailed(map, tile));
             if (goals.Count > 0 && VolcanoTraversal.PlanShortCoolingRoute(volcano, farmer, map, goals,
-                tile => DescentWalkFailed(map, tile), VolcanoActionFailed) is { } water)
+                tile => DescentWalkFailed(map, tile) || !FloorCombat.CanStandClear(farmer, tile, fight.Target),
+                action => VolcanoActionFailed(action) || !FloorCombat.CanStandClear(farmer, action.Stand, fight.Target)) is { } water)
             {
                 fight.WaterCasts++;
                 StartVolcanoAction(VolcanoGoal.LavaLurk, water);
@@ -362,14 +332,15 @@ internal sealed partial class DescentRun
         VolcanoGoal.Treasure => !config.AutoCollectTreasure,
         VolcanoGoal.CinderShards => !ItemPolicy(config).IsHarvestTarget(VolcanoDrops.CinderShardId),
         VolcanoGoal.LavaLurk => floorCombat!.Target.Health <= 0 || !volcano.characters.Contains(floorCombat.Target)
-            || !ItemPolicy(config).IsHarvestTarget(DragonToothId),
+            || !CanPursue(volcano, floorCombat.Target, config),
         _ => false
     };
 
     private void UseVolcanoAction(VolcanoStep step, VolcanoDungeon volcano, Farmer farmer, ModConfig config)
     {
         VolcanoTraversal.Action action = step.Action;
-        if (VolcanoGoalEnded(step, volcano, config) || VolcanoTraversal.IsComplete(volcano, farmer, action))
+        if (VolcanoGoalEnded(step, volcano, config) || VolcanoTraversal.IsComplete(volcano, farmer, action)
+            || step.Goal == VolcanoGoal.LavaLurk && !FloorCombat.CanStandClear(farmer, action.Stand, floorCombat!.Target))
         {
             ResumeVolcanoGoal(step);
             return;
@@ -419,7 +390,7 @@ internal sealed partial class DescentRun
             case VolcanoTraversal.ActionKind.CoolLava:
             case VolcanoTraversal.ActionKind.RefillWater:
                 if (step.Goal == VolcanoGoal.LavaLurk && floorCombat!.Target is LavaLurk lurk
-                    && lurk.TilePoint != floorCombat.TargetTile && FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk,
+                    && floorCombat.TargetChanged && FloorCombat.FindLavaLurkApproach(volcano, farmer, lurk,
                         SafeRoutes(volcano, farmer), config) is { Attack: not null })
                 {
                     ResumeVolcanoGoal(step);

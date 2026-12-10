@@ -13,6 +13,7 @@ internal sealed class ConfigItemOptions
     private readonly IModHelper helper;
     private readonly IManifest manifest;
     private readonly IGenericModConfigMenuApi api;
+    private readonly MonsterIcons monsterIcons;
     private readonly PerScreen<List<(Rectangle Bounds, Action<IClickableMenu> Open)>> links = new(() => []);
     private readonly PerScreen<(ConfigItemPicker Menu, IClickableMenu? TitleParent)?> picker = new();
     private readonly PerScreen<ReplacingTextBox?> focusedText = new();
@@ -22,6 +23,7 @@ internal sealed class ConfigItemOptions
         this.helper = helper;
         this.manifest = manifest;
         this.api = api;
+        monsterIcons = new MonsterIcons(helper);
         helper.Events.Display.Rendering += (_, _) => links.Value.Clear();
         helper.Events.Input.ButtonPressed += OnButtonPressed;
         helper.Events.GameLoop.UpdateTicking += (_, _) =>
@@ -82,11 +84,20 @@ internal sealed class ConfigItemOptions
             ConfigItemPicker.DrawButton(batch, button, label);
 
             int available = Math.Min(5, Math.Max(0, (Game1.uiViewport.Width / 2 - 172) / 36));
-            int visible = Math.Min(available, selected.Length);
-            for (int i = 0; i < visible; i++)
+            int previewCount = Math.Min(available, selected.Length);
+            int visible = 0;
+            for (int i = 0; i < previewCount; i++)
             {
-                var icon = new Rectangle(button.Right + 10 + i * 36, button.Y + 3, 34, 34);
-                ConfigItemPicker.DrawIcon(batch, ConfigItemPicker.Resolve(kind, selected[i]), icon);
+                var bounds = new Rectangle(button.Right + 10 + visible * 36, button.Y + 3, 34, 34);
+                if (kind == ConfigItemKind.Monster)
+                {
+                    if (monsterIcons.Get(selected[i]) is not { } icon)
+                        continue;
+                    ConfigItemPicker.DrawIcon(batch, icon, bounds);
+                }
+                else
+                    ConfigItemPicker.DrawIcon(batch, ConfigItemPicker.Resolve(kind, selected[i]), bounds);
+                visible++;
             }
 
             if (selected.Length > visible)
@@ -95,7 +106,7 @@ internal sealed class ConfigItemOptions
             }
 
             Link(batch, button, parent => OpenPicker(parent, close =>
-                new ConfigItemPicker(name(), kind, draft.Value ?? get(), selected => draft.Value = selected, Translate, close)));
+                new ConfigItemPicker(name(), kind, draft.Value ?? get(), selected => draft.Value = selected, Translate, close, monsterIcons)));
         }
     }
 

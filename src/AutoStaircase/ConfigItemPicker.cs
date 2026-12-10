@@ -10,7 +10,7 @@ using StardewValley.Menus;
 
 namespace AutoStaircase;
 
-internal enum ConfigItemKind { Loot, Healing, BuffFood, BuffDrink, Weapon, DebuffRemedy }
+internal enum ConfigItemKind { Loot, Healing, BuffFood, BuffDrink, Weapon, DebuffRemedy, Monster }
 
 internal sealed class ConfigItemPicker : IClickableMenu
 {
@@ -20,7 +20,8 @@ internal sealed class ConfigItemPicker : IClickableMenu
     private const int CategoryTabGap = 4;
     private const int PolicyTabsHeight = 38;
     private static readonly ItemHandling[] PolicyRoles = [ItemHandling.Target, ItemHandling.Priority, ItemHandling.Discard];
-    private sealed record CatalogItem(ParsedItemData Data, ConfigItemCategory Category, bool CanTarget, bool CanDiscard);
+    private sealed record CatalogItem(string Id, string Name, ConfigItemCategory Category, ParsedItemData? Data = null,
+        bool CanTarget = false, bool CanDiscard = false);
     private readonly record struct CategoryTab(ConfigItemCategory Category, string Label, string Name, Rectangle Bounds);
 
     private sealed class ItemPolicyDraft(LootCatalogScene scene, Dictionary<string, ItemHandling> current,
@@ -68,6 +69,8 @@ internal sealed class ConfigItemPicker : IClickableMenu
     private readonly Func<string, string> translate;
     private readonly Action<ConfigItemPicker> close;
     private readonly CatalogItem[] catalog;
+    private readonly Dictionary<string, string>? monsterNames;
+    private readonly MonsterIcons? monsterIcons;
     private readonly ConfigItemCategory[] categories;
     private readonly CategoryTab[] categoryTabs;
     private readonly CompareInfo nameComparison;
@@ -82,6 +85,7 @@ internal sealed class ConfigItemPicker : IClickableMenu
     private string query = "";
     private Point viewport;
     private int columns;
+    private int slotWidth = SlotSize;
     private int rows;
     private int resultsRow;
     private int selectedPage;
@@ -104,8 +108,9 @@ internal sealed class ConfigItemPicker : IClickableMenu
     private bool invalidAmount;
 
     internal ConfigItemPicker(string title, ConfigItemKind kind, string[] current, Action<string[]> apply,
-        Func<string, string> translate, Action<ConfigItemPicker> close)
-        : this(title, kind, current, selection => apply(selection.ToArray()), translate, close, null, false)
+        Func<string, string> translate, Action<ConfigItemPicker> close, MonsterIcons monsterIcons)
+        : this(title, kind, current, selection => apply(selection.ToArray()), translate, close, null, false,
+            monsterIcons: monsterIcons)
     {
     }
 
@@ -133,11 +138,12 @@ internal sealed class ConfigItemPicker : IClickableMenu
 
     private ConfigItemPicker(string title, ConfigItemKind kind, string[] current, Action<List<string>> apply,
         Func<string, string> translate, Action<ConfigItemPicker> close, Dictionary<string, int?>? prices, bool fixedPrices,
-        ItemPolicyDraft? policy = null)
+        ItemPolicyDraft? policy = null, MonsterIcons? monsterIcons = null)
     {
         this.title = title;
         this.kind = kind;
         this.policy = policy;
+        this.monsterIcons = monsterIcons;
         selected = policy is null ? [.. current] : policy.Items[activeRole];
         this.apply = () => apply(selected);
         this.translate = translate;
@@ -147,21 +153,29 @@ internal sealed class ConfigItemPicker : IClickableMenu
         CultureInfo culture = LocalizedContentManager.CurrentLanguageCode == LocalizedContentManager.LanguageCode.mod
             ? Game1.content.CurrentCulture : CultureInfo.GetCultureInfo(LocalizedContentManager.CurrentLanguageString);
         nameComparison = culture.CompareInfo;
-        IEnumerable<string> ids = policy is null ? CandidateIds(kind) : MineNaturalLoot.GetItemIds(policy.Scene)
-            .Concat(MineMonsterLoot.GetItemIds(policy.Scene))
-            .Concat(policy.Items.Values.SelectMany(items => items))
-            .Distinct(StringComparer.Ordinal);
-        catalog = fixedPrices ? [] : ids
-            .Select(id => ItemRegistry.GetData(id))
-            .OfType<ParsedItemData>()
-            .Where(data => !data.IsErrorItem && (policy is not null || IsEligible(kind, data)))
-            .Select(data => new CatalogItem(data, ConfigItemCategories.Get(data),
-                policy is not null && CanTrackHarvest(data.QualifiedItemId), policy is not null && IsCleanupCandidate(data)))
+        IEnumerable<CatalogItem> entries;
+        if (kind == ConfigItemKind.Monster)
+        {
+            monsterNames = MineMonsterLoot.GetMonsterNames(current);
+            entries = monsterNames.Select(entry => new CatalogItem(entry.Key, entry.Value, ConfigItemCategory.All));
+        }
+        else
+        {
+            IEnumerable<string> ids = policy is null ? CandidateIds(kind) : MineNaturalLoot.GetItemIds(policy.Scene)
+                .Concat(MineMonsterLoot.GetItemIds(policy.Scene))
+                .Concat(policy.Items.Values.SelectMany(items => items))
+                .Distinct(StringComparer.Ordinal);
+            entries = fixedPrices ? [] : ids.Select(id => ItemRegistry.GetData(id)).OfType<ParsedItemData>()
+                .Where(data => !data.IsErrorItem && (policy is not null || IsEligible(kind, data)))
+                .Select(data => new CatalogItem(data.QualifiedItemId, data.DisplayName, ConfigItemCategories.Get(data), data,
+                    policy is not null && CanTrackHarvest(data.QualifiedItemId), policy is not null && IsCleanupCandidate(data)));
+        }
+        catalog = entries
             .OrderBy(entry => entry.Category)
-            .ThenBy(entry => entry.Data.DisplayName, StringComparer.Create(culture, ignoreCase: true))
-            .ThenBy(entry => entry.Data.QualifiedItemId, StringComparer.Ordinal)
+            .ThenBy(entry => entry.Name, StringComparer.Create(culture, ignoreCase: true))
+            .ThenBy(entry => entry.Id, StringComparer.Ordinal)
             .ToArray();
-        categories = [ConfigItemCategory.All, .. catalog.Select(entry => entry.Category).Distinct()];
+        categories = [ConfigItemCategory.All, .. catalog.Select(entry => entry.Category).Where(value => value != ConfigItemCategory.All).Distinct()];
         categoryTabs = categories.Length > 1 ? new CategoryTab[categories.Length] : [];
         category = policy is { Scene: not LootCatalogScene.Volcano } && categoryTabs.Length > 0
             ? categories[1] : ConfigItemCategory.All;
@@ -169,7 +183,7 @@ internal sealed class ConfigItemPicker : IClickableMenu
         FilterResults();
         search = new TextBox(Game1.content.Load<Texture2D>("LooseSprites\\textBox"), null, Game1.smallFont, Game1.textColor)
         {
-            TitleText = translate("picker.search")
+            TitleText = translate(monsterNames is null ? "picker.search" : "picker.search-monster")
         };
         if (prices is not null)
             amount = new TextBox(Game1.content.Load<Texture2D>("LooseSprites\\textBox"), null, Game1.smallFont, Game1.textColor)
@@ -298,7 +312,7 @@ internal sealed class ConfigItemPicker : IClickableMenu
                     continue;
                 CatalogItem entry = matches[resultsRow * columns + i];
                 if (CanChoose(entry))
-                    Choose(entry.Data.QualifiedItemId);
+                    Choose(entry.Id);
                 return;
             }
         }
@@ -387,8 +401,8 @@ internal sealed class ConfigItemPicker : IClickableMenu
             string id = selected[index];
             ParsedItemData? data = ResolveSelection(id);
             Rectangle slot = SelectedSlot(i);
-            DrawSlot(batch, slot, data, index == focused || slot.Contains(mouse));
-            if (IsOrdered)
+            DrawChoice(batch, slot, id, data, index == focused || slot.Contains(mouse), order: index + 1);
+            if (IsOrdered && monsterNames is null)
                 Text(batch, (index + 1).ToString(), new Vector2(slot.X + 2, slot.Y + 1), scale: 0.7f);
             if (slot.Contains(mouse))
                 hover = Describe(data, id);
@@ -399,7 +413,7 @@ internal sealed class ConfigItemPicker : IClickableMenu
         {
             string id = selected[focused];
             int availableWidth = (amount is not null ? amountBounds.X : IsOrdered ? moveEarlier.X : remove.X) - panel.X - 46;
-            string name = ResolveSelection(id)?.DisplayName ?? (prices is null ? id : translate("prices.unknown"));
+            string name = monsterNames?[id] ?? ResolveSelection(id)?.DisplayName ?? (prices is null ? id : translate("prices.unknown"));
             Text(batch, Fit(name, availableWidth), new Vector2(panel.X + 32, remove.Y + 7));
             if (amount is not null)
             {
@@ -434,13 +448,12 @@ internal sealed class ConfigItemPicker : IClickableMenu
         for (int i = 0; i < ResultCount; i++)
         {
             CatalogItem entry = matches[resultsRow * columns + i];
-            ParsedItemData data = entry.Data;
             Rectangle slot = ResultSlot(i);
-            bool checkedItem = FindSelected(data.QualifiedItemId) >= 0;
+            bool checkedItem = FindSelected(entry.Id) >= 0;
             bool eligible = CanChoose(entry);
-            DrawSlot(batch, slot, data, checkedItem || slot.Contains(mouse), eligible);
+            DrawChoice(batch, slot, entry.Id, entry.Data, checkedItem || slot.Contains(mouse), eligible);
             if (slot.Contains(mouse))
-                hover = Describe(data, data.QualifiedItemId) + (eligible ? "" : $"\n{translate(activeRole == ItemHandling.Target ? "policy.cannot-target" : "policy.cannot-discard")}");
+                hover = Describe(entry.Data, entry.Id) + (eligible ? "" : $"\n{translate(activeRole == ItemHandling.Target ? "policy.cannot-target" : "policy.cannot-discard")}");
         }
         if (!fixedPrices && matches.Length == 0)
             Text(batch, translate("picker.no-results"), new Vector2(panel.X + 36, resultPrev.Y + 9));
@@ -463,7 +476,7 @@ internal sealed class ConfigItemPicker : IClickableMenu
     }
 
     private ParsedItemData? ResolveSelection(string id) =>
-        prices is null || ItemRegistry.IsQualifiedItemId(id) ? Resolve(kind, id) : null;
+        monsterNames is null && (prices is null || ItemRegistry.IsQualifiedItemId(id)) ? Resolve(kind, id) : null;
 
     internal static ParsedItemData? Resolve(ConfigItemKind kind, string? id)
     {
@@ -492,10 +505,17 @@ internal sealed class ConfigItemPicker : IClickableMenu
             return;
         }
 
-        Rectangle source = data.GetSourceRect();
+        DrawIcon(batch, data.GetTexture(), data.GetSourceRect(), bounds, Color.White);
+    }
+
+    internal static void DrawIcon(SpriteBatch batch, MonsterIcons.Icon icon, Rectangle bounds) =>
+        DrawIcon(batch, icon.Texture, icon.Source, bounds, icon.Tint);
+
+    private static void DrawIcon(SpriteBatch batch, Texture2D texture, Rectangle source, Rectangle bounds, Color tint)
+    {
         float scale = Math.Min((float)bounds.Width / source.Width, (float)bounds.Height / source.Height);
         var position = bounds.Center.ToVector2() - new Vector2(source.Width, source.Height) * (scale / 2);
-        batch.Draw(data.GetTexture(), position, source, Color.White, 0, Vector2.Zero, scale, SpriteEffects.None, 0);
+        batch.Draw(texture, position, source, tint, 0, Vector2.Zero, scale, SpriteEffects.None, 0);
     }
 
     private static string TypePrefix(ConfigItemKind kind) =>
@@ -559,7 +579,8 @@ internal sealed class ConfigItemPicker : IClickableMenu
         rows = fixedPrices ? 0 : Math.Clamp((viewport.Y - 16 - menuSpace) / SlotStep, 1, 6);
         int height = fixedPrices ? 279 : rows * SlotStep + menuSpace;
         panel = new Rectangle((viewport.X - width) / 2, (viewport.Y - height) / 2, width, height);
-        columns = Math.Max(1, (width - 124) / SlotStep);
+        slotWidth = monsterNames is null ? SlotSize : Math.Clamp(width - 124, SlotSize, 240);
+        columns = Math.Max(1, (width - 124) / SlotStride);
         selectedPage = Math.Min(selectedAnchor / columns, LastSelectedPage);
         int controlsX = panel.Right - 76;
         searchBounds = new Rectangle(panel.X + 32, panel.Y + 184 + priceSpacing + policySpace, panel.Width - 64, 40);
@@ -633,7 +654,9 @@ internal sealed class ConfigItemPicker : IClickableMenu
         return bounds;
     }
 
-    private Rectangle SelectedSlot(int index) => new(panel.X + 32 + index * SlotStep, selectedPrev.Y, SlotSize, SlotSize);
+    private int SlotStride => slotWidth + (SlotStep - SlotSize);
+
+    private Rectangle SelectedSlot(int index) => new(panel.X + 32 + index * SlotStride, selectedPrev.Y, slotWidth, SlotSize);
 
     private Rectangle RoleTab(int index)
     {
@@ -641,8 +664,8 @@ internal sealed class ConfigItemPicker : IClickableMenu
         return new Rectangle(panel.X + 32 + index * width, panel.Y + 60, width - 4, 34);
     }
 
-    private Rectangle ResultSlot(int index) => new(panel.X + 32 + index % columns * SlotStep,
-        resultPrev.Y + index / columns * SlotStep, SlotSize, SlotSize);
+    private Rectangle ResultSlot(int index) => new(panel.X + 32 + index % columns * SlotStride,
+        resultPrev.Y + index / columns * SlotStep, slotWidth, SlotSize);
 
     private void ScrollSelected(int by)
     {
@@ -663,9 +686,9 @@ internal sealed class ConfigItemPicker : IClickableMenu
     {
         matches = query.Length == 0 && category == ConfigItemCategory.All ? catalog : catalog.Where(entry =>
             (category == ConfigItemCategory.All || entry.Category == category) && (query.Length == 0
-                || nameComparison.IndexOf(entry.Data.DisplayName, query, CompareOptions.IgnoreCase) >= 0
-                || entry.Data.InternalName.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || entry.Data.QualifiedItemId.Contains(query, StringComparison.OrdinalIgnoreCase))).ToArray();
+                || nameComparison.IndexOf(entry.Name, query, CompareOptions.IgnoreCase) >= 0
+                || entry.Data?.InternalName.Contains(query, StringComparison.OrdinalIgnoreCase) == true
+                || entry.Id.Contains(query, StringComparison.OrdinalIgnoreCase))).ToArray();
         resultsRow = 0;
     }
 
@@ -684,7 +707,7 @@ internal sealed class ConfigItemPicker : IClickableMenu
         int firstAdded = selected.Count;
         foreach (CatalogItem entry in catalog)
         {
-            string id = entry.Data.QualifiedItemId;
+            string id = entry.Id;
             if (entry.Category == category && CanChoose(entry)
                 && (policy is null ? FindSelected(id) < 0 : policy.CanAddInBulk(id, activeRole)))
                 selected.Add(id);
@@ -787,6 +810,9 @@ internal sealed class ConfigItemPicker : IClickableMenu
 
     private string Describe(ParsedItemData? data, string id)
     {
+        if (monsterNames is not null)
+            return monsterNames[id] == id ? id : $"{monsterNames[id]}\n{id}";
+
         if (policy is not null)
         {
             string roleLabels = string.Join(" · ", PolicyRoles.Where(role => policy.Items[role].Contains(id)).Select(RoleName));
@@ -830,6 +856,30 @@ internal sealed class ConfigItemPicker : IClickableMenu
         Box(batch, cell, !eligible ? Color.Gray : highlighted ? Color.Gold : Color.Wheat);
         cell.Inflate(-6, -6);
         DrawIcon(batch, data, cell);
+    }
+
+    private void DrawChoice(SpriteBatch batch, Rectangle cell, string id, ParsedItemData? data, bool highlighted,
+        bool eligible = true, int order = 0)
+    {
+        if (monsterNames is null)
+        {
+            DrawSlot(batch, cell, data, highlighted, eligible);
+            return;
+        }
+
+        string name = monsterNames[id];
+        string label = order > 0 ? $"{order}. {name}" : name;
+        if (cell.Width < 96 || monsterIcons!.Get(id) is not { } icon)
+        {
+            DrawButton(batch, cell, Fit(label, cell.Width - 16), selected: highlighted);
+            return;
+        }
+
+        Box(batch, cell, highlighted ? Color.Gold : Color.White);
+        var iconBounds = new Rectangle(cell.X + 6, cell.Y + 6, 40, 40);
+        DrawIcon(batch, icon, iconBounds);
+        label = Fit(label, cell.Right - iconBounds.Right - 14);
+        Text(batch, label, new Vector2(iconBounds.Right + 6, cell.Center.Y - Game1.smallFont.MeasureString(label).Y / 2));
     }
 
     private static void Box(SpriteBatch batch, Rectangle bounds, Color tint) =>

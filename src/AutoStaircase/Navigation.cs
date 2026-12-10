@@ -189,14 +189,14 @@ internal sealed class RouteMap
     public bool MatchesCharacterObstacles(GameLocation location, Farmer farmer) =>
         characterObstacles.SequenceEqual(Navigation.RouteObstacles(location, farmer));
 
-    public Point? NearestAdjacent(Point tile)
+    public Point? NearestAdjacent(Point tile, Func<Point, bool>? accepts = null)
     {
         Point? nearest = null;
         int best = int.MaxValue;
         foreach (Point offset in Navigation.Directions)
         {
             Point candidate = tile + offset;
-            if (Distance(candidate) is int distance && distance < best)
+            if (Distance(candidate) is int distance && distance < best && (accepts is null || accepts(candidate)))
             {
                 nearest = candidate;
                 best = distance;

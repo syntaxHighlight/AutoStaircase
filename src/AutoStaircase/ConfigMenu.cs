@@ -56,6 +56,8 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Items("weapon", "weapon-tip", ConfigItemKind.Weapon, c => c.WeaponIds, (c, v) => c.WeaponIds = v);
         Toggle("prioritize-special-slimes", c => c.PrioritizeSpecialSlimes, (c, v) => c.PrioritizeSpecialSlimes = v,
             "prioritize-special-slimes-tip");
+        Items("priority-monsters", "priority-monsters-tip", ConfigItemKind.Monster,
+            c => c.PriorityMonsterNames, (c, v) => c.PriorityMonsterNames = v);
         Toggle("weapon-special-switch", c => c.SwitchWeaponsForSpecials, (c, v) => c.SwitchWeaponsForSpecials = v,
             "weapon-special-switch-tip");
         Number("heal-below", c => c.HealBelowHealth, (c, v) => c.HealBelowHealth = v, ModConfig.MaximumHealth, min: 1);
@@ -255,13 +257,17 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
             || config.ItemValues is null || config.BombCosts is null || config.BombMinimumNet is null
             || config.SkullCavernItems is null || config.MinesItems is null || config.VolcanoItems is null || config.HealingItemIds is null
             || config.WeaponIds is null || config.FoodBuffItemIds is null || config.DrinkBuffItemIds is null
-            || config.DebuffRemedyItemIds is null)
+            || config.DebuffRemedyItemIds is null || config.PriorityMonsterNames is null)
             throw new InvalidDataException(translation.Get("validation.missing-values"));
 
         if (config.SkullCavernItems.Concat(config.MinesItems).Concat(config.VolcanoItems).Any(entry =>
             !IsQualifiedId(entry.Key) || !Enum.IsDefined(entry.Value)
             || entry.Value != ItemHandling.Priority && !ConfigItemPicker.CanTrackHarvest(entry.Key)))
             throw new InvalidDataException(translation.Get("validation.item-policy"));
+
+        if (config.PriorityMonsterNames.Any(string.IsNullOrWhiteSpace)
+            || config.PriorityMonsterNames.Distinct(StringComparer.Ordinal).Count() != config.PriorityMonsterNames.Length)
+            throw new InvalidDataException(translation.Get("validation.priority-monsters"));
 
         if (config.MinesTargetFloor is < 1 or > StardewValley.Locations.MineShaft.bottomOfMineLevel)
             throw new InvalidDataException(translation.Get("validation.mines-target-floor"));

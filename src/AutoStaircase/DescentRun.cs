@@ -392,7 +392,8 @@ internal sealed partial class DescentRun
                 CancelPickupPlanning();
             if (!single)
                 survival.TryRecoverOrRepeatMelee(mine, farmer, config.HealBelowHealth, config.CancelMeleeRecovery,
-                    canRepeat: explosions.Count == 0 && !armoredBugEvasion.NeedsAttention);
+                    canRepeat: explosions.Count == 0 && !armoredBugEvasion.NeedsAttention
+                        && !(phase == Phase.FightFloorMonster && FloorCombat.NeedsSeparation(farmer, floorCombat!.Target)));
             return;
         }
 
@@ -665,7 +666,7 @@ internal sealed partial class DescentRun
         DescentPlanner.Action? descent = GetDescentPlan(mine, farmer, config);
         if (ShouldDescendFirst(mine, config))
         {
-            if (TryPursueSpecialSlime(mine, farmer, config))
+            if (TryPursuePriorityMonster(mine, farmer, config))
                 return;
 
             if (descent is not null)
@@ -694,13 +695,13 @@ internal sealed partial class DescentRun
             return;
         }
 
-        if (TryPursueSpecialSlime(mine, farmer, config))
+        if (TryPursuePriorityMonster(mine, farmer, config))
             return;
 
         if (mine is VolcanoDungeon volcano && explosions.Count == 0
             && (PlanCinderShardHarvest(volcano, farmer, config)
                 || PlanVolcanoForage(volcano, farmer, config)
-                || pickup.Status == LootStatus.Complete && PlanLavaLurkHunt(volcano, farmer, config)))
+                || pickup.Status == LootStatus.Complete && TryPursuePriorityMonster(volcano, farmer, config, dragonToothOnly: true)))
             return;
 
         MiningOpportunity? mining = allowProfitMining && !MustClearMonsters(mine)
@@ -1233,9 +1234,9 @@ internal sealed partial class DescentRun
     {
         Rectangle playerBox = farmer.GetBoundingBox();
         ProjectileDefense? defense = MayInterruptMovement(mine, playerBox) ? PredictProjectiles(mine, farmer) : null;
-        Monster? focus = phase == Phase.FightFloorMonster && floorCombat?.Target is Monster target
-            && (target is LavaLurk || config.PrioritizeSpecialSlimes && FloorCombat.SpecialSlimePriority(target) > 0)
-            ? target : null;
+        Monster? focus = phase == Phase.FightFloorMonster && floorCombat is { } pursuit
+            && (pursuit.PriorityPursuit || pursuit.Target is Duggy)
+            ? pursuit.Target : null;
         var support = survival.Tick(mine, farmer, nextTile, projectileStep, config, maintainBuffs,
             allowWeaponSpecials: explosions.Count == 0, defense, TryProjectileStep, focus);
         if (support.Status == SurvivalStatus.Ready)
@@ -1565,7 +1566,7 @@ internal sealed partial class DescentRun
         if (single || ShouldDescendFirst(mine, config) || mine.debris.Count == 0
             || PlanLoot(mine, farmer, config, atExit ? Routes(mine, farmer) : null,
                 commit: false, canLeave: true).Status == LootStatus.Complete)
-            return !TryPursueSpecialSlime(mine, farmer, config);
+            return !TryPursuePriorityMonster(mine, farmer, config);
 
         ChangePhase(Phase.PlanFloor);
         return false;
@@ -2021,24 +2022,36 @@ internal sealed partial class DescentRun
         }
     }
 
-    private bool TryPursueSpecialSlime(GameLocation mine, Farmer farmer, ModConfig config)
+    private bool TryPursuePriorityMonster(GameLocation mine, Farmer farmer, ModConfig config, bool dragonToothOnly = false)
     {
-        if (single || !config.PrioritizeSpecialSlimes || explosions.Count != 0
-            || FloorCombat.FindSpecialSlime(mine, farmer, () => SafeRoutes(mine, farmer), config, attemptedFloorMonsters)
-                is not { } slime)
+        if (single || explosions.Count != 0 || (dragonToothOnly ? !ItemPolicy(config).IsHarvestTarget(DragonToothId)
+            : !config.PrioritizeSpecialSlimes && config.PriorityMonsterNames.Length == 0))
             return false;
 
-        BeginFloorFight(slime.Monster, usesExitAttempt: false, farmer.StandingPixel);
-        stand = slime.Stand;
+        RouteMap? routes = null;
+        if (FloorCombat.FindPursuit(mine, farmer, () => routes ??= SafeRoutes(mine, farmer), config, attemptedFloorMonsters,
+            () => CanBombMummy(mine, farmer, config, survival.HealthAfterAvailableRiskHealing(farmer, config)),
+            dragonToothOnly) is not { } target)
+            return false;
+
+        BeginFloorFight(target.Monster, usesExitAttempt: false, farmer.StandingPixel, priorityPursuit: true);
+        stand = target.Stand;
         ChangePhase(Phase.FightFloorMonster);
+        if (mine is VolcanoDungeon volcano && target.LurkApproach is { } approach)
+            ApproachLavaLurk(volcano, farmer, floorCombat!, routes!, approach);
         return true;
     }
+
+    private bool CanPursue(GameLocation mine, Monster monster, ModConfig config) => FloorCombat.Priority(monster, config) > 0
+        || mine is VolcanoDungeon && monster is LavaLurk && ItemPolicy(config).IsHarvestTarget(DragonToothId);
+
+    private bool CanBombMummy(GameLocation mine, Farmer farmer, ModConfig config, int planningHealth) => CanPlanFloorBlasts
+        && Mining.HasUsableExplosive(mine, farmer, config, config.BombsPerFloor - bombsUsed, planningHealth);
 
     private bool PlanFloorFight(GameLocation mine, Farmer farmer, ModConfig config, bool infested)
     {
         int planningHealth = survival.HealthAfterAvailableRiskHealing(farmer, config);
-        bool canBombMummy = CanPlanFloorBlasts
-            && Mining.HasUsableExplosive(mine, farmer, config, config.BombsPerFloor - bombsUsed, planningHealth);
+        bool canBombMummy = CanBombMummy(mine, farmer, config, planningHealth);
         RouteMap map = SafeRoutes(mine, farmer);
         if (canBombMummy)
         {
@@ -2063,10 +2076,10 @@ internal sealed partial class DescentRun
         return true;
     }
 
-    private void BeginFloorFight(Monster monster, bool usesExitAttempt, Point standingPixel)
+    private void BeginFloorFight(Monster monster, bool usesExitAttempt, Point standingPixel, bool priorityPursuit = false)
     {
         attemptedFloorMonsters.Add(monster);
-        floorCombat = new FloorCombat(monster, standingPixel);
+        floorCombat = new FloorCombat(monster, standingPixel, priorityPursuit);
         replannedMummyBlast = false;
         updatesUntilCombatExitScan = 0;
         if (usesExitAttempt)
@@ -2084,13 +2097,11 @@ internal sealed partial class DescentRun
         bool rescan = --updatesUntilCombatExitScan <= 0;
         if (rescan)
             updatesUntilCombatExitScan = CombatExitScanInterval;
-        bool volcanoHunt = mine is VolcanoDungeon && monster is LavaLurk;
-        bool specialSlime = config.PrioritizeSpecialSlimes && FloorCombat.SpecialSlimePriority(monster) > 0;
-        if (!volcanoHunt && !specialSlime && TryLeaveDuringFloorFight(mine, farmer, config, nearbyOnly: !defeated && !rescan))
+        if (TryLeaveDuringFloorFight(mine, farmer, config, nearbyOnly: !defeated && !rescan))
             return false;
 
         if (defeated || !fight.CanContinue(farmer.StandingPixel)
-            || volcanoHunt && !ItemPolicy(config).IsHarvestTarget(DragonToothId))
+            || fight.PriorityPursuit && !CanPursue(mine, monster, config))
         {
             FinishFloorFight();
             return false;
@@ -2109,16 +2120,16 @@ internal sealed partial class DescentRun
 
         if (mine is VolcanoDungeon volcano && monster is LavaLurk lurk)
         {
-            if (rescan)
+            if (rescan || fight.HasApproach && !FloorCombat.CanStandClear(farmer, stand, lurk))
                 RefreshLavaLurkApproach(volcano, farmer, config, fight, lurk);
             return phase == Phase.FightFloorMonster;
         }
-        if (fight.TargetTile != monster.TilePoint || (!fight.HasApproach && rescan))
+        if (fight.TargetChanged || (!fight.HasApproach && rescan))
         {
-            fight.TargetTile = monster.TilePoint;
+            fight.ObserveTargetPosition();
             RouteMap map = SafeRoutes(mine, farmer);
-            Point? approach = specialSlime ? FloorCombat.FindSpecialSlimeApproach(mine, farmer, monster, map, config)
-                : FloorCombat.FindApproach(mine, monster, map);
+            Point? approach = fight.PriorityPursuit ? FloorCombat.FindPursuitApproach(mine, farmer, monster, map, config)
+                : FloorCombat.FindApproach(mine, farmer, monster, map);
             fight.HasApproach = approach.HasValue;
             if (approach is Point tile)
                 stand = tile;
@@ -2131,6 +2142,9 @@ internal sealed partial class DescentRun
 
     private bool TryLeaveDuringFloorFight(GameLocation mine, Farmer farmer, ModConfig config, bool nearbyOnly = false)
     {
+        if (floorCombat is { PriorityPursuit: true } pursuit && CanPursue(mine, pursuit.Target, config))
+            return false;
+
         var exit = nearbyOnly
             ? mine is MineShaft shaft ? PlanMineDescent(shaft, farmer, config, allowPlacement: false,
                 knownExits: Stairs.GetExits(shaft, farmer.TilePoint)) : null

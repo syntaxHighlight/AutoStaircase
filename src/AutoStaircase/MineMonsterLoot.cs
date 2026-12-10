@@ -64,6 +64,19 @@ internal static class MineMonsterLoot
         "(O)829", "(O)831", "(O)833", "(O)835", "(O)857", "(H)91"
     ];
 
+    internal static Dictionary<string, string> GetMonsterNames(IEnumerable<string> configured)
+    {
+        var data = DataLoader.Monsters(Game1.content);
+        return MinesMonsters.Concat(CavernMonsters).Concat(VolcanoMonsters).Where(data.ContainsKey)
+            .Concat(configured).Distinct(StringComparer.Ordinal).ToDictionary(id => id, id =>
+            {
+                // Data/Monsters in Stardew 1.6 stores the localized display name in field 14.
+                if (data.TryGetValue(id, out string? row) && row.Split('/') is { Length: > 14 } fields && fields[14].Length > 0)
+                    return fields[14];
+                return id;
+            }, StringComparer.Ordinal);
+    }
+
     internal static IEnumerable<string> GetItemIds(LootCatalogScene scene)
     {
         (string[] names, string[] extras) = scene switch

@@ -194,6 +194,7 @@ public sealed class ModConfig
 
     public string[] WeaponIds { get; set; } = ["(W)58", "(W)63", "(W)62", "(W)57", "(W)4"];
     public bool PrioritizeSpecialSlimes { get; set; } = true;
+    public string[] PriorityMonsterNames { get; set; } = [];
     public bool SwitchWeaponsForSpecials { get; set; } = true;
     public bool CancelMeleeRecovery { get; set; } = true;
     public bool CancelPickaxeRecovery { get; set; } = true;
