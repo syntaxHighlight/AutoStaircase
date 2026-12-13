@@ -12,31 +12,55 @@ internal static class ExplosiveShotPlanner
     internal const double FixedFrameMilliseconds = 1000d / 60;
     private const int TileSize = BlastGeometry.TileSize;
     private const int ProjectileBoxWidth = 29;
-    private const int MaxShotTargets = 48;
-    private const int MaxShotTraces = 432;
+    private const int MaxShotTargets = 40;
+    private const int MaxShotTraces = 160;
     private const int NearestShotApproaches = 3;
     private const int ShotTargetRegionSize = 6;
     private const int GraceUpdates = 6;
     private const int BucketShift = 2;
     private const int BucketSize = 1 << BucketShift;
 
-    internal readonly record struct ShotImpact(Point Center, int FlightUpdates, int EarliestFlightUpdates = 0);
+    // Reusable single-thread scratch buffers to avoid per-replan heap allocations.
+    private static bool[] centerMarkBuf = Array.Empty<bool>();
+    private static readonly List<Point> candidateCentersBuf = new(256);
+    private static readonly List<(Point Center, double Value, int StoneCount, int DistSq)> scoredCentersBuf = new(256);
+    private static readonly List<(Point Tile, int Distance)> standListBuf = new(256);
+    private static List<int>?[] bucketArrayBuf = Array.Empty<List<int>?>();
+    private static Vector2[] originCacheBuf = Array.Empty<Vector2>();
+    private static bool[] hasOriginBuf = Array.Empty<bool>();
+    private static readonly List<int> hitBufferBuf = new(64);
+    private static readonly HashSet<(Point Stand, int X, int Y)> tracedBuf = new(MaxShotTraces);
+    private static readonly List<Point> stoneBufferBuf = new(64);
+    private static readonly List<ShotCandidate> orderedApproachesBuf = new(8);
+
+    internal readonly record struct ShotImpact(
+        Point Center,
+        int FlightUpdates,
+        int EarliestFlightUpdates = 0,
+        Point? SecondaryCenter = null);
     internal readonly record struct ShotOption(Point Stand, Point Aim, ShotImpact Impact, int Distance);
+    internal readonly record struct ShotCandidate(
+        Point Stand,
+        Point Center,
+        Point? SecondaryCenter,
+        Point Aim,
+        int FlightUpdates,
+        int EarliestFlightUpdates,
+        Point[] Stones,
+        double ConservativeValue,
+        int ExitStoneCount,
+        int Distance = 0)
+    {
+        internal ShotImpact Impact => new(Center, FlightUpdates, EarliestFlightUpdates, SecondaryCenter);
+    }
     private readonly record struct ShotApproach(Point Stand, Vector2 Origin, int Distance);
 
     internal static double ShotSeconds(int flightUpdates) =>
         0.25 + ShotGeometry.FlightSeconds(flightUpdates, FixedFrameSeconds);
 
-    internal static double ShotChargeRemaining(Slingshot? tool, Mining.ShotRelease? lastShot)
-    {
-        if (tool is null || lastShot is not Mining.ShotRelease release)
-            return 0;
-
-        return Game1.options.useLegacySlingshotFiring
-            ? ShotGeometry.FlightSeconds(DecisionRules.LegacyShotUpdatesRemaining(release.Update, Game1.ticks), FixedFrameSeconds)
-            : DecisionRules.ShotChargeRemaining(release.Time, Game1.currentGameTime.TotalGameTime.TotalSeconds,
-                tool.GetRequiredChargeTime());
-    }
+    // Idle travel after a shot cannot pre-charge the next draw.
+    internal static double ShotChargeRemaining(Slingshot? tool, Mining.ShotRelease? lastShot) =>
+        tool?.GetRequiredChargeTime() ?? 0;
 
     internal static Point ShotAim(Vector2 origin, Point target)
     {
@@ -68,9 +92,9 @@ internal static class ExplosiveShotPlanner
         return boxes is not null ? boxes.ToArray() : [];
     }
 
-    internal static List<Point> RankShotTargets(GameLocation mine, IReadOnlyList<Point> byYield)
+    internal static List<Point> RankShotTargets(GameLocation mine, IReadOnlyList<Point> byYield, int maxTargets = MaxShotTargets)
     {
-        int cap = 2 * MaxShotTargets;
+        int cap = Math.Max(1, maxTargets);
         var result = new List<Point>(Math.Min(byYield.Count, cap));
         if (byYield.Count == 0)
             return result;
@@ -78,7 +102,7 @@ internal static class ExplosiveShotPlanner
         var buildings = mine.Map.GetLayer("Buildings");
         var added = new HashSet<Point>();
         var surfaceRegions = new HashSet<Point>();
-        int surfaceLimit = MaxShotTargets / 3;
+        int surfaceLimit = Math.Max(1, cap / 3);
         for (int i = 0; i < byYield.Count && result.Count < surfaceLimit; i++)
         {
             Point tile = byYield[i];
@@ -93,7 +117,7 @@ internal static class ExplosiveShotPlanner
         }
 
         var allRegions = new HashSet<Point>();
-        int regionLimit = MaxShotTargets / 2;
+        int regionLimit = Math.Max(1, cap / 2);
         for (int i = 0; i < byYield.Count && allRegions.Count < regionLimit; i++)
         {
             Point tile = byYield[i];
@@ -113,9 +137,11 @@ internal static class ExplosiveShotPlanner
     }
 
     internal static IEnumerable<ShotOption> FindShotOptions(GameLocation mine, Farmer farmer, Slingshot tool,
-        RouteMap routes, IEnumerable<Point> targets, int rangeTiles, int maxWalk, Func<Point, bool>? isRejectedStand = null)
+        RouteMap routes, IEnumerable<Point> targets, int rangeTiles, int maxWalk, Func<Point, bool>? isRejectedStand = null,
+        int maxTargets = MaxShotTargets, int maxTraces = MaxShotTraces)
     {
-        var standList = new List<(Point Tile, int Distance)>();
+        List<(Point Tile, int Distance)> standList = standListBuf;
+        standList.Clear();
         foreach (Point tile in routes.Tiles)
         {
             if (routes.TryGetNode(tile, out int distance, out _) && distance <= maxWalk
@@ -152,17 +178,32 @@ internal static class ExplosiveShotPlanner
 
         int bucketWidth = maxBx - minBx + 1;
         int bucketHeight = maxBy - minBy + 1;
-        var buckets = new List<int>?[bucketWidth * bucketHeight];
+        int bucketCount = bucketWidth * bucketHeight;
+        if (bucketArrayBuf.Length < bucketCount)
+            Array.Resize(ref bucketArrayBuf, bucketCount);
+        List<int>?[] buckets = bucketArrayBuf;
+        for (int i = 0; i < bucketCount; i++)
+            buckets[i]?.Clear();
+
         for (int i = 0; i < standList.Count; i++)
         {
             Point tile = standList[i].Tile;
             int idx = ((tile.Y >> BucketShift) - minBy) * bucketWidth + ((tile.X >> BucketShift) - minBx);
-            (buckets[idx] ??= []).Add(i);
+            (buckets[idx] ??= new List<int>(8)).Add(i);
         }
 
         Point farmerTile = farmer.TilePoint;
-        var originCache = new Vector2[standList.Count];
-        var hasOrigin = new bool[standList.Count];
+        if (originCacheBuf.Length < standList.Count)
+        {
+            originCacheBuf = new Vector2[standList.Count];
+            hasOriginBuf = new bool[standList.Count];
+        }
+        else
+        {
+            Array.Clear(hasOriginBuf, 0, standList.Count);
+        }
+        Vector2[] originCache = originCacheBuf;
+        bool[] hasOrigin = hasOriginBuf;
 
         Vector2 GetOrigin(int standIndex)
         {
@@ -178,10 +219,12 @@ internal static class ExplosiveShotPlanner
             return originCache[standIndex];
         }
 
-        var options = new List<(Point Tile, ShotApproach[] Stands)>(MaxShotTargets);
-        var hitBuffer = new List<int>(64);
+        int targetCap = Math.Max(1, maxTargets);
+        int traceCap = Math.Max(1, maxTraces);
+        var options = new List<(Point Tile, ShotApproach[] Stands)>(targetCap);
+        List<int> hitBuffer = hitBufferBuf;
         int inspectedTargets = 0;
-        int targetLimit = 2 * MaxShotTargets;
+        int targetLimit = 2 * targetCap;
         foreach (Point tile in targets)
         {
             if (inspectedTargets++ >= targetLimit)
@@ -192,7 +235,7 @@ internal static class ExplosiveShotPlanner
             if (approaches.Length > 0)
             {
                 options.Add((tile, approaches));
-                if (options.Count >= MaxShotTargets)
+                if (options.Count >= targetCap)
                     break;
             }
         }
@@ -201,10 +244,57 @@ internal static class ExplosiveShotPlanner
             yield break;
 
         Rectangle[] characterBoxes = CollectCharacterBoxes(mine);
-        var traced = new HashSet<(Point Stand, int X, int Y)>();
-        for (int approach = 0; approach < NearestShotApproaches + 8; approach++)
+        HashSet<(Point Stand, int X, int Y)> traced = tracedBuf;
+        traced.Clear();
+
+        // Phase 1: center aim (sample 0) from up to 2 best angles per target.
+        for (int approach = 0; approach < 2; approach++)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                var (tile, approaches) = options[i];
+                if (approach >= approaches.Length)
+                    continue;
+
+                var (stand, origin, distance) = approaches[approach];
+                Point target = ShotTargetPixel(origin, tile, sample: 0);
+                var (x, y) = ShotGeometry.Heading(target.X - (int)origin.X, target.Y - (int)origin.Y);
+                if ((x == 0 && y == 0) || !traced.Add((stand, x, y)))
+                    continue;
+
+                if (FindImpact(mine, farmer, tool, origin, ShotAim(origin, target), rangeTiles, characterBoxes) is { } impact)
+                    yield return new ShotOption(stand, target, impact, distance);
+                if (traced.Count >= traceCap)
+                    yield break;
+            }
+        }
+
+        // Phase 2: offset aim samples from the primary approach (handles wall/corner clips).
+        for (int sample = 1; sample < ShotGeometry.AimSamples; sample++)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                var (tile, approaches) = options[i];
+                var (stand, origin, distance) = approaches[0];
+                Point target = ShotTargetPixel(origin, tile, sample);
+                var (x, y) = ShotGeometry.Heading(target.X - (int)origin.X, target.Y - (int)origin.Y);
+                if ((x == 0 && y == 0) || !traced.Add((stand, x, y)))
+                    continue;
+
+                if (FindImpact(mine, farmer, tool, origin, ShotAim(origin, target), rangeTiles, characterBoxes) is { } impact)
+                    yield return new ShotOption(stand, target, impact, distance);
+                if (traced.Count >= traceCap)
+                    yield break;
+            }
+        }
+
+        // Phase 3: explore remaining angles and samples on sparse floors while trace budget remains.
+        for (int approach = 1; approach < NearestShotApproaches + 8; approach++)
         for (int sample = 0; sample < ShotGeometry.AimSamples; sample++)
         {
+            if (approach == 1 && sample == 0)
+                continue;
+
             for (int i = 0; i < options.Count; i++)
             {
                 var (tile, approaches) = options[i];
@@ -219,7 +309,7 @@ internal static class ExplosiveShotPlanner
 
                 if (FindImpact(mine, farmer, tool, origin, ShotAim(origin, target), rangeTiles, characterBoxes) is { } impact)
                     yield return new ShotOption(stand, target, impact, distance);
-                if (traced.Count == MaxShotTraces)
+                if (traced.Count >= traceCap)
                     yield break;
             }
         }
@@ -250,7 +340,7 @@ internal static class ExplosiveShotPlanner
             for (int bx = bx0; bx <= bx1; bx++)
             {
                 List<int>? bucket = buckets[rowOffset + (bx - minBx)];
-                if (bucket is null)
+                if (bucket is null || bucket.Count == 0)
                     continue;
 
                 int bucketMinX = bx << BucketShift;
@@ -370,15 +460,23 @@ internal static class ExplosiveShotPlanner
 
         Rectangle[] boxes = characterBoxes ?? CollectCharacterBoxes(mine);
         bool hasTerrain = mine.terrainFeatures.Length > 0;
-        if (Trace(19f * multiplier) is not { } slower || Trace(20f * multiplier) is not { } faster
-            || slower.Center != faster.Center)
+        if (Trace(19f * multiplier) is not { } slower || Trace(20f * multiplier) is not { } faster)
             return null;
 
-        return slower with
+        Point? secondary = null;
+        if (slower.Center != faster.Center)
         {
-            FlightUpdates = Math.Max(slower.FlightUpdates, faster.FlightUpdates),
-            EarliestFlightUpdates = Math.Min(slower.FlightUpdates, faster.FlightUpdates)
-        };
+            int chebyshev = Math.Max(Math.Abs(slower.Center.X - faster.Center.X), Math.Abs(slower.Center.Y - faster.Center.Y));
+            if (chebyshev != 1)
+                return null;
+            secondary = faster.Center;
+        }
+
+        return new ShotImpact(
+            slower.Center,
+            FlightUpdates: Math.Max(slower.FlightUpdates, faster.FlightUpdates),
+            EarliestFlightUpdates: Math.Min(slower.FlightUpdates, faster.FlightUpdates),
+            SecondaryCenter: secondary);
 
         ShotImpact? Trace(float speed)
         {
@@ -422,6 +520,396 @@ internal static class ExplosiveShotPlanner
             }
 
             return null;
+        }
+    }
+
+    internal static bool IsOutsideBlastDamage(Rectangle retreatBaseBox, Point tile, ShotImpact impact, int radius) =>
+        BlastGeometry.IsOutsideBlastDamage(retreatBaseBox, tile, BlastGeometry.BlastDamageArea(impact.Center, radius))
+        && (impact.SecondaryCenter is not Point alt
+            || BlastGeometry.IsOutsideBlastDamage(retreatBaseBox, tile, BlastGeometry.BlastDamageArea(alt, radius)));
+
+    internal static bool IsOutsideBlastDamage(Farmer farmer, Point tile, ShotImpact impact, int radius) =>
+        IsOutsideBlastDamage(BlastGeometry.RetreatCollisionBaseBox(farmer), tile, impact, radius);
+
+    internal static bool IntersectsBlastDamage(Rectangle box, ShotImpact impact, int radius) =>
+        BlastGeometry.BlastDamageArea(impact.Center, radius).Intersects(box)
+        || (impact.SecondaryCenter is Point alt && BlastGeometry.BlastDamageArea(alt, radius).Intersects(box));
+
+    internal static int ConservativeDamage(Rectangle box, ShotImpact impact, int radius, int blastDamage)
+    {
+        if (blastDamage <= 0)
+            return 0;
+
+        int damageA = BlastGeometry.BlastDamageArea(impact.Center, radius).Intersects(box) ? blastDamage : 0;
+        int damageB = impact.SecondaryCenter is Point alt
+            && BlastGeometry.BlastDamageArea(alt, radius).Intersects(box)
+            ? blastDamage : 0;
+        return Math.Max(damageA, damageB);
+    }
+
+    internal static int ConservativeDamageAtTile(Rectangle retreatBaseBox, Point tile, ShotImpact impact, int radius, int blastDamage)
+    {
+        if (blastDamage <= 0)
+            return 0;
+
+        int damageA = BlastGeometry.IsOutsideBlastDamage(retreatBaseBox, tile, BlastGeometry.BlastDamageArea(impact.Center, radius))
+            ? 0 : blastDamage;
+        int damageB = impact.SecondaryCenter is Point alt
+            && !BlastGeometry.IsOutsideBlastDamage(retreatBaseBox, tile, BlastGeometry.BlastDamageArea(alt, radius))
+            ? blastDamage : 0;
+        return Math.Max(damageA, damageB);
+    }
+
+    internal static Point[] ConservativeCoveredStones(
+        ShotImpact impact,
+        int radius,
+        Point[] offsets,
+        int mapHeight,
+        IReadOnlyDictionary<Point, double> values,
+        out double conservativeValue,
+        IReadOnlySet<Point>? reservedStones = null)
+    {
+        List<Point> buffer = stoneBufferBuf;
+        CollectConservativeCovered(null, null, impact, radius, offsets, mapHeight, values, buffer,
+            out conservativeValue, out _, reservedStones);
+        return buffer.Count > 0 ? buffer.ToArray() : [];
+    }
+
+    internal static List<ShotCandidate> FindShotCandidates(
+        GameLocation mine,
+        Farmer farmer,
+        Slingshot tool,
+        RouteMap routes,
+        IReadOnlyDictionary<Point, double> allBreakableStones,
+        BlastGeometry.StoneGrid stoneGrid,
+        int radius,
+        int rangeTiles,
+        int maxWalk = int.MaxValue,
+        Func<Point, bool>? isRejectedStand = null,
+        IReadOnlySet<Point>? reservedStones = null,
+        bool includeExitOnlyShots = false,
+        int maxApproachesPerImpact = 3,
+        int maxShotTargets = MaxShotTargets,
+        int maxShotTraces = MaxShotTraces)
+    {
+        var results = new List<ShotCandidate>();
+        if (maxApproachesPerImpact <= 0 || allBreakableStones.Count == 0)
+            return results;
+
+        var back = mine.Map.GetLayer("Back");
+        if (back is null)
+            return results;
+
+        int mapWidth = back.LayerWidth;
+        int mapHeight = back.LayerHeight;
+        Point[] offsets = BlastGeometry.BlastOffsets(radius);
+
+        int gridSize = mapWidth * mapHeight;
+        if (centerMarkBuf.Length < gridSize)
+            centerMarkBuf = new bool[gridSize];
+        List<Point> candidateCenters = candidateCentersBuf;
+        BlastGeometry.CollectCentersCoveringAnyStone(allBreakableStones, radius, offsets, mapWidth, mapHeight, centerMarkBuf, candidateCenters);
+        if (candidateCenters.Count == 0)
+            return results;
+
+        int maxY = mapHeight - 1;
+        Point origin = routes.Origin;
+        List<(Point Center, double Value, int StoneCount, int DistSq)> scoredCenters = scoredCentersBuf;
+        scoredCenters.Clear();
+        for (int i = 0; i < candidateCenters.Count; i++)
+        {
+            Point center = candidateCenters[i];
+            int startX = Math.Max(0, center.X - radius);
+            int startY = Math.Max(0, center.Y - radius);
+            double totalValue = 0;
+            int stoneCount = 0;
+            int lastX = -1;
+            int lastY = -1;
+            for (int j = 0; j < offsets.Length; j++)
+            {
+                Point offset = offsets[j];
+                int tx = startX + offset.X;
+                int ty = startY + offset.Y;
+                if (ty > maxY)
+                    ty = maxY;
+                if (tx == lastX && ty == lastY)
+                    continue;
+                lastX = tx;
+                lastY = ty;
+
+                int sIdx = stoneGrid.GetStoneIndex(tx, ty);
+                if (sIdx < 0)
+                    continue;
+
+                double value = stoneGrid.GetStoneValue(sIdx);
+                if (value > 0.0)
+                    totalValue += value;
+                stoneCount++;
+            }
+
+            if (stoneCount == 0)
+                continue;
+
+            int dx = center.X - origin.X;
+            int dy = center.Y - origin.Y;
+            scoredCenters.Add((center, totalValue, stoneCount, dx * dx + dy * dy));
+        }
+
+        if (scoredCenters.Count == 0)
+            return results;
+
+        scoredCenters.Sort(static (first, second) =>
+        {
+            int cmp = second.Value.CompareTo(first.Value);
+            if (cmp != 0)
+                return cmp;
+            cmp = second.StoneCount.CompareTo(first.StoneCount);
+            return cmp != 0 ? cmp : first.DistSq.CompareTo(second.DistSq);
+        });
+
+        int targetCap = Math.Max(1, maxShotTargets);
+        int traceCap = Math.Max(1, maxShotTraces);
+        int poolCount = Math.Min(scoredCenters.Count, targetCap * 2);
+        var orderedCenters = new Point[poolCount];
+        for (int i = 0; i < poolCount; i++)
+            orderedCenters[i] = scoredCenters[i].Center;
+
+        List<Point> targetOrder = RankShotTargets(mine, orderedCenters, targetCap);
+        var byCenter = new Dictionary<Point, Dictionary<Point, ShotCandidate>>();
+        List<Point> stoneBuffer = stoneBufferBuf;
+
+        foreach (var (stand, aim, impact, distance) in FindShotOptions(mine, farmer, tool, routes,
+            targetOrder, rangeTiles, maxWalk, isRejectedStand, maxTargets: targetCap, maxTraces: traceCap))
+        {
+            if (!mine.isTileOnMap(impact.Center.ToVector2())
+                || (impact.SecondaryCenter is Point secondaryCenter && !mine.isTileOnMap(secondaryCenter.ToVector2())))
+                continue;
+
+            CollectConservativeCovered(mine, stoneGrid, impact, radius, offsets, mapHeight, allBreakableStones, stoneBuffer,
+                out double conservativeValue, out int exitStoneCount, reservedStones, includeExitOnlyStones: includeExitOnlyShots);
+            if (stoneBuffer.Count == 0 && (!includeExitOnlyShots || exitStoneCount == 0))
+                continue;
+
+            if (!byCenter.TryGetValue(impact.Center, out var byStand))
+                byCenter.Add(impact.Center, byStand = []);
+
+            if (byStand.TryGetValue(stand, out ShotCandidate existing)
+                && !IsBetterShotFromSameStand(conservativeValue, exitStoneCount, impact.SecondaryCenter is null, existing))
+                continue;
+
+            byStand[stand] = new ShotCandidate(
+                stand,
+                impact.Center,
+                impact.SecondaryCenter,
+                aim,
+                impact.FlightUpdates,
+                impact.EarliestFlightUpdates,
+                stoneBuffer.Count > 0 ? stoneBuffer.ToArray() : [],
+                conservativeValue,
+                exitStoneCount,
+                distance);
+        }
+
+        List<ShotCandidate> orderedApproaches = orderedApproachesBuf;
+        Span<Point> selectedStands = maxApproachesPerImpact <= 8
+            ? stackalloc Point[maxApproachesPerImpact]
+            : new Point[maxApproachesPerImpact];
+
+        foreach (var byStand in byCenter.Values)
+        {
+            orderedApproaches.Clear();
+            foreach (ShotCandidate candidate in byStand.Values)
+                orderedApproaches.Add(candidate);
+
+            orderedApproaches.Sort(static (first, second) =>
+            {
+                int cmp = first.Distance.CompareTo(second.Distance);
+                if (cmp != 0)
+                    return cmp;
+                cmp = second.ConservativeValue.CompareTo(first.ConservativeValue);
+                if (cmp != 0)
+                    return cmp;
+                return second.ExitStoneCount.CompareTo(first.ExitStoneCount);
+            });
+
+            int count = 0;
+            for (int i = 0; i < orderedApproaches.Count; i++)
+            {
+                ShotCandidate candidate = orderedApproaches[i];
+                bool overlaps = false;
+                for (int j = 0; j < count; j++)
+                {
+                    if (Mining.SameApproach(selectedStands[j], candidate.Stand))
+                    {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (overlaps)
+                    continue;
+
+                results.Add(candidate);
+                selectedStands[count++] = candidate.Stand;
+                if (count >= maxApproachesPerImpact)
+                    break;
+            }
+        }
+
+        return results;
+    }
+
+    private static bool IsBetterShotFromSameStand(double value, int exitStoneCount, bool exactImpact, ShotCandidate existing)
+    {
+        if (value != existing.ConservativeValue)
+            return value > existing.ConservativeValue;
+        if (exitStoneCount != existing.ExitStoneCount)
+            return exitStoneCount > existing.ExitStoneCount;
+        return exactImpact && existing.SecondaryCenter.HasValue;
+    }
+
+    private static void CollectConservativeCovered(
+        GameLocation? mine,
+        BlastGeometry.StoneGrid? stoneGrid,
+        ShotImpact impact,
+        int radius,
+        Point[] offsets,
+        int mapHeight,
+        IReadOnlyDictionary<Point, double> values,
+        List<Point> buffer,
+        out double conservativeValue,
+        out int exitStoneCount,
+        IReadOnlySet<Point>? reservedStones,
+        bool includeExitOnlyStones = false)
+    {
+        buffer.Clear();
+        conservativeValue = 0;
+        exitStoneCount = 0;
+
+        int maxY = mapHeight - 1;
+        bool hasSecondary = impact.SecondaryCenter.HasValue;
+        int startBX = 0;
+        int startBY = 0;
+        int span = 2 * radius + 1;
+        ulong maskB = 0;
+        HashSet<Point>? setB = null;
+
+        if (hasSecondary)
+        {
+            Point alt = impact.SecondaryCenter.GetValueOrDefault();
+            startBX = Math.Max(0, alt.X - radius);
+            startBY = Math.Max(0, alt.Y - radius);
+            if (radius <= 3)
+            {
+                int lastBX = -1;
+                int lastBY = -1;
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    Point offset = offsets[i];
+                    int bx = startBX + offset.X;
+                    int by = startBY + offset.Y;
+                    if (by > maxY)
+                        by = maxY;
+                    if (bx == lastBX && by == lastBY)
+                        continue;
+                    lastBX = bx;
+                    lastBY = by;
+
+                    int rx = bx - startBX;
+                    int ry = by - startBY;
+                    if ((uint)rx < (uint)span && (uint)ry < (uint)span)
+                        maskB |= 1UL << (ry * span + rx);
+                }
+            }
+            else
+            {
+                setB = new HashSet<Point>(offsets.Length);
+                int lastBX = -1;
+                int lastBY = -1;
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    Point offset = offsets[i];
+                    int bx = startBX + offset.X;
+                    int by = startBY + offset.Y;
+                    if (by > maxY)
+                        by = maxY;
+                    if (bx == lastBX && by == lastBY)
+                        continue;
+                    lastBX = bx;
+                    lastBY = by;
+                    setB.Add(new Point(bx, by));
+                }
+            }
+        }
+
+        int startAX = Math.Max(0, impact.Center.X - radius);
+        int startAY = Math.Max(0, impact.Center.Y - radius);
+        int lastAX = -1;
+        int lastAY = -1;
+        for (int i = 0; i < offsets.Length; i++)
+        {
+            Point offset = offsets[i];
+            int tx = startAX + offset.X;
+            int ty = startAY + offset.Y;
+            if (ty > maxY)
+                ty = maxY;
+            if (tx == lastAX && ty == lastAY)
+                continue;
+            lastAX = tx;
+            lastAY = ty;
+
+            if (hasSecondary)
+            {
+                if (setB is null)
+                {
+                    int rx = tx - startBX;
+                    int ry = ty - startBY;
+                    if ((uint)rx >= (uint)span || (uint)ry >= (uint)span || (maskB & (1UL << (ry * span + rx))) == 0)
+                        continue;
+                }
+                else if (!setB.Contains(new Point(tx, ty)))
+                {
+                    continue;
+                }
+            }
+
+            Point tile = new(tx, ty);
+            if (stoneGrid is not null)
+            {
+                int sIdx = stoneGrid.GetStoneIndex(tx, ty);
+                if (sIdx >= 0)
+                {
+                    double value = stoneGrid.GetStoneValue(sIdx);
+                    if (value > 0.0 || includeExitOnlyStones)
+                        buffer.Add(tile);
+                    if (value > 0.0)
+                        conservativeValue += value;
+                    exitStoneCount++;
+                }
+                else if (mine is not null && reservedStones?.Contains(tile) != true
+                    && mine.Objects.TryGetValue(tile.ToVector2(), out var obj) && obj.IsBreakableStone())
+                {
+                    if (includeExitOnlyStones)
+                        buffer.Add(tile);
+                    exitStoneCount++;
+                }
+                continue;
+            }
+
+            if (reservedStones?.Contains(tile) == true)
+                continue;
+
+            if (values.TryGetValue(tile, out double val))
+            {
+                buffer.Add(tile);
+                conservativeValue += val;
+                exitStoneCount++;
+            }
+            else if (mine is not null && mine.Objects.TryGetValue(tile.ToVector2(), out var obj) && obj.IsBreakableStone())
+            {
+                if (includeExitOnlyStones)
+                    buffer.Add(tile);
+                exitStoneCount++;
+            }
         }
     }
 }

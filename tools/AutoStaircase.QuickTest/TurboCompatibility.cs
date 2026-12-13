@@ -16,6 +16,7 @@ internal static class TurboCompatibility
 
     private static Action<Game1, GameTime> runInstanceUpdate = null!;
     private static PhaseSpeed? phaseSpeed;
+    internal static bool BenchmarkActive;
 
     internal static void Apply(IModRegistry mods, IMonitor monitor, ITranslationHelper translation, string patchId,
         QuickTestConfig config)
@@ -34,6 +35,7 @@ internal static class TurboCompatibility
             ?? throw new InvalidOperationException("QuickTest could not find GameRunner.Update(GameTime) for Turbo 1.1.0.");
         runInstanceUpdate = InstanceUpdate.CreateDelegate<Action<Game1, GameTime>>();
         new Harmony(patchId).Patch(runnerUpdate,
+            prefix: new HarmonyMethod(typeof(TurboCompatibility), nameof(ForceUnpausedPrefix)),
             transpiler: new HarmonyMethod(typeof(TurboCompatibility), nameof(RedirectInstanceUpdate)));
         monitor.Log("Connected Turbo 1.1.0 to the QuickTest game loop.", LogLevel.Trace);
 
@@ -59,6 +61,23 @@ internal static class TurboCompatibility
         calls[0].opcode = OpCodes.Call;
         calls[0].operand = AccessTools.DeclaredMethod(typeof(TurboCompatibility), nameof(RunInstanceUpdate));
         return code;
+    }
+
+    private static void ForceUnpausedPrefix()
+    {
+        if (!BenchmarkActive)
+            return;
+
+        if (Game1.options is not null)
+            Game1.options.pauseWhenOutOfFocus = false;
+        if (GameRunner.instance?.gameInstances is { } instances)
+        {
+            for (int i = 0; i < instances.Count; i++)
+            {
+                if (instances[i].instanceOptions is not null)
+                    instances[i].instanceOptions.pauseWhenOutOfFocus = false;
+            }
+        }
     }
 
     private static void RunInstanceUpdate(Game1 game, GameTime gameTime)
@@ -91,4 +110,7 @@ internal static class TurboCompatibility
 public interface IAutomationStatus
 {
     bool? GetMiningActivity();
+    bool StartContinuous();
+    void StopAutomation();
+    double GetLastUpdateMilliseconds();
 }

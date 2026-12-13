@@ -81,20 +81,18 @@ internal static class Stairs
         && mine.isTileOnClearAndSolidGround(tile.ToVector2())
         && mine.doesTileHaveProperty(tile.X, tile.Y, "Type", "Back") == "Stone";
 
-    internal static bool TryPlace(MineShaft mine, Farmer farmer, Point tile)
+    internal static bool TryPlace(ToolControls controls, MineShaft mine, Farmer farmer, Point tile)
     {
         StardewObject? stair = FindStair(farmer);
-        if (stair is null || !CanInteract(mine, farmer) || !IsWithinReach(farmer, tile) || !CanPlace(mine, farmer, tile, stair))
+        if (stair is null || !CanInteract(mine, farmer) || !IsWithinReach(farmer, tile) || !CanPlace(mine, farmer, tile, stair)
+            || !controls.TryHold(farmer, stair) || !ReferenceEquals(farmer.ActiveObject, stair))
             return false;
 
         // The generic placement utility can report a handled click when placementAction declines.
         if (!stair.placementAction(mine, tile.X * Game1.tileSize, tile.Y * Game1.tileSize, farmer))
             return false;
 
-        if (ReferenceEquals(farmer.ActiveObject, stair))
-            farmer.reduceActiveItemByOne();
-        else
-            farmer.Items.Reduce(stair, 1);
+        farmer.reduceActiveItemByOne();
 
         return true;
     }
@@ -107,9 +105,8 @@ internal static class Stairs
             || !HasExitAt(mine, exit))
             return false;
 
-        return exit.IsShaft
-            ? mine.answerDialogueAction("Shaft_Jump", Array.Empty<string>())
-            : Game1.tryToCheckAt(tile.ToVector2(), farmer);
+        return Game1.tryToCheckAt(tile.ToVector2(), farmer)
+            && (!exit.IsShaft || (Game1.activeClickableMenu is DialogueBox && mine.lastQuestionKey == "Shaft"));
     }
 
     internal static (int Levels, int Damage) ForecastShaft(MineShaft mine, bool predictDepth)
@@ -136,11 +133,11 @@ internal static class Stairs
         if (string.Join("#", dialogue.dialogues) != Game1.content.LoadString($"Strings\\Locations:{key}", levels))
             return false;
 
-        dialogue.closeDialogue();
-        return true;
+        dialogue.receiveLeftClick(0, 0);
+        return Game1.activeClickableMenu != dialogue;
     }
 
-    private static StardewObject? FindStair(Farmer farmer)
+    internal static StardewObject? FindStair(Farmer farmer)
     {
         var items = farmer.Items;
         int count = items.Count;
@@ -168,6 +165,7 @@ internal static class Stairs
 
     private static bool CanInteract(MineShaft mine, Farmer farmer) =>
         ReferenceEquals(farmer, Game1.player) && ReferenceEquals(mine, Game1.currentLocation)
+        && !IsInputLocked(farmer) && !farmer.canOnlyWalk && !farmer.FarmerSprite.PauseForSingleAnimation
         && farmer.CanMove && !farmer.UsingTool && !farmer.isEating && !farmer.onBridge.Value
         && !Game1.isWarping
         && Game1.activeClickableMenu is null && !Game1.dialogueUp && !Game1.eventUp && !Game1.fadeToBlack;

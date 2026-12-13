@@ -1,29 +1,13 @@
 using System;
-using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Locations;
-using xTile.Tiles;
+using StardewValley.Objects;
 
 namespace AutoStaircase;
 
 internal sealed partial class Navigation
 {
-    private readonly record struct TopologySignature(
-        int ObjectsLength,
-        int OverlayObjectsCount,
-        int TerrainFeaturesLength,
-        int FurnitureCount,
-        int ResourceClumpsHash,
-        int LargeTerrainFeaturesHash,
-        int BackHash,
-        int BuildingsHash,
-        int SpecialHash,
-        int FarmerWidth,
-        int FarmerHeight,
-        int FarmerOffsetX,
-        int FarmerOffsetY);
-
     internal sealed class LocationCollision(GameLocation location, Farmer farmer, Rectangle[] characterObstacles)
     {
         private readonly Rectangle farmerBox = farmer.GetBoundingBox();
@@ -42,7 +26,8 @@ internal sealed partial class Navigation
             Vector2 position = tile.ToVector2();
             // The hypothetical tile lacks its stone, but retains terrain, walls, and map barriers.
             Point center = TileCenter(tile);
-            return location.Objects.TryGetValue(position, out var stone) && stone.IsBreakableStone()
+            return location.Objects.TryGetValue(position, out var obj)
+                && (obj.IsBreakableStone() || obj is BreakableContainer || obj.IsWeeds())
                 && !HasPersistentBlock(tile, CollisionMask.Objects)
                 && !CharacterBlocksAt(center)
                 && !(location is VolcanoDungeon volcano && VolcanoWaterBlocks(volcano, BoxAt(center)))
@@ -199,160 +184,6 @@ internal sealed partial class Navigation
         }
     }
 
-    private static TopologySignature ComputeTopologySignature(GameLocation location, Farmer farmer)
-    {
-        int objectsHash = location.Objects.Length;
-        foreach (var pair in location.Objects.Pairs)
-        {
-            objectsHash ^= HashCode.Combine((int)pair.Key.X, (int)pair.Key.Y,
-                RuntimeHelpers.GetHashCode(pair.Value), pair.Value.isPassable());
-        }
-
-        int overlayHash = location.overlayObjects.Count;
-        foreach (var pair in location.overlayObjects)
-        {
-            overlayHash ^= HashCode.Combine((int)pair.Key.X, (int)pair.Key.Y,
-                RuntimeHelpers.GetHashCode(pair.Value), pair.Value.isPassable());
-        }
-
-        int terrainHash = location.terrainFeatures.Length;
-        foreach (var pair in location.terrainFeatures.Pairs)
-        {
-            terrainHash ^= HashCode.Combine((int)pair.Key.X, (int)pair.Key.Y,
-                RuntimeHelpers.GetHashCode(pair.Value), pair.Value.isPassable());
-        }
-
-        int furnitureHash = location.furniture.Count;
-        for (int i = 0; i < location.furniture.Count; i++)
-        {
-            var piece = location.furniture[i];
-            Rectangle box = piece.GetBoundingBox();
-            furnitureHash = HashCode.Combine(furnitureHash, box.X, box.Y, box.Width, box.Height,
-                piece.isPassable());
-        }
-
-        int resourceClumpsHash = location.resourceClumps.Count;
-        for (int i = 0; i < location.resourceClumps.Count; i++)
-        {
-            var clump = location.resourceClumps[i];
-            Rectangle box = clump.getBoundingBox();
-            resourceClumpsHash = HashCode.Combine(resourceClumpsHash, box.X, box.Y, box.Width, box.Height,
-                clump.parentSheetIndex.Value);
-        }
-
-        int largeFeaturesHash = location.largeTerrainFeatures.Count;
-        for (int i = 0; i < location.largeTerrainFeatures.Count; i++)
-        {
-            var feature = location.largeTerrainFeatures[i];
-            Rectangle box = feature.getBoundingBox();
-            largeFeaturesHash = HashCode.Combine(largeFeaturesHash, box.X, box.Y, box.Width, box.Height,
-                feature.isPassable());
-        }
-
-        int backHash = 0;
-        int buildingsHash = 0;
-        int specialHash = 0;
-        var back = location.Map?.GetLayer("Back");
-        if (back is not null)
-        {
-            int width = back.LayerWidth;
-            int height = back.LayerHeight;
-            var tiles = back.Tiles;
-            backHash = HashCode.Combine(width, height);
-            for (int y = 0; y < height; y++)
-            {
-                for (int x = 0; x < width; x++)
-                {
-                    Tile? tile = tiles[x, y];
-                    if (tile is not null)
-                    {
-                        int tileIndex = tile is StaticTile ? tile.TileIndex : -1;
-                        backHash = unchecked(backHash * 31
-                            + ((x * 73856093) ^ (y * 19349663) ^ RuntimeHelpers.GetHashCode(tile)
-                                ^ (tileIndex * 83492791) ^ tile.Properties.Count));
-                    }
-                }
-            }
-        }
-
-        var buildings = location.Map?.GetLayer("Buildings");
-        if (buildings is not null)
-        {
-            int width = buildings.LayerWidth;
-            int height = buildings.LayerHeight;
-            var tiles = buildings.Tiles;
-            buildingsHash = HashCode.Combine(width, height);
-            for (int y = 0; y < height; y++)
-            {
-                for (int x = 0; x < width; x++)
-                {
-                    Tile? tile = tiles[x, y];
-                    if (tile is not null)
-                    {
-                        int tileIndex = tile is StaticTile ? tile.TileIndex : -1;
-                        buildingsHash = unchecked(buildingsHash * 31
-                            + ((x * 73856093) ^ (y * 19349663) ^ RuntimeHelpers.GetHashCode(tile)
-                                ^ (tileIndex * 83492791) ^ tile.Properties.Count));
-                    }
-                }
-            }
-        }
-
-        if (location is MineShaft mine)
-        {
-            specialHash = HashCode.Combine(mine.mineLevel, mine.ladderHasSpawned);
-        }
-        else if (location is VolcanoDungeon volcano)
-        {
-            specialHash = HashCode.Combine(volcano.level.Value, volcano.warps.Count, volcano.dwarfGates.Count);
-            for (int i = 0; i < volcano.warps.Count; i++)
-            {
-                Warp warp = volcano.warps[i];
-                if (!warp.npcOnly.Value)
-                    specialHash = HashCode.Combine(specialHash, warp.X, warp.Y);
-            }
-            for (int i = 0; i < volcano.dwarfGates.Count; i++)
-            {
-                DwarfGate gate = volcano.dwarfGates[i];
-                specialHash = HashCode.Combine(specialHash, gate.tilePosition.Value.X, gate.tilePosition.Value.Y,
-                    gate.localOpened);
-            }
-            if (volcano.waterTiles is not null && back is not null)
-            {
-                int width = back.LayerWidth;
-                int height = back.LayerHeight;
-                for (int y = 0; y < height; y++)
-                {
-                    for (int x = 0; x < width; x++)
-                    {
-                        if (volcano.isWaterTile(x, y))
-                        {
-                            specialHash = unchecked(specialHash * 31
-                                + ((x * 73856093) ^ (y * 19349663) ^ (volcano.IsCooledLava(x, y) ? 1 : 2)));
-                        }
-                    }
-                }
-            }
-        }
-
-        Rectangle farmerBox = farmer.GetBoundingBox();
-        Point standing = farmer.StandingPixel;
-        return new TopologySignature(
-            objectsHash,
-            overlayHash,
-            terrainHash,
-            furnitureHash,
-            resourceClumpsHash,
-            largeFeaturesHash,
-            backHash,
-            buildingsHash,
-            specialHash,
-            farmerBox.Width,
-            farmerBox.Height,
-            farmerBox.X - standing.X,
-            farmerBox.Y - standing.Y);
-    }
-
     private static bool VolcanoWarpBlocks(VolcanoDungeon volcano, Farmer farmer, Rectangle box, Point? permittedVolcanoWarp) =>
         volcano.isCollidingWithWarp(box, farmer) is Warp warp && new Point(warp.X, warp.Y) != permittedVolcanoWarp;
 
@@ -360,7 +191,7 @@ internal sealed partial class Navigation
         CharactersBlock(box, obstacles)
         || location.isCollidingPosition(box, Game1.viewport, isFarmer: true, 0, glider: false,
             farmer, pathfinding, skipCollisionEffects: true)
-        || (location is VolcanoDungeon volcano && VolcanoWaterBlocks(volcano, box));
+        || (location is VolcanoDungeon volcano && WalkabilityGrid.VolcanoWaterBlocks(volcano, box));
 
     private static bool CharactersBlock(Rectangle box, Rectangle[] obstacles)
     {
@@ -373,18 +204,8 @@ internal sealed partial class Navigation
         return false;
     }
 
-    private static bool VolcanoWaterBlocks(VolcanoDungeon volcano, Rectangle box)
-    {
-        // Cooling retains the water marker, while the unlocked entrance bridge removes it.
-        for (int y = box.Top / TileSize; y <= (box.Bottom - 1) / TileSize; y++)
-        for (int x = box.Left / TileSize; x <= (box.Right - 1) / TileSize; x++)
-        {
-            if (volcano.isWaterTile(x, y) && !volcano.IsCooledLava(x, y))
-                return true;
-        }
-
-        return false;
-    }
+    private static bool VolcanoWaterBlocks(VolcanoDungeon volcano, Rectangle box) =>
+        WalkabilityGrid.VolcanoWaterBlocks(volcano, box);
 
     internal static bool HasImpassableBorderTerrain(GameLocation location, Rectangle area)
     {

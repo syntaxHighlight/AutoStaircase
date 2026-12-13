@@ -1,42 +1,17 @@
-using System.Linq;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Projectiles;
-using StardewValley.Tools;
 
 namespace AutoStaircase;
 
 internal static class SlingshotFire
 {
-    internal static Projectile? TryFire(GameLocation location, ToolControls.Selection selection, Point aim, Vector2 faceToward)
-    {
-        Farmer farmer = selection.Farmer;
-        var tool = (Slingshot)selection.Tool;
-        string ammoId = tool.attachments[0].QualifiedItemId;
-        var existing = location.projectiles.ToHashSet();
-        Farmer previousUser = tool.lastUser;
-        Point previousAim = tool.aimPos.Value;
-        double previousPull = tool.pullStartTime;
-        bool previousSound = tool.canPlaySound;
+    // Native PerformFire samples the live cursor on release. SMAPI exposes button
+    // holds, but no per-input cursor override. Don't reserve ammo or begin a draw
+    // until both the release aim and manual handoff can be guaranteed.
+    internal const int RangeTiles = 0;
+    internal static bool Available => false;
 
-        try
-        {
-            // Supply the aim in world coordinates and prevent the native mouse refresh.
-            tool.lastUser = null;
-            tool.aimPos.Value = aim;
-            tool.pullStartTime = Game1.currentGameTime.TotalGameTime.TotalSeconds - tool.GetRequiredChargeTime();
-            tool.canPlaySound = false;
-            farmer.faceGeneralDirection(faceToward, 0, false, false);
-            tool.PerformFire(location, farmer);
-            return location.projectiles.FirstOrDefault(projectile => projectile.itemId.Value == ammoId
-                && !existing.Contains(projectile) && projectile.theOneWhoFiredMe.Get(location) == farmer);
-        }
-        finally
-        {
-            tool.lastUser = previousUser;
-            tool.aimPos.Value = previousAim;
-            tool.pullStartTime = previousPull;
-            tool.canPlaySound = previousSound;
-        }
-    }
+    internal static Projectile? TryFire(GameLocation location, ToolControls.Selection selection,
+        Point aim, Vector2 faceToward) => null;
 }

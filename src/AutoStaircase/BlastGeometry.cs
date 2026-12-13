@@ -107,14 +107,6 @@ internal static class BlastGeometry
         return covered?.ToArray() ?? [];
     }
 
-    internal static void CollectCentersCoveringTile(Point tile, int radius, Point[] offsets,
-        int mapWidth, int mapHeight, bool[]? filterMask, bool[] markBuffer, List<Point> output)
-    {
-        output.Clear();
-        MarkCentersCoveringTile(tile, radius, offsets, mapWidth, mapHeight, filterMask, markBuffer, output);
-        ClearMarks(markBuffer, mapWidth, output);
-    }
-
     internal static void CollectCentersCoveringAnyStone(IReadOnlyDictionary<Point, double> stones, int radius,
         Point[] offsets, int mapWidth, int mapHeight, bool[] markBuffer, List<Point> output)
     {
@@ -218,65 +210,110 @@ internal static class BlastGeometry
 
     internal sealed class StoneGrid
     {
-        private readonly int minX;
-        private readonly int minY;
-        private readonly int maxX;
-        private readonly int maxY;
-        private readonly int width;
-        private readonly int height;
-        private readonly double[] values;
+        private int minX;
+        private int minY;
+        private int maxX;
+        private int maxY;
+        private int width;
+        private int height;
+        private int[] indices = Array.Empty<int>();
+        private double[] values = Array.Empty<double>();
 
-        private StoneGrid(int minX, int minY, int maxX, int maxY, double[] values)
+        internal bool TryPopulate(
+            IReadOnlyDictionary<Point, double> stones,
+            int mapWidth,
+            int mapHeight,
+            Dictionary<Point, int> stoneIndexMap,
+            out double[] stoneValues)
         {
-            this.minX = minX;
-            this.minY = minY;
-            this.maxX = maxX;
-            this.maxY = maxY;
-            width = maxX - minX + 1;
-            height = maxY - minY + 1;
-            this.values = values;
-        }
-
-        internal static StoneGrid? TryBuild(IReadOnlyDictionary<Point, double> stones, int mapWidth, int mapHeight)
-        {
+            stoneIndexMap.Clear();
             if (stones.Count == 0)
-                return null;
+            {
+                width = 0;
+                height = 0;
+                values = Array.Empty<double>();
+                stoneValues = values;
+                return false;
+            }
 
-            int minX = int.MaxValue;
-            int minY = int.MaxValue;
-            int maxX = int.MinValue;
-            int maxY = int.MinValue;
+            int loX = int.MaxValue;
+            int loY = int.MaxValue;
+            int hiX = int.MinValue;
+            int hiY = int.MinValue;
             foreach (Point tile in stones.Keys)
             {
                 if ((uint)tile.X >= (uint)mapWidth || (uint)tile.Y >= (uint)mapHeight)
                     continue;
-                if (tile.X < minX) minX = tile.X;
-                if (tile.X > maxX) maxX = tile.X;
-                if (tile.Y < minY) minY = tile.Y;
-                if (tile.Y > maxY) maxY = tile.Y;
+                if (tile.X < loX) loX = tile.X;
+                if (tile.X > hiX) hiX = tile.X;
+                if (tile.Y < loY) loY = tile.Y;
+                if (tile.Y > hiY) hiY = tile.Y;
             }
 
-            if (minX > maxX)
-                return null;
-
-            int width = maxX - minX + 1;
-            int height = maxY - minY + 1;
-            double[] grid = new double[width * height];
-            Array.Fill(grid, double.NaN);
-            foreach (var (tile, value) in stones)
+            if (loX > hiX)
             {
-                if ((uint)tile.X >= (uint)mapWidth || (uint)tile.Y >= (uint)mapHeight)
-                    continue;
-                grid[(tile.Y - minY) * width + (tile.X - minX)] = value;
+                width = 0;
+                height = 0;
+                values = Array.Empty<double>();
+                stoneValues = values;
+                return false;
             }
 
-            return new StoneGrid(minX, minY, maxX, maxY, grid);
+            minX = loX;
+            minY = loY;
+            maxX = hiX;
+            maxY = hiY;
+            width = hiX - loX + 1;
+            height = hiY - loY + 1;
+
+            int gridSize = width * height;
+            if (indices.Length < gridSize)
+                indices = new int[gridSize];
+            Array.Fill(indices, -1, 0, gridSize);
+
+            stoneValues = new double[stones.Count];
+            int sIdx = 0;
+            foreach (var (tile, val) in stones)
+            {
+                stoneIndexMap[tile] = sIdx;
+                stoneValues[sIdx] = val;
+                if ((uint)tile.X < (uint)mapWidth && (uint)tile.Y < (uint)mapHeight)
+                    indices[(tile.Y - loY) * width + (tile.X - loX)] = sIdx;
+                sIdx++;
+            }
+
+            values = stoneValues;
+            return true;
         }
 
-        internal bool TryCollectCovered(Point center, int radius, Point[] offsets, int mapHeight,
-            int cost, int minimumNet, int findExitMinStones, bool findExit, Point? routeRock,
-            List<Point> buffer, out Point[] covered, out double net)
+        internal int GetStoneIndex(int tx, int ty)
         {
+            int gx = tx - minX;
+            int gy = ty - minY;
+            if ((uint)gx >= (uint)width || (uint)gy >= (uint)height)
+                return -1;
+            return indices[gy * width + gx];
+        }
+
+        internal double GetStoneValue(int stoneIndex) => values[stoneIndex];
+
+        internal bool TryCollectCovered(
+            Point center,
+            int radius,
+            Point[] offsets,
+            int mapHeight,
+            List<int> indexBuffer,
+            out double grossValue,
+            out double sumX,
+            out double sumY,
+            Func<Point, bool>? guaranteedExitPred,
+            out bool guaranteedExit)
+        {
+            grossValue = 0.0;
+            sumX = 0.0;
+            sumY = 0.0;
+            guaranteedExit = false;
+
             int startX = Math.Max(0, center.X - radius);
             int startY = Math.Max(0, center.Y - radius);
             int maxMapY = mapHeight - 1;
@@ -285,24 +322,19 @@ internal static class BlastGeometry
 
             if (endX < minX || startX > maxX || endY < minY || startY > maxY)
             {
-                covered = [];
-                net = 0;
+                indexBuffer.Clear();
                 return false;
             }
 
-            buffer.Clear();
-            double totalValue = 0;
-            bool hasRouteRock = routeRock.HasValue;
-            Point targetRock = routeRock.GetValueOrDefault();
-            bool hitsRouteRock = false;
-
+            indexBuffer.Clear();
             int lastX = -1;
             int lastY = -1;
             int gMinX = minX;
             int gMinY = minY;
             int gWidth = width;
             int gHeight = height;
-            double[] grid = values;
+            int[] idxGrid = indices;
+            double[] stoneVals = values;
 
             for (int i = 0; i < offsets.Length; i++)
             {
@@ -321,29 +353,23 @@ internal static class BlastGeometry
                 if ((uint)gx >= (uint)gWidth || (uint)gy >= (uint)gHeight)
                     continue;
 
-                double value = grid[gy * gWidth + gx];
-                if (double.IsNaN(value))
+                int sIdx = idxGrid[gy * gWidth + gx];
+                if (sIdx < 0)
                     continue;
 
-                totalValue += value;
-                if (hasRouteRock && tx == targetRock.X && ty == targetRock.Y)
-                    hitsRouteRock = true;
-                buffer.Add(new Point(tx, ty));
+                indexBuffer.Add(sIdx);
+                double val = stoneVals[sIdx];
+                if (val > 0.0)
+                {
+                    grossValue += val;
+                    sumX += tx * val;
+                    sumY += ty * val;
+                }
+                if (!guaranteedExit && guaranteedExitPred is not null && guaranteedExitPred(new Point(tx, ty)))
+                    guaranteedExit = true;
             }
 
-            int count = buffer.Count;
-            net = totalValue - cost;
-            bool enough = hasRouteRock
-                ? hitsRouteRock
-                : count > 0 && (findExit ? count >= findExitMinStones : net >= minimumNet);
-            if (!enough)
-            {
-                covered = [];
-                return false;
-            }
-
-            covered = buffer.ToArray();
-            return true;
+            return indexBuffer.Count > 0;
         }
     }
 }

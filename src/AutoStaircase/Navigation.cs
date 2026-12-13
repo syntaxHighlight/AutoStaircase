@@ -19,7 +19,7 @@ internal enum MoveStatus
     TimedOut
 }
 
-internal sealed partial class Navigation(IModHelper helper)
+internal sealed partial class Navigation
 {
     internal static readonly Point[] Directions = [new(0, -1), new(1, 0), new(0, 1), new(-1, 0)];
     private const int TileSize = 64;
@@ -27,6 +27,9 @@ internal sealed partial class Navigation(IModHelper helper)
     internal const int CenterTolerance = 7;
     private const int StalledUpdatesLimit = 24;
     private const int CollisionProbePixels = 16;
+
+    private readonly IModHelper helper;
+    private readonly WalkabilityGrid grid;
 
     private Point? destination;
     private Point? waypoint;
@@ -37,11 +40,22 @@ internal sealed partial class Navigation(IModHelper helper)
     private Point lastPosition;
     private int stalledUpdates;
 
-    private GameLocation? cachedLocation;
-    private xTile.Map? cachedMap;
-    private TopologySignature cachedSignature;
+    private int cachedGridVersion = -1;
     private RouteMap? cachedRouteMap;
+    private int[] bfsQueueScratch = [];
 
+    internal Navigation(IModHelper helper)
+        : this(helper, WalkabilityGrid.Shared)
+    {
+    }
+
+    internal Navigation(IModHelper helper, WalkabilityGrid grid)
+    {
+        this.helper = helper;
+        this.grid = grid;
+    }
+
+    internal WalkabilityGrid Grid => grid;
     public Point? FailedWaypoint { get; private set; }
 
     internal static double SecondsPerTile(Farmer farmer) =>
@@ -70,7 +84,10 @@ internal sealed partial class Navigation(IModHelper helper)
         if (count == 0)
             return [];
 
-        bool onlyDownedMummies = location is not VolcanoDungeon;
+        // Unified static-grid contract: live monsters in VolcanoDungeon are never baked into
+        // static hard obstacles (LocalDwa handles dynamic monster avoidance). Only downed mummies
+        // are static character obstacles unless a caller supplies an explicit filter.
+        bool onlyDownedMummies = include is null || location is not VolcanoDungeon;
         Rectangle farmerBox = farmer.GetBoundingBox();
         List<Rectangle>? boxes = null;
         for (int i = 0; i < count; i++)
@@ -106,14 +123,13 @@ internal sealed partial class Navigation(IModHelper helper)
         if (count == 0)
             return expected.Length == 0;
 
-        bool onlyDownedMummies = location is not VolcanoDungeon;
         Rectangle farmerBox = farmer.GetBoundingBox();
         int matched = 0;
         for (int i = 0; i < count; i++)
         {
             NPC npc = characters[i];
             if (npc.IsInvisible || npc.farmerPassesThrough || npc is Monster { isGlider.Value: true }
-                || (onlyDownedMummies && npc is not Mummy { reviveTimer.Value: > 0 }))
+                || npc is not Mummy { reviveTimer.Value: > 0 })
                 continue;
 
             // Native overlap checks let the farmer move off a character already underfoot.
@@ -165,136 +181,195 @@ internal sealed partial class Navigation(IModHelper helper)
     public RouteMap Scan(GameLocation location, Farmer farmer, Point? origin = null, Point? permittedVolcanoWarp = null)
     {
         Point start = origin ?? farmer.TilePoint;
+        if (!grid.EnsureGrid(location, farmer, permittedVolcanoWarp))
+        {
+            cachedRouteMap = null;
+            cachedGridVersion = -1;
+            return RouteMap.Empty(start, [], originCenterBlockedByCharacter: false,
+                permittedVolcanoWarp: permittedVolcanoWarp);
+        }
+
         bool canCacheTopology = permittedVolcanoWarp is null && farmer.TemporaryPassableTiles.IsEmpty();
-        TopologySignature signature = default;
-        bool hasSignature = false;
-
         if (canCacheTopology && cachedRouteMap is { } previous
-            && ReferenceEquals(location, cachedLocation)
-            && ReferenceEquals(location.Map, cachedMap)
-            && previous.ContainsNode(start)
-            && previous.MatchesCharacterObstacles(location, farmer))
+            && cachedGridVersion == grid.GridVersion
+            && previous.ContainsNode(start))
         {
-            signature = ComputeTopologySignature(location, farmer);
-            hasSignature = true;
-            if (signature == cachedSignature)
-            {
-                RouteMap rerooted = previous.Reroot(start);
-                cachedRouteMap = rerooted;
-                return rerooted;
-            }
+            if (previous.Origin == start)
+                return previous;
+
+            RouteMap rerooted = previous.Reroot(start);
+            cachedRouteMap = rerooted;
+            return rerooted;
         }
 
-        var nodes = new Dictionary<Point, RouteMap.Node>();
-        Rectangle[] characterObstacles = RouteObstaclesArray(location, farmer);
-        var collision = new LocationCollision(location, farmer, characterObstacles);
-        HashSet<Point>? warpTiles = VolcanoWarpTiles(location);
-        bool originIsUnintendedWarp = warpTiles?.Contains(start) == true && start != permittedVolcanoWarp;
-        bool originCenterBlocked = collision.CharacterBlocksAt(TileCenter(start));
-        bool originTerrainBlocked = location is VolcanoDungeon && collision.CollidesAt(TileCenter(start));
+        int w = grid.Width;
+        int h = grid.Height;
+        int total = w * h;
+        Rectangle[] characterObstacles = grid.CharacterObstacles;
+        bool inBounds = (uint)start.X < (uint)w && (uint)start.Y < (uint)h;
+        bool originIsUnintendedWarp = grid.IsUnintendedVolcanoWarp(start);
+        bool originCenterBlockedByChar = grid.CharacterBlocksTileCenter(farmer, start);
+        bool originWalkable = inBounds && grid.IsTileWalkable(start.X, start.Y);
+        bool originTerrainBlocked = location is VolcanoDungeon && !originWalkable && !originIsUnintendedWarp;
         bool originMustLeave = originIsUnintendedWarp || originTerrainBlocked;
-        if (origin.HasValue && (originCenterBlocked || (originMustLeave && origin != farmer.TilePoint)))
-            return new RouteMap(start, nodes, characterObstacles, originCenterBlocked,
-                originCenterBlocked: originMustLeave, permittedVolcanoWarp: permittedVolcanoWarp);
 
-        nodes.Add(start, new RouteMap.Node(0, start));
-        var frontier = new Queue<Point>();
-        var walkable = new Dictionary<Point, bool>();
-
-        bool CanStandAt(Point tile)
+        if (!inBounds || (origin.HasValue && (originCenterBlockedByChar || (originMustLeave && origin != farmer.TilePoint))))
         {
-            if (!walkable.TryGetValue(tile, out bool passable))
-            {
-                passable = (tile == permittedVolcanoWarp || warpTiles?.Contains(tile) != true)
-                    && collision.HasFloor(tile) && !collision.CollidesAt(TileCenter(tile));
-                walkable.Add(tile, passable);
-            }
-
-            return passable;
+            return RouteMap.Empty(start, characterObstacles, originCenterBlockedByChar,
+                originCenterBlocked: originMustLeave, permittedVolcanoWarp: permittedVolcanoWarp);
         }
 
-        frontier.Enqueue(start);
-        while (frontier.TryDequeue(out Point current))
-        {
-            if (current == permittedVolcanoWarp && warpTiles?.Contains(current) == true)
-                continue;
+        bool[] gridWalkable = grid.WalkableArray;
+        byte[] gridEdges = grid.OrthoEdgesArray;
+        int permittedWarpIdx = grid.PermittedWarpIdx;
 
-            var node = nodes[current];
-            Point center = TileCenter(current);
-            bool leavingObstructedOrigin = current == start && (originCenterBlocked || originTerrainBlocked);
-            bool leavesWarpOrigin = current == start && originIsUnintendedWarp;
-            for (int i = 0; i < Directions.Length; i++)
+        int[] dist = new int[total];
+        Array.Fill(dist, -1);
+        int[] firstStep = new int[total];
+        int[] prev = new int[total];
+        byte[] routeEdges = new byte[total];
+        Buffer.BlockCopy(gridEdges, 0, routeEdges, 0, total);
+
+        if (bfsQueueScratch.Length < total)
+            bfsQueueScratch = new int[total];
+        int[] queue = bfsQueueScratch;
+
+        int startIdx = start.Y * w + start.X;
+        dist[startIdx] = 0;
+        firstStep[startIdx] = startIdx;
+        prev[startIdx] = -1;
+        int head = 0;
+        int tail = 0;
+        queue[tail++] = startIdx;
+
+        bool leavingObstructedOrigin = originCenterBlockedByChar || originTerrainBlocked;
+        bool leavesWarpOrigin = originIsUnintendedWarp;
+
+        if (leavingObstructedOrigin || leavesWarpOrigin || (!originWalkable && startIdx != permittedWarpIdx))
+        {
+            routeEdges[startIdx] = 0;
+            if (leavingObstructedOrigin || leavesWarpOrigin)
             {
-                Point offset = Directions[i];
-                Point neighbor = current + offset;
-                bool discovered = nodes.TryGetValue(neighbor, out var next);
-                // The other endpoint has already accepted or rejected this crossing once it was scanned.
-                if (discovered ? next.Scanned : !CanStandAt(neighbor))
+                // Do not allow returning to an obstructed or unintended-warp origin tile.
+                if (start.Y > 0)
+                    routeEdges[startIdx - w] &= (byte)(~WalkabilityGrid.SouthMask & 0xFF);
+                if (start.X + 1 < w)
+                    routeEdges[startIdx + 1] &= (byte)(~WalkabilityGrid.WestMask & 0xFF);
+                if (start.Y + 1 < h)
+                    routeEdges[startIdx + w] &= (byte)(~WalkabilityGrid.NorthMask & 0xFF);
+                if (start.X > 0)
+                    routeEdges[startIdx - 1] &= (byte)(~WalkabilityGrid.EastMask & 0xFF);
+            }
+
+            LocationCollision? localCollision = !leavingObstructedOrigin
+                ? new LocationCollision(location, farmer, characterObstacles)
+                : null;
+            Point center = TileCenter(start);
+
+            for (int d = 0; d < 4; d++)
+            {
+                int nx = start.X + WalkabilityGrid.OrthoDx[d];
+                int ny = start.Y + WalkabilityGrid.OrthoDy[d];
+                if ((uint)nx >= (uint)w || (uint)ny >= (uint)h)
                     continue;
 
-                Point midpoint = EdgeMidpoint(center, offset);
-                // Pass the route's characterObstacles with pathfinding: true so transient live monsters
-                // never pollute the cached RouteMap when leaving a mummy-obstructed origin.
+                int nbIdx = ny * w + nx;
+                if (!gridWalkable[nbIdx])
+                    continue;
+
+                Point neighbor = new(nx, ny);
                 bool blocked = leavingObstructedOrigin
                     ? !CanLeaveOffCenterCore(location, farmer, neighbor, characterObstacles, pathfinding: true, permittedVolcanoWarp)
-                    : collision.CollidesAt(midpoint);
+                    : localCollision!.CollidesAt(EdgeMidpoint(center, Directions[d]));
                 if (blocked)
                     continue;
 
-                node.Edges |= (byte)(1 << i);
-                if (!discovered)
-                {
-                    next = new RouteMap.Node(node.Distance + 1, current == start ? neighbor : node.FirstStep, current);
-                    frontier.Enqueue(neighbor);
-                }
-
-                if (!leavingObstructedOrigin && !leavesWarpOrigin
-                    && (neighbor != permittedVolcanoWarp || warpTiles?.Contains(neighbor) != true))
-                    next.Edges |= (byte)(1 << ((i + 2) % Directions.Length));
-
-                nodes[neighbor] = next;
+                routeEdges[startIdx] |= WalkabilityGrid.OrthoMask[d];
+                dist[nbIdx] = 1;
+                firstStep[nbIdx] = nbIdx;
+                prev[nbIdx] = startIdx;
+                queue[tail++] = nbIdx;
             }
 
-            node.Scanned = true;
-            nodes[current] = node;
+            head = 1;
         }
 
-        bool directed = originMustLeave || originCenterBlocked
-            || (permittedVolcanoWarp is Point terminal && warpTiles?.Contains(terminal) == true);
-        var result = new RouteMap(start, nodes, characterObstacles, originCenterBlocked, directed,
-            originMustLeave, permittedVolcanoWarp);
-
-        if (canCacheTopology && !directed && CanStandAt(start))
+        while (head < tail)
         {
-            cachedLocation = location;
-            cachedMap = location.Map;
-            cachedSignature = hasSignature ? signature : ComputeTopologySignature(location, farmer);
+            int cur = queue[head++];
+            if (cur == permittedWarpIdx)
+                continue;
+
+            byte curEdges = routeEdges[cur];
+            if (curEdges == 0)
+                continue;
+
+            int nextDist = dist[cur] + 1;
+            int curFirst = firstStep[cur];
+
+            if ((curEdges & WalkabilityGrid.NorthMask) != 0)
+            {
+                int nb = cur - w;
+                if (dist[nb] < 0)
+                {
+                    dist[nb] = nextDist;
+                    firstStep[nb] = cur == startIdx ? nb : curFirst;
+                    prev[nb] = cur;
+                    queue[tail++] = nb;
+                }
+            }
+            if ((curEdges & WalkabilityGrid.EastMask) != 0)
+            {
+                int nb = cur + 1;
+                if (dist[nb] < 0)
+                {
+                    dist[nb] = nextDist;
+                    firstStep[nb] = cur == startIdx ? nb : curFirst;
+                    prev[nb] = cur;
+                    queue[tail++] = nb;
+                }
+            }
+            if ((curEdges & WalkabilityGrid.SouthMask) != 0)
+            {
+                int nb = cur + w;
+                if (dist[nb] < 0)
+                {
+                    dist[nb] = nextDist;
+                    firstStep[nb] = cur == startIdx ? nb : curFirst;
+                    prev[nb] = cur;
+                    queue[tail++] = nb;
+                }
+            }
+            if ((curEdges & WalkabilityGrid.WestMask) != 0)
+            {
+                int nb = cur - 1;
+                if (dist[nb] < 0)
+                {
+                    dist[nb] = nextDist;
+                    firstStep[nb] = cur == startIdx ? nb : curFirst;
+                    prev[nb] = cur;
+                    queue[tail++] = nb;
+                }
+            }
+        }
+
+        bool directed = originMustLeave || originCenterBlockedByChar || permittedWarpIdx >= 0;
+        Point[] reachable = RouteMap.BuildReachableArray(queue, tail, startIdx, originMustLeave || originCenterBlockedByChar, w);
+        var result = new RouteMap(start, w, h, dist, firstStep, prev, routeEdges, reachable,
+            characterObstacles, originCenterBlockedByChar, directed, originMustLeave, permittedVolcanoWarp);
+
+        if (canCacheTopology && !directed && originWalkable)
+        {
             cachedRouteMap = result;
+            cachedGridVersion = grid.GridVersion;
         }
         else if (canCacheTopology)
         {
-            cachedLocation = null;
-            cachedMap = null;
             cachedRouteMap = null;
+            cachedGridVersion = -1;
         }
 
         return result;
-    }
-
-    private static HashSet<Point>? VolcanoWarpTiles(GameLocation location)
-    {
-        if (location is not VolcanoDungeon)
-            return null;
-
-        var warps = new HashSet<Point>();
-        for (int i = 0; i < location.warps.Count; i++)
-        {
-            Warp warp = location.warps[i];
-            if (!warp.npcOnly.Value)
-                warps.Add(new Point(warp.X, warp.Y));
-        }
-
-        return warps;
     }
 
     internal MineObstacle.Approach? FindBlockingObstacle(MineShaft mine, Farmer farmer, RouteMap currentRoutes,
@@ -570,8 +645,7 @@ internal sealed partial class Navigation(IModHelper helper)
     internal static bool CanLeaveOffCenter(GameLocation location, Farmer farmer, Point neighbor, Point? permittedVolcanoWarp = null)
     {
         bool inVolcano = location is VolcanoDungeon;
-        Rectangle[] obstacles = inVolcano ? RouteObstaclesArray(location, farmer) : [];
-        return CanLeaveOffCenterCore(location, farmer, neighbor, obstacles, pathfinding: inVolcano, permittedVolcanoWarp);
+        return CanLeaveOffCenterCore(location, farmer, neighbor, [], pathfinding: inVolcano, permittedVolcanoWarp);
     }
 
     private static bool CanLeaveOffCenterCore(GameLocation location, Farmer farmer, Point neighbor,
@@ -606,12 +680,11 @@ internal sealed partial class Navigation(IModHelper helper)
         Point first = Math.Abs(delta.X) >= Math.Abs(delta.Y) ? new Point(delta.X, 0) : new Point(0, delta.Y);
         Rectangle box = farmer.GetBoundingBox();
         bool inVolcano = location is VolcanoDungeon;
-        Rectangle[] obstacles = inVolcano ? RouteObstaclesArray(location, farmer) : [];
-        if (!CanWalkSegment(location, farmer, box, first, obstacles, pathfinding: inVolcano, permittedVolcanoWarp: null))
+        if (!CanWalkSegment(location, farmer, box, first, [], pathfinding: inVolcano, permittedVolcanoWarp: null))
             return false;
 
         box.Offset(first);
-        return CanWalkSegment(location, farmer, box, delta - first, obstacles, pathfinding: inVolcano, permittedVolcanoWarp: null);
+        return CanWalkSegment(location, farmer, box, delta - first, [], pathfinding: inVolcano, permittedVolcanoWarp: null);
     }
 
     private static bool CanWalkSegment(GameLocation location, Farmer farmer, Rectangle start, Point delta,
@@ -648,10 +721,9 @@ internal sealed partial class Navigation(IModHelper helper)
 
     internal void InvalidateTopologyCache()
     {
-        cachedLocation = null;
-        cachedMap = null;
+        grid.InvalidateCache();
         cachedRouteMap = null;
-        cachedSignature = default;
+        cachedGridVersion = -1;
     }
 
     internal static bool IsCentered(Point position, Point tile)

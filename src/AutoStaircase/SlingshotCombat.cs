@@ -94,7 +94,7 @@ internal sealed class SlingshotCombat(ToolControls controls)
         return true;
     }
 
-    internal static bool IsLoaded(Slingshot tool) => tool.GetType() == typeof(Slingshot)
+    internal static bool IsLoaded(Slingshot tool) => SlingshotFire.Available && tool.GetType() == typeof(Slingshot)
         && tool.ItemId is Slingshot.basicSlingshotId or Slingshot.masterSlingshotId or Slingshot.galaxySlingshotId
         && tool.attachments.Count == 1
         && tool.attachments[0] is { Stack: > 0 } ammo && ammo.QualifiedItemId != "(O)441"

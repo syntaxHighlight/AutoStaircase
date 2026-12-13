@@ -77,14 +77,26 @@ internal static class Treasure
         return TreasureOpenResult.Started;
     }
 
+    internal static bool AdvancePickupMessage(Item? held, Item? latest)
+    {
+        if (Game1.activeClickableMenu is not DialogueBox dialogue || dialogue.dialogues.Count == 0)
+            return false;
+        bool Matches(Item? item) => item is not null && MatchesReceipt(dialogue.dialogues, [GetReceiptText(item, item.Stack)]);
+        if (!Matches(held) && (ReferenceEquals(held, latest) || !Matches(latest)))
+            return false;
+        dialogue.receiveLeftClick(dialogue.xPositionOnScreen + 1, dialogue.yPositionOnScreen + 1);
+        return true;
+    }
+
     internal static bool TryDismissReceipt(TreasureReceipt receipt)
     {
         if (Game1.eventUp || Game1.activeClickableMenu is not DialogueBox dialogue
             || dialogue.dialogues.Count == 0 || !MatchesReceipt(dialogue.dialogues, receipt.Messages))
             return false;
 
-        dialogue.closeDialogue();
-        return true;
+        // Let the native dialogue process one click, including typing and page transitions.
+        dialogue.receiveLeftClick(dialogue.xPositionOnScreen + 1, dialogue.yPositionOnScreen + 1);
+        return !ReferenceEquals(Game1.activeClickableMenu, dialogue);
     }
 
     private static bool MatchesReceipt(IReadOnlyList<string> pages, string[] messages)

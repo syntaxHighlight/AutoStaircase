@@ -13,7 +13,8 @@ internal sealed class PullTracker
 
     private readonly record struct PullProgress(DropGeometry Geometry, int LastProgressTick);
 
-    private readonly Dictionary<Debris, int> waitingUpdates = [];
+    private readonly record struct PickupWait(DropGeometry Best, int Chunks, int Updates);
+    private readonly Dictionary<Debris, PickupWait> waitingUpdates = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Debris, PullProgress> pullProgress = [];
     private readonly HashSet<Debris> pullPauseAttempted = [];
     private readonly HashSet<Debris> walkAfterPullPause = [];
@@ -118,28 +119,19 @@ internal sealed class PullTracker
         return false;
     }
 
-    internal int SkipUnsettled(int? waitLimit, Action<Debris> skipDrop)
+    // Replanning may split a sweep, change its ID, or bind new drops to the same stand.
+    // Only charge updates actually spent waiting for this particular pile.
+    internal bool HasTimedOut(in LootDrop drop, Point standing, int limit)
     {
-        int count = 0;
-        for (int i = unsettled.Count - 1; i >= 0; i--)
-        {
-            Debris debris = unsettled[i];
-            if (waitLimit is int limit)
-            {
-                int updates = waitingUpdates.GetValueOrDefault(debris) + 1;
-                if (updates < limit)
-                {
-                    waitingUpdates[debris] = updates;
-                    continue;
-                }
-            }
+        Debris debris = drop.Debris;
+        if (!waitingUpdates.TryGetValue(debris, out PickupWait wait)
+            || debris.Chunks.Count < wait.Chunks
+            || drop.Geometry.PullDistanceFrom(standing) + 1f <= wait.Best.PullDistanceFrom(standing))
+            wait = new PickupWait(drop.Geometry, debris.Chunks.Count, 0);
 
-            skipDrop(debris);
-            count++;
-        }
-
-        unsettled.Clear();
-        return count;
+        wait = wait with { Updates = wait.Updates + 1 };
+        waitingUpdates[debris] = wait;
+        return wait.Updates >= limit;
     }
 
     internal void ForgetDrop(Debris drop)

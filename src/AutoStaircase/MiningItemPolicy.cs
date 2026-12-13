@@ -3,7 +3,9 @@ namespace AutoStaircase;
 internal sealed class MiningItemPolicy(Dictionary<string, ItemHandling> items)
 {
     internal string[] Targets { get; } = Select(items, ItemHandling.Target);
-    internal string[] DiscardOrder { get; } = Select(items, ItemHandling.Discard);
+    internal string[] Priorities { get; } = Select(items, ItemHandling.Priority);
+
+    internal bool HasDiscards { get; } = items.ContainsValue(ItemHandling.Discard);
 
     internal bool HasTargets => Targets.Length > 0;
 
@@ -11,7 +13,9 @@ internal sealed class MiningItemPolicy(Dictionary<string, ItemHandling> items)
 
     internal bool IsHarvestTarget(string id) => Includes(HandlingFor(id), ItemHandling.Target);
 
-    internal bool ShouldMakeRoom(string id) => HandlingFor(id) is not (null or ItemHandling.Discard);
+    internal bool IsPriority(string id) => Includes(HandlingFor(id), ItemHandling.Priority);
+
+    internal bool ShouldMakeRoom(string id) => HandlingFor(id) != ItemHandling.Discard;
 
     internal static bool Includes(ItemHandling? handling, ItemHandling role) => handling == role
         || handling == ItemHandling.TargetAndPriority && role is ItemHandling.Target or ItemHandling.Priority;

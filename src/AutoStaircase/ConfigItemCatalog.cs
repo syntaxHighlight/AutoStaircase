@@ -208,7 +208,7 @@ internal sealed class ConfigItemCatalog
         if (kind == ConfigItemKind.Loot)
             return true;
         if (kind == ConfigItemKind.Weapon)
-            return data.ItemId is "32" or "33" or "34" || data.RawData is WeaponData { MaxDamage: > 0 };
+            return !ModConfig.IsSlingshot(data.ItemId) && data.RawData is WeaponData { MaxDamage: > 0 };
         if (data.RawData is not ObjectData { Edibility: >= 0 } obj)
             return false;
 

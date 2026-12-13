@@ -5,6 +5,9 @@ namespace AutoStaircase;
 
 internal static class DecisionRules
 {
+    internal static bool FoodAllowedByOrder(bool noFoodOrder, int? mineArea) =>
+        !noFoodOrder || mineArea != 121;
+
     internal static bool CanAcceptDamage(int health, int maximumDamage, int minimumRemainingHealth)
     {
         return health - maximumDamage >= Math.Max(1, minimumRemainingHealth);

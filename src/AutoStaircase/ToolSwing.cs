@@ -1,6 +1,9 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using StardewValley;
+using StardewValley.Enchantments;
 using StardewValley.Monsters;
+using StardewValley.Objects;
 using StardewValley.Tools;
 
 namespace AutoStaircase;
@@ -8,10 +11,35 @@ namespace AutoStaircase;
 internal sealed class ToolSwing(GameLocation location, Farmer farmer, Tool tool, ToolControls.Selection selection,
     Func<Vector2, bool> hitsTarget)
 {
-    private const int ImpactFrame = 2;
-    private const int FinalFrame = 4;
+    private sealed class Timings
+    {
+        internal double? Regular;
+        internal double? CancelRequested;
+    }
 
+    private static readonly ConditionalWeakTable<Tool, Timings> measured = new();
     private readonly Point standingTile = farmer.TilePoint;
+    private readonly int startedAt = Game1.ticks;
+    private bool cancelRequested;
+
+    internal static double EstimatedSeconds(Pickaxe pickaxe, bool cancelRecovery)
+    {
+        if (measured.TryGetValue(pickaxe, out var times)
+            && (cancelRecovery ? times.CancelRequested : times.Regular) is double sample)
+            return sample;
+        return VanillaActionTiming.InitialPickaxeSeconds(
+            pickaxe.hasEnchantmentOfType<SwiftToolEnchantment>(), cancelRecovery && StardewModdingAPI.Context.ScreenId == 0);
+    }
+
+    internal void TryCancelRecovery(ToolControls controls)
+    {
+        if (cancelRequested || !ImpactApplied || !OwnsSelection || !farmer.UsingTool
+            || farmer.currentLocation != location || farmer.TilePoint != standingTile
+            || farmer.canReleaseTool || farmer.toolOverrideFunction is not null)
+            return;
+        cancelRequested = true;
+        controls.RequestRecoveryCancel();
+    }
 
     public bool ImpactApplied { get; private set; }
 
@@ -49,7 +77,8 @@ internal sealed class ToolSwing(GameLocation location, Farmer farmer, Tool tool,
             return null;
 
         return StartAdjacent(controls, location, farmer, rock, pickaxe,
-            () => location.Objects.TryGetValue(rock.ToVector2(), out var stone) && stone.IsBreakableStone());
+            () => location.Objects.TryGetValue(rock.ToVector2(), out var obj)
+                && (obj.IsBreakableStone() || obj is BreakableContainer || obj.IsWeeds()));
     }
 
     internal static ToolSwing? StartAdjacent(ToolControls controls, GameLocation location, Farmer farmer,
@@ -109,46 +138,25 @@ internal sealed class ToolSwing(GameLocation location, Farmer farmer, Tool tool,
         return null;
     }
 
-    internal void TryCancelRecovery()
-    {
-        if (tool is not (Pickaxe or Axe) || !ImpactApplied || !OwnsSelection || farmer.CurrentTool != tool || farmer.currentLocation != location
-            || farmer.TilePoint != standingTile || !farmer.UsingTool || farmer.CanMove || farmer.canReleaseTool
-            || farmer.health <= 0 || farmer.Stamina <= 0 || farmer.isEating || farmer.canOnlyWalk
-            || farmer.xVelocity != 0 || farmer.yVelocity != 0 || farmer.toolOverrideFunction is not null
-            || farmer.freezePause > 0 || farmer.noMovementPause > 0
-            || Game1.activeClickableMenu is not null || Game1.fadeToBlack || Game1.dialogueUp || Game1.eventUp
-            || Game1.freezeControls || Game1.isWarping || Game1.locationRequest is not null || !Game1.shouldTimePass())
-            return;
-
-        FarmerSprite sprite = farmer.FarmerSprite;
-        if (!sprite.PauseForSingleAnimation || sprite.loopThisAnimation
-            || sprite.currentAnimationIndex is < ImpactFrame or > FinalFrame
-            || sprite.CurrentAnimation is not { Count: FinalFrame + 1 } frames
-            || frames[ImpactFrame].frameStartBehavior != Farmer.useTool
-            || frames[FinalFrame].frameEndBehavior != Farmer.canMoveNow)
-            return;
-
-        // Let the native animation advance one recovery frame on its next update, including its
-        // tool updates and final movement callback. Ending tool use again would restart the swing.
-        sprite.timer = sprite.interval * sprite.intervalModifier;
-    }
-
     public bool ReleaseIfComplete()
     {
         if (Animating)
             return false;
 
+        if (ImpactApplied && OwnsSelection && farmer.CanMove && farmer.currentLocation == location
+            && Game1.activeClickableMenu is null && Game1.shouldTimePass())
+        {
+            Timings times = measured.GetOrCreateValue(tool);
+            ref double? sample = ref (cancelRequested ? ref times.CancelRequested : ref times.Regular);
+            // This update is consumed by settlement. The next input is one update later.
+            double seconds = (Game1.ticks - startedAt + 1) / 60d;
+            sample = sample is double previous ? 0.75 * previous + 0.25 * seconds : seconds;
+        }
         Release();
         return true;
     }
 
-    public void Reset()
-    {
-        if (Animating)
-            farmer.completelyStopAnimatingOrDoingAction();
-
-        Release();
-    }
+    public void Reset() => Release();
 
     private bool HasTarget() => OwnsSelection && farmer.currentLocation == location && farmer.TilePoint == standingTile
         && farmer.CurrentTool == tool && hitsTarget(farmer.GetToolLocation());
@@ -156,25 +164,22 @@ internal sealed class ToolSwing(GameLocation location, Farmer farmer, Tool tool,
     private void OnImpact(Farmer who)
     {
         // The hit frame can arrive after a blast, knockback, or another player removed the target.
-        // Give the valid hit back to the game's stamina, tool-use and exhaustion code.
+        // Even a miss must run the native tool-use and exhaustion path.
         who.toolOverrideFunction = null;
-        if (HasTarget())
-        {
-            Farmer.useTool(who);
-            ImpactApplied = true;
-        }
-        else
-        {
-            who.lastClick = Vector2.Zero;
-        }
+        bool aimed = HasTarget();
+        Vector2 aim = who.GetToolLocation();
+        var tile = new Vector2((int)aim.X / Game1.tileSize, (int)aim.Y / Game1.tileSize);
+        location.Objects.TryGetValue(tile, out var stone);
+        int before = stone?.MinutesUntilReady ?? 0;
+        Farmer.useTool(who);
+        ImpactApplied = aimed && (stone is null || !stone.IsBreakableStone()
+            || stone.MinutesUntilReady < before || !location.Objects.ContainsKey(tile));
     }
 
     private void Release()
     {
         if (farmer.toolOverrideFunction == OnImpact)
             farmer.toolOverrideFunction = null;
-        if (OwnsSelection)
-            farmer.lastClick = Vector2.Zero;
         selection.Dispose();
     }
 }

@@ -6,6 +6,18 @@ namespace AutoStaircase.Tests;
 public sealed class DecisionRulesTests
 {
     [Theory]
+    [InlineData(false, 121, true)]
+    [InlineData(true, 121, false)]
+    [InlineData(true, 0, true)]
+    [InlineData(true, 40, true)]
+    [InlineData(true, 80, true)]
+    [InlineData(true, null, true)]
+    public void SkullCavernOrderRestrictsEatingOnlyInsideItsMineArea(bool active, int? area, bool allowed)
+    {
+        Assert.Equal(allowed, DecisionRules.FoodAllowedByOrder(active, area));
+    }
+
+    [Theory]
     [InlineData(36, 16, 20, true)]
     [InlineData(35, 16, 20, false)]
     [InlineData(16, 16, 0, false)]

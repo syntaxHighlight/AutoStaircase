@@ -1,6 +1,7 @@
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Locations;
+using StardewValley.Objects;
 using StardewValley.TerrainFeatures;
 using StardewValley.Tools;
 using SObject = StardewValley.Object;
@@ -33,7 +34,9 @@ internal sealed record MineObstacle(object Source, Point Anchor, Tool? Tool)
     {
         bool ordinaryMine = MineExpedition.IsOrdinaryMine(mine);
         Pickaxe? pickaxe = farmer.Stamina > 2 ? ToolSwing.AvailablePickaxe(farmer) : null;
-        Axe? axe = ordinaryMine && farmer.Stamina > 2 ? AvailableAxe(farmer) : null;
+        Axe? axe = farmer.Stamina > 2 ? AvailableAxe(farmer) : null;
+        MeleeWeapon? containerSword = AvailableMeleeCutter(farmer, allowScythe: false);
+        MeleeWeapon? weedSword = containerSword ?? AvailableMeleeCutter(farmer, allowScythe: true);
         var obstacles = new Dictionary<Point, MineObstacle>();
 
         foreach (var (position, item) in mine.Objects.Pairs)
@@ -47,9 +50,16 @@ internal sealed record MineObstacle(object Source, Point Anchor, Tool? Tool)
                 if (tool is null && !allowBlast)
                     continue;
             }
-            else if (ordinaryMine && item.IsTwig() && axe is not null)
+            else if (item is BreakableContainer)
+            {
+                // Non-scythe melee weapons are heavy hitters: 0 stamina, faster swing, and clubs deal double hits.
+                tool = (Tool?)containerSword ?? (Tool?)pickaxe ?? axe;
+                if (tool is null && !allowBlast)
+                    continue;
+            }
+            else if (item.IsTwig() && axe is not null)
                 tool = axe;
-            else if (ordinaryMine && item.IsWeeds() && ((Tool?)pickaxe ?? axe) is { } cutter)
+            else if (item.IsWeeds() && ((Tool?)weedSword ?? (Tool?)pickaxe ?? axe) is { } cutter)
                 tool = cutter;
             else
                 continue;
@@ -102,6 +112,30 @@ internal sealed record MineObstacle(object Source, Point Anchor, Tool? Tool)
         "(O)14" => pickaxe.UpgradeLevel >= 1,
         _ => true
     };
+
+    internal static MeleeWeapon? AvailableMeleeCutter(Farmer farmer, bool allowScythe)
+    {
+        MeleeWeapon? held = null;
+        MeleeWeapon? best = null;
+        int currentSlot = farmer.CurrentToolIndex;
+        var items = farmer.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is not MeleeWeapon weapon)
+                continue;
+            if (!allowScythe && (weapon.isScythe() || weapon.maxDamage.Value <= 0))
+                continue;
+
+            if (i == currentSlot)
+                held = weapon;
+            if (best is null
+                || (weapon.type.Value == MeleeWeapon.club && best.type.Value != MeleeWeapon.club)
+                || MeleeGeometry.DamageScore(weapon) > MeleeGeometry.DamageScore(best))
+                best = weapon;
+        }
+
+        return held ?? best;
+    }
 
     private static Axe? AvailableAxe(Farmer farmer)
     {

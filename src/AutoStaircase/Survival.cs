@@ -13,7 +13,6 @@ internal enum SurvivalStatus
 {
     Ready,
     Busy,
-    Evading,
     RouteBlocked,
     Halt
 }
@@ -49,7 +48,6 @@ internal sealed class Survival(ToolControls controls)
         public bool WithinHitbox => HitFrame.HasValue;
     }
     private readonly record struct SwingPosition(Point Farmer, Point Target, bool WithinHitbox);
-    private readonly record struct MeleeSwing(MeleeWeapon Weapon, bool CanRepeat);
 
     private struct WeaponBest
     {
@@ -110,7 +108,7 @@ internal sealed class Survival(ToolControls controls)
     };
 
     private ToolSwing? shellSwing;
-    private readonly SupplyManager supplies = new(controls);
+    internal SupplyManager Supplies { get; } = new(controls);
     private readonly SlingshotCombat slingshot = new(controls);
     private readonly List<ThreatCandidate> meleeCandidates = [];
     private readonly List<ConfiguredWeapon> configuredWeapons = [];
@@ -119,29 +117,25 @@ internal sealed class Survival(ToolControls controls)
     private FightProgress fight;
     private readonly Dictionary<Monster, FightProgress> inactiveFights = [];
     private bool swingPending;
-    private MeleeSwing? meleeSwing;
-    private Point? projectileSidestep;
+    private (Monster Target, int Health, MeleeWeapon Tool)? recovery;
     private int obstructedTicks;
     private Point obstructionStart;
 
     public bool IsHandlingObstruction => obstructedTicks > 0;
 
     internal int HealthAfterAvailableRiskHealing(Farmer player, ModConfig config) =>
-        supplies.HealthAfterAvailableRiskHealing(player, config);
+        Supplies.HealthAfterAvailableRiskHealing(player, config);
 
     internal bool TryHealBeforeRisk(Farmer player, ModConfig config, int damage, int reserve) =>
-        supplies.TryHealBeforeRisk(player, config, damage, reserve);
+        Supplies.TryHealBeforeRisk(player, config, damage, reserve);
 
     public (SurvivalStatus Status, string? ReasonKey) Tick(
         GameLocation location,
         Farmer player,
         Point? nextRouteTile,
-        Point? projectileRouteTile,
         ModConfig config,
         bool maintainBuffs,
         bool allowWeaponSpecials,
-        ProjectileDefense? projectiles,
-        Func<Point, bool> tryProjectileStep,
         Monster? focus)
     {
         ReleaseFinishedShellSwing();
@@ -152,94 +146,21 @@ internal sealed class Survival(ToolControls controls)
         if (!player.CanMove || player.UsingTool || player.FarmerSprite.PauseForSingleAnimation || IsActionBlocked(player))
             return (SurvivalStatus.Busy, null);
 
-        bool recoveredHealth = supplies.ObservePendingRecovery(player);
+        ObserveRecovery(location, player);
 
-        if (location != combatLocation)
-        {
-            ClearCombatProgress();
-            combatLocation = location;
-            supplies.ResetFloor();
-        }
-
-        ObserveCombatProgress(player.StandingPixel, recoveredHealth);
-
-        bool canEat = !player.team.SpecialOrderRuleActive("SC_NO_FOOD");
+        bool canEat = SupplyManager.FoodAllowedByOrder(player);
         bool needsHealing = SupplyManager.NeedsHealing(player, config.HealBelowHealth);
         bool nauseated = player.hasBuff(Buff.nauseous);
         if (needsHealing)
         {
-            var healingResult = supplies.TryHeal(player, config.HealingItemIds, canEat);
+            var healingResult = Supplies.TryHeal(player, config.HealingItemIds, canEat);
             if (healingResult.Status != SurvivalStatus.Ready)
                 return healingResult;
         }
         else
         {
-            supplies.ResetHealingFailures();
+            Supplies.ResetHealingFailures();
         }
-
-        if (projectiles is not null)
-        {
-            if (projectileSidestep is Point sidestep && !Navigation.IsCentered(player.StandingPixel, sidestep)
-                && !projectiles.Hits(Navigation.TileCenter(sidestep) - player.StandingPixel)
-                && tryProjectileStep(sidestep))
-                return (SurvivalStatus.Evading, null);
-
-            projectileSidestep = null;
-            Point intended = projectileRouteTile is Point next ? Navigation.TileCenter(next) - player.StandingPixel : Point.Zero;
-            bool standingHit = projectiles.Hits(Point.Zero);
-            if (standingHit && projectiles.IncomingDirection(intended) is Vector2 incoming)
-            {
-                if (TryInterceptProjectile(location, player, config.WeaponIds, projectiles))
-                    return (SurvivalStatus.Busy, null);
-
-                Span<int> order = stackalloc int[4] { 0, 1, 2, 3 };
-                Span<float> scores = stackalloc float[4];
-                for (int i = 0; i < 4; i++)
-                {
-                    Point dir = Navigation.Directions[i];
-                    scores[i] = Math.Abs(dir.X * incoming.X + dir.Y * incoming.Y);
-                }
-                for (int i = 1; i < 4; i++)
-                {
-                    int index = order[i];
-                    float score = scores[index];
-                    int j = i - 1;
-                    while (j >= 0 && scores[order[j]] > score)
-                    {
-                        order[j + 1] = order[j];
-                        j--;
-                    }
-                    order[j + 1] = index;
-                }
-
-                for (int i = 0; i < 4; i++)
-                {
-                    Point step = Navigation.Directions[order[i]];
-                    Point neighbor = player.TilePoint + step;
-                    Point delta = Navigation.TileCenter(neighbor) - player.StandingPixel;
-                    if (!projectiles.Hits(new Point(delta.X * Math.Abs(step.X), delta.Y * Math.Abs(step.Y)))
-                        && tryProjectileStep(neighbor))
-                    {
-                        projectileSidestep = neighbor;
-                        return (SurvivalStatus.Evading, null);
-                    }
-                }
-            }
-            else if (standingHit)
-            {
-                // The pending movement already clears the shot. Keep walking instead of starting an optional action.
-                return (SurvivalStatus.Ready, null);
-            }
-        }
-        else
-        {
-            projectileSidestep = null;
-        }
-
-        if (focus is { } target && FloorCombat.NeedsSeparation(player, target) && projectileRouteTile is Point retreat
-            && retreat != player.TilePoint && (projectiles is null || !projectiles.Hits(Navigation.TileCenter(retreat) - player.StandingPixel))
-            && tryProjectileStep(retreat))
-            return (SurvivalStatus.Evading, null);
 
         // Decoupled from maintainBuffs so low-HP nauseated players can still cure and heal during active blasts,
         // and prioritized ahead of non-urgent Approach swings and ranged slingshot shots.
@@ -252,21 +173,54 @@ internal sealed class Survival(ToolControls controls)
         if (combat.Status != SurvivalStatus.Ready)
             return combat;
 
-        if (maintainBuffs && canEat && supplies.TryMaintainSupplies(player, config, needsHealing, nauseated))
+        if (maintainBuffs && canEat && Supplies.TryMaintainSupplies(player, config, needsHealing, nauseated))
             return (SurvivalStatus.Busy, null);
 
         return (SurvivalStatus.Ready, null);
     }
 
-    internal void TryCancelPickaxeRecovery() => shellSwing?.TryCancelRecovery();
-
-    internal bool HasProjectileSidestep => projectileSidestep.HasValue;
-
-    internal void CancelProjectileSidestep() => projectileSidestep = null;
-
-    private bool TryInterceptProjectile(GameLocation location, Farmer player, IReadOnlyList<string> weaponIds, ProjectileDefense projectiles)
+    internal void ObserveRecovery(GameLocation location, Farmer player)
     {
-        if (!Game1.IsMasterGame || player.onBridge.Value)
+        bool recoveredHealth = Supplies.ObservePendingRecovery(player);
+
+        if (location != combatLocation)
+        {
+            ClearCombatProgress();
+            combatLocation = location;
+            Supplies.ResetFloor();
+        }
+
+        ObserveCombatProgress(player.StandingPixel, recoveredHealth);
+    }
+
+    internal bool TryDailyDefense(GameLocation location, Farmer player, ModConfig config)
+    {
+        if (player.onBridge.Value || location.characters.Count == 0)
+            return false;
+
+        WeaponInventory weapons = ScanWeapons(player, config.WeaponIds);
+        if (!weapons.HasAnyMelee)
+            return false;
+
+        ScanCandidates(location, player, nextRouteTile: null, prioritizeSpecialSlimes: false, focus: null, weapons);
+        if (config.WeaponIds.Length > 0 && TryPreferredWeapon(location, player, config, allowWeaponSpecials: false,
+            slingshotReady: false, weapons, focus: null, urgentOnly: false))
+            return true;
+
+        var (target, weapon) = FindThreat(player, allowWeaponSpecials: false, focus: null, weapons,
+            preferred: null, urgentOnly: false);
+        if (target is not { WithinHitbox: true, Facing: int facing } threat || weapon is not { } selected
+            || threat.Target.isInvincible() || !CanTryAttack(threat, player.StandingPixel))
+            return false;
+
+        TrackTarget(threat.Target, player.StandingPixel);
+        RetryChangedHitbox(threat);
+        return TrySwing(player, selected, facing, threat, special: false);
+    }
+
+    internal bool TryInterceptProjectile(GameLocation location, Farmer player, IReadOnlyList<string> weaponIds, ProjectileDefense projectiles)
+    {
+        if (player.onBridge.Value)
             return false;
 
         if (weaponIds.Count == 0)
@@ -293,87 +247,27 @@ internal sealed class Survival(ToolControls controls)
             {
                 int facing = (player.FacingDirection + turn) % Navigation.Directions.Length;
                 Rectangle swipe = MeleeGeometry.GetFirstSwipeBox(weapon.Item, playerBox, facing);
-                if (!projectiles.CanIntercept(location, swipe))
+                if (!projectiles.CanIntercept(location, swipe, swingLockTicks: 12))
                     continue;
 
-                if (controls.TryStartAttack(player, weapon.Slot, weapon.Item, facing, special: false))
-                {
-                    meleeSwing = new MeleeSwing(weapon.Item, CanRepeat: false);
+                if (controls.TryStartAttack(player, weapon.Slot, weapon.Item, facing, special: false)
+                    || controls.ChangedSelectionThisTick)
                     return true;
-                }
             }
 
             return false;
         }
     }
 
-    public void TryRecoverOrRepeatMelee(GameLocation location, Farmer player, int healthThreshold, bool cancelRecovery, bool canRepeat = true)
-    {
-        if ((!cancelRecovery && !canRepeat) || meleeSwing is not { Weapon: var weapon } swing
-            || combatTarget is not { } target || combatLocation != location || player.currentLocation != location
-            || !player.UsingTool || player.CurrentTool != weapon || weapon.isOnSpecial || weapon.isScythe()
-            || player.health <= 0 || IsActionBlocked(player) || Game1.farmEvent is not null
-            || Game1.isWarping || Game1.locationRequest is not null || Game1.currentMinigame is not null
-            || !Game1.shouldTimePass() || player.swimming.Value || player.bathingClothes.Value
-            || player.onBridge.Value || player.IsSitting() || player.isRidingHorse())
-            return;
-
-        FarmerSprite sprite = player.FarmerSprite;
-        int frame = sprite.currentAnimationIndex;
-        if (!sprite.PauseForSingleAnimation || sprite.loopThisAnimation
-            || MeleeGeometry.GetMeleeEndFrame(sprite, weapon.type.Value) is not int endFrame
-            || frame < 0 || frame > endFrame || sprite.CurrentAnimation is not { } frames
-            || frames.Count != endFrame + 1 || frames[endFrame].frameEndBehavior != Farmer.canMoveNow)
-            return;
-
-        // The native swipe callback runs on frame entry. Once the target took damage, release the
-        // remaining swing and let the next update handle healing, movement or a fresh attack.
-        if (cancelRecovery && frame < endFrame && !player.CanMove
-            && frames[frame].frameStartBehavior == player.showSwordSwipe && fight.TookDamage(target))
-        {
-            meleeSwing = null;
-            player.completelyStopAnimatingOrDoingAction();
-            Farmer.canMoveNow(player);
-            return;
-        }
-
-        if (!canRepeat || !swing.CanRepeat || frame != endFrame || SupplyManager.NeedsHealing(player, healthThreshold)
-            || target is not { Health: > 0, IsMonster: true, IsInvisible: false }
-            || target.isInvincible() || MeleeGeometry.HasClosedShell(target) || target is Mummy { reviveTimer.Value: > 0 }
-            || !MeleeGeometry.CanDamageNow(target)
-            || !location.characters.Contains(target) || !MeleeGeometry.CanReachMonster(location, player.TilePoint, target))
-            return;
-
-        // The native repeat keeps the same facing. Let the next normal decision re-aim if needed.
-        if (MeleeGeometry.FindSwing(weapon, player.GetBoundingBox(), target, player.FacingDirection) is not { } aim
-            || aim.Facing != player.FacingDirection)
-            return;
-
-        Point position = player.StandingPixel;
-        Point center = target.GetBoundingBox().Center;
-        ObserveCombatProgress(position, recoveredHealth: false);
-        if (fight.Misses >= MaximumIneffectiveSwings)
-            return;
-
-        // FireTool broadcasts the input and calls leftClick synchronously. At this index leftClick
-        // starts a new swing. The earlier sword/club window can leave a click queued after a stop.
-        if (controls.TryRepeatAttack(player, weapon))
-        {
-            RecordSwing(position, center, withinHitbox: true);
-            meleeSwing = new MeleeSwing(weapon, CanRepeat: false);
-        }
-    }
-
-    private static bool IsActionBlocked(Farmer player) => player.isEating || player.canOnlyWalk
+    internal static bool IsActionBlocked(Farmer player) => player.isEating || player.canOnlyWalk
         || player.TemporaryItem is not null || Game1.activeClickableMenu is not null || Game1.fadeToBlack
         || Game1.dialogueUp || Game1.eventUp || Game1.freezeControls;
 
-    public void Reset(Farmer player)
+    public void Reset()
     {
-        ReleaseFinishedShellSwing();
-        controls.ReleaseFinished(player);
+        shellSwing = null;
         slingshot.Reset();
-        supplies.Reset();
+        Supplies.Reset();
         combatLocation = null;
         ClearCombatProgress();
     }
@@ -403,7 +297,6 @@ internal sealed class Survival(ToolControls controls)
         fight.Health = target.Health;
         fight.Shell = MeleeGeometry.ShellHealth(target);
         swingPending = false;
-        meleeSwing = null;
 
         // A successful heal buys one more attempt at a stalled fight. Re-arm it when the monster takes damage.
         if (recoveredHealth && !fight.RetriedAfterHealing && (fight.Misses > 0 || obstructedTicks > 0))
@@ -421,7 +314,7 @@ internal sealed class Survival(ToolControls controls)
         if (location.characters.Count == 0)
         {
             obstructedTicks = 0;
-            if (healingRemedy is not null && supplies.TryStartRemedy(player, healingRemedy))
+            if (healingRemedy is not null && Supplies.TryStartRemedy(player, healingRemedy))
                 return (SurvivalStatus.Busy, null);
             return (SurvivalStatus.Ready, null);
         }
@@ -433,7 +326,7 @@ internal sealed class Survival(ToolControls controls)
         {
             if (meleeCandidates.Count == 0)
             {
-                if (healingRemedy is not null && supplies.TryStartRemedy(player, healingRemedy))
+                if (healingRemedy is not null && Supplies.TryStartRemedy(player, healingRemedy))
                     return (SurvivalStatus.Busy, null);
 
                 if (slingshotReady && hasSlingshotCandidate && TryShootAny(location, player, config, focus))
@@ -466,7 +359,7 @@ internal sealed class Survival(ToolControls controls)
                     }
                 }
 
-                if (supplies.TryStartRemedy(player, healingRemedy))
+                if (Supplies.TryStartRemedy(player, healingRemedy))
                     return (SurvivalStatus.Busy, null);
             }
 
@@ -484,6 +377,8 @@ internal sealed class Survival(ToolControls controls)
                     obstructedTicks = 0;
                     return (SurvivalStatus.Busy, null);
                 }
+                if (controls.ChangedSelectionThisTick)
+                    return (SurvivalStatus.Busy, null);
             }
 
             if (config.WeaponIds.Length > 0 && TryPreferredWeapon(location, player, config,
@@ -692,7 +587,8 @@ internal sealed class Survival(ToolControls controls)
             ConfiguredWeapon entry = configuredWeapons[i];
             if (entry.Tool is Slingshot ranged)
                 // Supported slingshots share the same shot geometry and flight limits.
-                return slingshot.TryShoot(location, player, ranged, entry.Slot, config.PrioritizeSpecialSlimes, focus);
+                return slingshot.TryShoot(location, player, ranged, entry.Slot, config.PrioritizeSpecialSlimes, focus)
+                    || controls.ChangedSelectionThisTick;
         }
 
         return false;
@@ -709,7 +605,8 @@ internal sealed class Survival(ToolControls controls)
                 if (!slingshotReady)
                     continue;
 
-                if (slingshot.TryShoot(location, player, ranged, entry.Slot, config.PrioritizeSpecialSlimes, focus))
+                if (slingshot.TryShoot(location, player, ranged, entry.Slot, config.PrioritizeSpecialSlimes, focus)
+                    || controls.ChangedSelectionThisTick)
                     return true;
 
                 // Supported slingshots share the same shot geometry and flight limits.
@@ -775,11 +672,26 @@ internal sealed class Survival(ToolControls controls)
     private bool TrySwing(Farmer player, Weapon weapon, int facing, Threat threat, bool special)
     {
         if (!controls.TryStartAttack(player, weapon.Slot, weapon.Item, facing, special))
-            return false;
+            return controls.ChangedSelectionThisTick;
 
+        if (!special)
+            recovery = (threat.Target, fight.Health, weapon.Item);
         RecordSwing(player.StandingPixel, threat.Center, threat.WithinHitbox);
-        meleeSwing = special ? null : new MeleeSwing(weapon.Item, CanRepeat: true);
         return true;
+    }
+
+    internal void ObserveMeleeSwing(Farmer farmer, bool cancel)
+    {
+        if (recovery is not { } pending)
+            return;
+        if (cancel && farmer.UsingTool && ReferenceEquals(farmer.CurrentTool, pending.Tool)
+            && ReferenceEquals(farmer.currentLocation, combatLocation))
+        {
+            if (pending.Target.Health >= pending.Health)
+                return;
+            controls.RequestRecoveryCancel();
+        }
+        recovery = null;
     }
 
     private void RecordSwing(Point position, Point center, bool withinHitbox)
@@ -820,7 +732,6 @@ internal sealed class Survival(ToolControls controls)
         combatTarget = target;
         obstructedTicks = 0;
         swingPending = false;
-        meleeSwing = null;
         if (inactiveFights.Remove(target, out fight))
             ObserveCombatProgress(position, recoveredHealth: false);
         else
@@ -830,13 +741,12 @@ internal sealed class Survival(ToolControls controls)
     private void ClearCombatProgress()
     {
         combatTarget = null;
+        recovery = null;
         fight = default;
         inactiveFights.Clear();
         meleeCandidates.Clear();
         configuredWeapons.Clear();
         swingPending = false;
-        meleeSwing = null;
-        projectileSidestep = null;
         obstructedTicks = 0;
     }
 

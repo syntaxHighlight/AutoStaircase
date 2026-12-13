@@ -13,8 +13,10 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
 {
     private const int NearbySearchDistance = 8;
     private const int NoProgressLimit = 420;
-    private const int LavaLurkNoProgressLimit = 900;
+    private const int OptionalNoProgressLimit = 120;
+    private const int LavaLurkNoProgressLimit = 1800;
     private const int EngagementLimit = 1800;
+    private const int LavaLurkEngagementLimit = 3600;
     private const int MovementProgress = 32;
 
     private static readonly Comparison<(Point Tile, int Distance)> CompareApproachDistance =
@@ -25,6 +27,9 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
 
     private int lowestHealth = target.Health;
     private int lowestShell = MeleeGeometry.ShellHealth(target);
+    private float closestLurkDistSq = target is LavaLurk
+        ? Vector2.DistanceSquared(target.StandingPixel.ToVector2(), standingPixel.ToVector2())
+        : float.PositiveInfinity;
     private int idleUpdates;
     private int updates;
     private Point lastProgressPosition = standingPixel;
@@ -38,14 +43,29 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
 
     public void ObserveTargetPosition() => targetPosition = (target.TilePoint, target.IsInvisible);
 
-    public bool CanContinue(Point standing)
+    public bool CanContinue(Point standing, bool required)
     {
         if (!Game1.shouldTimePass() || Game1.activeClickableMenu is not null)
             return true;
 
         int shell = MeleeGeometry.ShellHealth(target);
         Point movement = standing - lastProgressPosition;
-        if (target.Health < lowestHealth || shell < lowestShell
+        bool lurkProgressed = false;
+        if (target is LavaLurk lurk)
+        {
+            float distSq = Vector2.DistanceSquared(lurk.StandingPixel.ToVector2(), standing.ToVector2());
+            if (distSq + 1024f < closestLurkDistSq)
+            {
+                closestLurkDistSq = distSq;
+                lurkProgressed = true;
+            }
+            else if (lurk.currentState.Value is LavaLurk.State.Emerged or LavaLurk.State.Firing)
+            {
+                lurkProgressed = true;
+            }
+        }
+
+        if (target.Health < lowestHealth || shell < lowestShell || lurkProgressed
             || Math.Abs(movement.X) + Math.Abs(movement.Y) >= MovementProgress)
         {
             lowestHealth = Math.Min(lowestHealth, target.Health);
@@ -54,8 +74,12 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
             idleUpdates = 0;
         }
 
-        return ++idleUpdates < (target is LavaLurk ? LavaLurkNoProgressLimit : NoProgressLimit)
-            && ++updates < EngagementLimit;
+        bool isLavaLurk = target is LavaLurk;
+        // Let the planner move on after two idle seconds for optional work only.
+        int idleLimit = isLavaLurk ? LavaLurkNoProgressLimit
+            : required ? NoProgressLimit : OptionalNoProgressLimit;
+        return ++idleUpdates < idleLimit
+            && ++updates < (isLavaLurk ? LavaLurkEngagementLimit : EngagementLimit);
     }
 
     internal static int SpecialSlimePriority(Monster monster) => monster switch
@@ -361,7 +385,7 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         if (melee.Count == 0 && slingshot is null)
             return null;
 
-        const int lureRange = 9;
+        const int lureRange = 14;
         const int meleeSearchRadius = 3;
         int attackRange = slingshot is null ? 2 : SlingshotCombat.MaxTargetDistance / ShotGeometry.TileSize + 1;
         int radius = Math.Max(lureRange, attackRange);
@@ -390,10 +414,16 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         float bestShoreDistSq = float.PositiveInfinity;
         int bestShoreRouteDist = int.MaxValue;
         Vector2 lurkStanding = lurk.StandingPixel.ToVector2();
+        HashSet<Point>? lavaPool = location is VolcanoDungeon volcano
+            ? CollectConnectedLavaPool(volcano, center, maxRadius: 18)
+            : null;
         for (int i = 0; i < approaches.Count; i++)
         {
             var (tile, distance) = approaches[i];
             if (TileGap(tile) > lureRange)
+                continue;
+
+            if (lavaPool is not null && !IsOpenLavaShoreline((VolcanoDungeon)location, tile, lavaPool))
                 continue;
 
             float distSq = Vector2.DistanceSquared(Navigation.TileCenter(tile).ToVector2(), lurkStanding);
@@ -415,7 +445,10 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         for (int y = center.Y - meleeSearchRadius; y <= center.Y + meleeSearchRadius; y++)
         {
             Point candidate = new(x, y);
-            if (routes.Distance(candidate) is null && CanStandClear(farmer, candidate, lurk) && CanSwingAt(candidate))
+            if (routes.Distance(candidate) is null
+                && (lavaPool is null || lavaPool.Contains(candidate))
+                && CanStandClear(farmer, candidate, lurk)
+                && CanSwingAt(candidate))
                 goals.Add(candidate);
         }
         return new LavaLurkApproach(null, shore, goals);
@@ -437,6 +470,73 @@ internal sealed class FloorCombat(Monster target, Point standingPixel, bool prio
         }
 
         int TileGap(Point tile) => Math.Max(Math.Abs(tile.X - center.X), Math.Abs(tile.Y - center.Y));
+    }
+
+    private static HashSet<Point> CollectConnectedLavaPool(VolcanoDungeon volcano, Point origin, int maxRadius)
+    {
+        var pool = new HashSet<Point>();
+        var back = volcano.Map?.GetLayer("Back");
+        if (back is null)
+            return pool;
+
+        int w = back.LayerWidth;
+        int h = back.LayerHeight;
+        var queue = new Queue<Point>(64);
+
+        void TrySeed(Point p)
+        {
+            if ((uint)p.X < (uint)w && (uint)p.Y < (uint)h
+                && volcano.isWaterTile(p.X, p.Y) && pool.Add(p))
+                queue.Enqueue(p);
+        }
+
+        TrySeed(origin);
+        if (pool.Count == 0)
+        {
+            for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                if (dx != 0 || dy != 0)
+                    TrySeed(new Point(origin.X + dx, origin.Y + dy));
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            Point current = queue.Dequeue();
+            for (int i = 0; i < Navigation.Directions.Length; i++)
+            {
+                Point next = current + Navigation.Directions[i];
+                if ((uint)next.X >= (uint)w || (uint)next.Y >= (uint)h)
+                    continue;
+                if (Math.Abs(next.X - origin.X) > maxRadius || Math.Abs(next.Y - origin.Y) > maxRadius)
+                    continue;
+                if (volcano.isWaterTile(next.X, next.Y) && pool.Add(next))
+                    queue.Enqueue(next);
+            }
+        }
+
+        return pool;
+    }
+
+    private static bool IsOpenLavaShoreline(VolcanoDungeon volcano, Point tile, HashSet<Point> lavaPool)
+    {
+        if (lavaPool.Count == 0)
+            return false;
+
+        // Already standing on a cooled lava tile inside this pool.
+        if (lavaPool.Contains(tile))
+            return true;
+
+        // Must directly border the connected lava pool with no solid wall tile between them.
+        for (int i = 0; i < Navigation.Directions.Length; i++)
+        {
+            Point neighbor = tile + Navigation.Directions[i];
+            if (lavaPool.Contains(neighbor) && !volcano.BlocksDamageLOS(neighbor.X, neighbor.Y))
+                return true;
+        }
+
+        return false;
     }
 
     internal static bool CanDamageNow(Monster monster) => MeleeGeometry.CanDamageNow(monster);

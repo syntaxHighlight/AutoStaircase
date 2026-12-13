@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using StardewValley;
+using StardewValley.Locations;
 using SObject = StardewValley.Object;
 
 namespace AutoStaircase;
@@ -13,12 +14,10 @@ internal sealed class SupplyManager(ToolControls controls)
     private const int HealingRetryTicks = 20;
     private const int MaximumHealingFailures = 2;
 
-    internal enum RecoveryKind { Healing, BeforeRisk, Remedy }
-
     private readonly record struct HealingBuff(Buff Effect, bool ReplacedPrevious, bool ResumeBuff);
     private readonly record struct BuffCategories(bool HasFoodBuff, bool HasDrinkBuff);
 
-    private (Buff? Food, Buff? Drink, RecoveryKind Kind, bool ResumeFood, bool ResumeDrink)? pendingRecovery;
+    private (Buff? Food, Buff? Drink, SupplyPurpose Kind, bool ResumeFood, bool ResumeDrink)? pendingRecovery;
     private HealingBuff? healingFoodBuff;
     private HealingBuff? healingDrinkBuff;
     private int healingFailures;
@@ -27,6 +26,17 @@ internal sealed class SupplyManager(ToolControls controls)
     private bool riskHealingFailed;
     private object? cachedObjectData;
     private readonly Dictionary<string, BuffCategories> buffCategoryCache = new(StringComparer.Ordinal);
+
+    // Match Game1.pressActionButton: the order is team-wide, its restriction is local.
+    internal static bool FoodAllowedByOrder(Farmer player)
+    {
+        bool active = player.team.SpecialOrderRuleActive("SC_NO_FOOD");
+        return DecisionRules.FoodAllowedByOrder(active,
+            active && player.currentLocation is MineShaft mine ? mine.getMineArea() : null);
+    }
+
+    internal static bool CanEatNow(Farmer player, SObject food) =>
+        FoodAllowedByOrder(player) && (!player.hasBuff(Buff.nauseous) || food.HasContextTag(NauseaRemedyTag));
 
     internal static bool NeedsHealing(Farmer player, int healthThreshold) =>
         player.health < Math.Min(healthThreshold, player.maxHealth);
@@ -47,6 +57,8 @@ internal sealed class SupplyManager(ToolControls controls)
         cachedObjectData = null;
     }
 
+    internal void CancelPendingRecovery() => pendingRecovery = null;
+
     internal bool ObservePendingRecovery(Farmer player)
     {
         if (pendingRecovery is not { } previous)
@@ -58,9 +70,9 @@ internal sealed class SupplyManager(ToolControls controls)
         bool recoveredHealth = player.health > healthBeforeHealing;
         if (recoveredHealth)
             healingFailures = 0;
-        else if (previous.Kind == RecoveryKind.BeforeRisk)
+        else if (previous.Kind == SupplyPurpose.BeforeRisk)
             riskHealingFailed = true;
-        else if (previous.Kind == RecoveryKind.Healing)
+        else if (previous.Kind == SupplyPurpose.Healing)
             RecordHealingFailure();
 
         return recoveredHealth;
@@ -71,7 +83,7 @@ internal sealed class SupplyManager(ToolControls controls)
         long projected = player.health;
         string[] healingIds = config.HealingItemIds;
         if (!config.HealBeforeRiskyActions || riskHealingFailed || healingIds.Length == 0
-            || projected <= 0 || projected >= player.maxHealth || player.team.SpecialOrderRuleActive("SC_NO_FOOD"))
+            || projected <= 0 || projected >= player.maxHealth || !FoodAllowedByOrder(player))
             return player.health;
 
         bool reducedHealing = player.team.calicoStatueEffects.ContainsKey(6)
@@ -106,7 +118,7 @@ internal sealed class SupplyManager(ToolControls controls)
             return false;
 
         var (food, _) = FindHealingItem(player, config.HealingItemIds);
-        if (StartRecovery(player, food!, RecoveryKind.BeforeRisk))
+        if (StartRecovery(player, food!, SupplyPurpose.BeforeRisk))
             return true;
 
         riskHealingFailed = true;
@@ -127,7 +139,7 @@ internal sealed class SupplyManager(ToolControls controls)
             if (healingFailures >= MaximumHealingFailures)
                 return (SurvivalStatus.Halt, "status.healing-failed");
 
-            if (StartRecovery(player, healingItem, RecoveryKind.Healing))
+            if (StartRecovery(player, healingItem, SupplyPurpose.Healing))
                 return (SurvivalStatus.Busy, null);
 
             RecordHealingFailure();
@@ -136,8 +148,16 @@ internal sealed class SupplyManager(ToolControls controls)
         return (SurvivalStatus.Ready, null);
     }
 
+    internal bool TryDailyHeal(Farmer player, IReadOnlyList<string> ids)
+    {
+        // A declined confirmation must not permanently disable daily care or halt a later mining run.
+        if (healingFailures > 0 && Game1.ticks >= nextHealingTick)
+            ResetHealingFailures();
+        return TryHeal(player, ids, canEat: true).Status == SurvivalStatus.Busy;
+    }
+
     internal bool TryStartRemedy(Farmer player, SObject remedy) =>
-        StartRecovery(player, remedy, RecoveryKind.Remedy);
+        StartRecovery(player, remedy, SupplyPurpose.Remedy);
 
     internal bool TryMaintainSupplies(Farmer player, ModConfig config, bool needsHealing, bool nauseated)
     {
@@ -145,25 +165,24 @@ internal sealed class SupplyManager(ToolControls controls)
         bool drinkBlocked = false;
         if (!needsHealing)
         {
-            double refreshMilliseconds = config.BuffRefreshSeconds * 1000d;
-            var food = FindBuff(player, config.FoodBuffItemIds, drink: false, healingFoodBuff, refreshMilliseconds,
-                config.RestoreBuffAfterHealing, nauseated, config.ClearNauseaForBuffs);
-            if (food.Item is { } foodItem && controls.TryEat(player, foodItem))
+            if (TryBuff(player, config, drink: false, nauseated, config.ClearNauseaForBuffs, out foodBlocked)
+                || TryBuff(player, config, drink: true, nauseated, config.ClearNauseaForBuffs, out drinkBlocked))
                 return true;
-
-            var drink = FindBuff(player, config.DrinkBuffItemIds, drink: true, healingDrinkBuff, refreshMilliseconds,
-                config.RestoreBuffAfterHealing, nauseated, config.ClearNauseaForBuffs);
-            if (drink.Item is { } drinkItem && controls.TryEat(player, drinkItem))
-                return true;
-
-            foodBlocked = food.BlockedByNausea;
-            drinkBlocked = drink.BlockedByNausea;
         }
 
         bool forBuffs = config.ClearNauseaForBuffs && (foodBlocked || drinkBlocked);
         return nauseated && (config.ClearCurableDebuffs || forBuffs)
             && FindDebuffRemedy(player, config.DebuffRemedyItemIds) is { } remedy
-            && StartRecovery(player, remedy, RecoveryKind.Remedy, resumeFood: forBuffs && foodBlocked, resumeDrink: forBuffs && drinkBlocked);
+            && StartRecovery(player, remedy, SupplyPurpose.Remedy, resumeFood: forBuffs && foodBlocked, resumeDrink: forBuffs && drinkBlocked);
+    }
+
+    internal bool TryBuff(Farmer player, ModConfig config, bool drink, bool nauseated, bool clearNausea, out bool blocked)
+    {
+        var buff = FindBuff(player, drink ? config.DrinkBuffItemIds : config.FoodBuffItemIds, drink,
+            drink ? healingDrinkBuff : healingFoodBuff, config.BuffRefreshSeconds * 1000d,
+            config.RestoreBuffAfterHealing, nauseated, clearNausea);
+        blocked = buff.BlockedByNausea;
+        return buff.Item is { } item && (controls.TryEat(player, item, drink ? SupplyPurpose.DrinkBuff : SupplyPurpose.FoodBuff) || controls.ChangedSelectionThisTick);
     }
 
     internal static SObject? FindDebuffRemedy(Farmer player, IReadOnlyList<string> ids)
@@ -196,7 +215,7 @@ internal sealed class SupplyManager(ToolControls controls)
         nextHealingTick = Game1.ticks + HealingRetryTicks;
     }
 
-    private static (SObject? Item, bool TemporarilyBlocked) FindHealingItem(Farmer player, IReadOnlyList<string> ids)
+    internal static (SObject? Item, bool TemporarilyBlocked) FindHealingItem(Farmer player, IReadOnlyList<string> ids)
     {
         bool temporarilyBlocked = false;
         var items = player.Items;
@@ -225,12 +244,12 @@ internal sealed class SupplyManager(ToolControls controls)
         (AppliedBuff(player, IsDrink(food) ? Buff.quenched : Buff.full),
             food.HasContextTag(NauseaRemedyTag) ? null : AppliedBuff(player, Buff.nauseous));
 
-    private bool StartRecovery(Farmer player, SObject food, RecoveryKind kind, bool resumeFood = false, bool resumeDrink = false)
+    private bool StartRecovery(Farmer player, SObject food, SupplyPurpose kind, bool resumeFood = false, bool resumeDrink = false)
     {
         var previousBuffs = (AppliedBuff(player, FoodBuffId), AppliedBuff(player, DrinkBuffId), kind, resumeFood, resumeDrink);
         int before = player.health;
-        if (!controls.TryEat(player, food))
-            return false;
+        if (!controls.TryEat(player, food, kind))
+            return controls.ChangedSelectionThisTick;
 
         healthBeforeHealing = before;
         pendingRecovery = previousBuffs;
@@ -362,6 +381,7 @@ internal sealed class SupplyManager(ToolControls controls)
     private static bool IsActive(Buff? buff) =>
         buff is { millisecondsDuration: > 0 or Buff.ENDLESS };
 
-    private static bool IsDrink(SObject food) =>
-        Game1.objectData.TryGetValue(food.ItemId, out var data) && data.IsDrink;
+    internal static bool IsDrink(SObject food) =>
+        Game1.objectData.TryGetValue(food.ItemId, out var data) && data.IsDrink
+        && food.preserve.Value != SObject.PreserveType.Pickle;
 }

@@ -14,8 +14,6 @@ internal sealed class RingLoadouts
 
         public int Count => (Left is null ? 0 : 1) + (Right is null ? 0 : 1);
 
-        public bool Wears(Ring ring) => ReferenceEquals(Left, ring) || ReferenceEquals(Right, ring);
-
         public int ChangesFrom(Loadout other) =>
             (ReferenceEquals(Left, other.Left) ? 0 : 1) + (ReferenceEquals(Right, other.Right) ? 0 : 1);
     }
@@ -25,67 +23,27 @@ internal sealed class RingLoadouts
     private readonly List<Choice> choices = [];
     private readonly HashSet<Ring> seen = new(ReferenceEqualityComparer.Instance);
     private readonly BuffEffects effects = new();
-    private readonly List<int> freedSlots = new(2);
-    private readonly List<Ring> removed = new(2);
 
-    private Loadout? original;
-    private Loadout expected;
-    private bool? scene;
-    private bool relinquished;
-
-    internal void SetScene(Farmer farmer, bool magnetism)
+    internal void SetScene(Farmer farmer, bool magnetism, AutomaticInventory inventory)
     {
-        if (relinquished || farmer.currentLocation is null)
-            return;
-
         var current = new Loadout(farmer);
-        if (original is null)
-            original = expected = current;
-        else if (current.ChangesFrom(expected) > 0)
-        {
-            relinquished = true;
-            return;
-        }
-
-        if (scene == magnetism)
-            return;
-
         Loadout best = Choose(farmer, current, magnetism).Gear;
-        if (best.ChangesFrom(current) == 0 || TryApply(farmer, current, best))
-        {
-            expected = best;
-            scene = magnetism;
-        }
+        if (!ReferenceEquals(current.Left, best.Left))
+            inventory.RequestRing(farmer, true, current.Left, best.Left);
+        if (!ReferenceEquals(current.Right, best.Right))
+            inventory.RequestRing(farmer, false, current.Right, best.Right);
     }
 
-    internal int PickupRadius(Farmer farmer)
+    internal int PickupClicks(Farmer farmer)
     {
         var current = new Loadout(farmer);
-        return relinquished || scene is true || (original is not null && current.ChangesFrom(expected) > 0)
-            ? farmer.GetAppliedMagneticRadius()
-            : Choose(farmer, current, magnetism: true).MagneticRadius;
+        Loadout next = Choose(farmer, current, magnetism: true).Gear;
+        return Clicks(current.Left, next.Left) + Clicks(current.Right, next.Right);
+
+        static int Clicks(Ring? old, Ring? ring) => ReferenceEquals(old, ring) ? 0 : old is null || ring is null ? 2 : 3;
     }
 
-    internal void Restore(Farmer farmer) => TryRestore(farmer);
-
-    internal bool TryRestore(Farmer farmer)
-    {
-        if (original is not Loadout target)
-            return true;
-
-        Loadout lastExpected = expected;
-        original = null;
-        scene = null;
-        bool restore = !relinquished;
-        relinquished = false;
-        expected = default;
-
-        var current = new Loadout(farmer);
-        if (!restore || current.ChangesFrom(lastExpected) != 0 || target.ChangesFrom(current) == 0)
-            return true;
-
-        return farmer.currentLocation is not null && TryApply(farmer, current, target);
-    }
+    internal int PickupRadius(Farmer farmer) => Choose(farmer, new Loadout(farmer), magnetism: true).MagneticRadius;
 
     private (Loadout Gear, int MagneticRadius) Choose(Farmer farmer, Loadout current, bool magnetism)
     {
@@ -122,6 +80,11 @@ internal sealed class RingLoadouts
                 {
                     Choice second = choices[j];
                     if (first.Ring is not null && ReferenceEquals(first.Ring, second.Ring))
+                        continue;
+
+                    // Swapping sides has no scoring benefit and would need an extra temporary slot.
+                    if ((first.Ring is not null && ReferenceEquals(first.Ring, current.Right))
+                        || (second.Ring is not null && ReferenceEquals(second.Ring, current.Left)))
                         continue;
 
                     var candidate = new Loadout(first.Ring, second.Ring);
@@ -162,74 +125,6 @@ internal sealed class RingLoadouts
         {
             choices.Clear();
             seen.Clear();
-        }
-    }
-
-    private bool TryApply(Farmer farmer, Loadout current, Loadout desired)
-    {
-        freedSlots.Clear();
-        removed.Clear();
-        try
-        {
-            int capacity = Math.Min(farmer.MaxItems, farmer.Items.Count);
-            if (!FindIncoming(desired.Left) || !FindIncoming(desired.Right))
-                return false;
-
-            int incomingCount = freedSlots.Count;
-            if (current.Left is Ring left && !desired.Wears(left))
-                removed.Add(left);
-            if (current.Right is Ring right && !desired.Wears(right))
-                removed.Add(right);
-
-            for (int slot = 0; slot < capacity && freedSlots.Count < removed.Count; slot++)
-            {
-                if (farmer.Items[slot] is null)
-                    freedSlots.Add(slot);
-            }
-            if (freedSlots.Count < removed.Count)
-                return false;
-
-            // Reserve every destination before detaching anything, including a slot freed by each incoming ring.
-            for (int index = 0; index < incomingCount; index++)
-                farmer.Items[freedSlots[index]] = null;
-
-            bool changeLeft = !ReferenceEquals(current.Left, desired.Left);
-            bool changeRight = !ReferenceEquals(current.Right, desired.Right);
-            if (changeLeft && current.Left is not null)
-                farmer.Equip(null, farmer.leftRing);
-            if (changeRight && current.Right is not null)
-                farmer.Equip(null, farmer.rightRing);
-
-            if (changeLeft && desired.Left is not null)
-                farmer.Equip(desired.Left, farmer.leftRing);
-            if (changeRight && desired.Right is not null)
-                farmer.Equip(desired.Right, farmer.rightRing);
-
-            for (int index = 0; index < removed.Count; index++)
-                farmer.Items[freedSlots[index]] = removed[index];
-
-            return true;
-
-            bool FindIncoming(Ring? ring)
-            {
-                if (ring is null || current.Wears(ring))
-                    return true;
-
-                for (int slot = 0; slot < capacity; slot++)
-                {
-                    if (ReferenceEquals(farmer.Items[slot], ring))
-                    {
-                        freedSlots.Add(slot);
-                        return true;
-                    }
-                }
-                return false;
-            }
-        }
-        finally
-        {
-            freedSlots.Clear();
-            removed.Clear();
         }
     }
 }

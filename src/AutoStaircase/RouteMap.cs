@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using StardewValley;
 
@@ -8,20 +8,41 @@ namespace AutoStaircase;
 
 internal sealed class RouteMap
 {
-    internal record struct Node(int Distance, Point FirstStep, Point Previous = default, byte Edges = 0, bool Scanned = false);
-
-    private readonly Dictionary<Point, Node> nodes;
+    private readonly int width;
+    private readonly int height;
+    private readonly int[] distance;
+    private readonly int[] firstStepIdx;
+    private readonly int[] previousIdx;
+    private readonly byte[] edges;
+    private readonly Point[] reachableTiles;
     private readonly Rectangle[] characterObstacles;
     private readonly bool directed;
     private readonly bool originCenterBlocked;
-    private Dictionary<Point, Dictionary<Point, int>>? distancesBySource;
+    private Dictionary<int, int[]>? distancesBySource;
 
-    internal RouteMap(Point origin, Dictionary<Point, Node> nodes, Rectangle[] characterObstacles,
-        bool originCenterBlockedByCharacter, bool directed = false, bool originCenterBlocked = false,
+    internal RouteMap(
+        Point origin,
+        int width,
+        int height,
+        int[] distance,
+        int[] firstStepIdx,
+        int[] previousIdx,
+        byte[] edges,
+        Point[] reachableTiles,
+        Rectangle[] characterObstacles,
+        bool originCenterBlockedByCharacter,
+        bool directed = false,
+        bool originCenterBlocked = false,
         Point? permittedVolcanoWarp = null)
     {
         Origin = origin;
-        this.nodes = nodes;
+        this.width = width;
+        this.height = height;
+        this.distance = distance;
+        this.firstStepIdx = firstStepIdx;
+        this.previousIdx = previousIdx;
+        this.edges = edges;
+        this.reachableTiles = reachableTiles;
         this.characterObstacles = characterObstacles;
         this.directed = directed;
         this.originCenterBlocked = originCenterBlocked;
@@ -29,22 +50,58 @@ internal sealed class RouteMap
         PermittedVolcanoWarp = permittedVolcanoWarp;
     }
 
+    internal static RouteMap Empty(
+        Point origin,
+        Rectangle[] characterObstacles,
+        bool originCenterBlockedByCharacter,
+        bool originCenterBlocked = false,
+        Point? permittedVolcanoWarp = null) =>
+        new(origin, 0, 0, [], [], [], [], [], characterObstacles,
+            originCenterBlockedByCharacter, directed: false, originCenterBlocked, permittedVolcanoWarp);
+
     public Point Origin { get; }
-    public IEnumerable<Point> Tiles => OriginNeedsDeparture ? nodes.Keys.Where(tile => tile != Origin) : nodes.Keys;
+    public IEnumerable<Point> Tiles => reachableTiles;
     public bool HasCharacterObstacles => characterObstacles.Length > 0;
     public bool OriginCenterBlockedByCharacter { get; }
     public bool OriginNeedsDeparture => OriginCenterBlockedByCharacter || originCenterBlocked;
     public Point? PermittedVolcanoWarp { get; }
 
-    public int? Distance(Point tile) => !(OriginNeedsDeparture && tile == Origin)
-        && nodes.TryGetValue(tile, out var node) ? node.Distance : null;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryGetIndex(Point tile, out int idx)
+    {
+        if ((uint)tile.X < (uint)width && (uint)tile.Y < (uint)height)
+        {
+            idx = tile.Y * width + tile.X;
+            return true;
+        }
+
+        idx = -1;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Point IndexToPoint(int idx)
+    {
+        int y = idx / width;
+        return new Point(idx - y * width, y);
+    }
+
+    public int? Distance(Point tile)
+    {
+        if (OriginNeedsDeparture && tile == Origin)
+            return null;
+        if (!TryGetIndex(tile, out int idx))
+            return null;
+        int d = distance[idx];
+        return d >= 0 ? d : null;
+    }
 
     internal bool TryGetNode(Point tile, out int distance, out byte edges)
     {
-        if (!(OriginNeedsDeparture && tile == Origin) && nodes.TryGetValue(tile, out Node node))
+        if (!(OriginNeedsDeparture && tile == Origin) && TryGetIndex(tile, out int idx) && this.distance[idx] >= 0)
         {
-            distance = node.Distance;
-            edges = node.Edges;
+            distance = this.distance[idx];
+            edges = this.edges[idx];
             return true;
         }
 
@@ -55,11 +112,12 @@ internal sealed class RouteMap
 
     internal bool TryGetNode(Point tile, out int distance, out Point previous, out byte edges)
     {
-        if (!(OriginNeedsDeparture && tile == Origin) && nodes.TryGetValue(tile, out Node node))
+        if (!(OriginNeedsDeparture && tile == Origin) && TryGetIndex(tile, out int idx) && this.distance[idx] >= 0)
         {
-            distance = node.Distance;
-            previous = node.Previous;
-            edges = node.Edges;
+            distance = this.distance[idx];
+            int prev = previousIdx[idx];
+            previous = prev >= 0 ? IndexToPoint(prev) : default;
+            edges = this.edges[idx];
             return true;
         }
 
@@ -71,9 +129,9 @@ internal sealed class RouteMap
 
     internal bool TryGetEdges(Point tile, out byte edges)
     {
-        if (nodes.TryGetValue(tile, out Node node))
+        if (TryGetIndex(tile, out int idx) && distance[idx] >= 0)
         {
-            edges = node.Edges;
+            edges = this.edges[idx];
             return true;
         }
 
@@ -81,7 +139,7 @@ internal sealed class RouteMap
         return false;
     }
 
-    internal bool ContainsNode(Point tile) => nodes.ContainsKey(tile);
+    internal bool ContainsNode(Point tile) => TryGetIndex(tile, out int idx) && distance[idx] >= 0;
 
     internal static bool HasEdge(byte edges, int direction) => (edges & (1 << direction)) != 0;
 
@@ -89,103 +147,235 @@ internal sealed class RouteMap
     {
         if (from == Origin)
             return Distance(to);
-        if (!nodes.ContainsKey(from) || Distance(to) is null)
+        if (!TryGetIndex(from, out int fromIdx) || distance[fromIdx] < 0 || Distance(to) is null)
             return null;
         if (!directed && to == Origin)
             return Distance(from);
         if (from == to)
             return 0;
 
-        distancesBySource ??= new Dictionary<Point, Dictionary<Point, int>>();
-        if (distancesBySource.TryGetValue(from, out var fromDistances))
-            return fromDistances.TryGetValue(to, out int distance) ? distance : null;
-        // Bug evasion permits some crossings only in the direction away from a bug.
-        if (!directed && distancesBySource.TryGetValue(to, out var toDistances))
-            return toDistances.TryGetValue(from, out int distance) ? distance : null;
-
-        var distances = new Dictionary<Point, int> { [from] = 0 };
-        var frontier = new Queue<Point>();
-        frontier.Enqueue(from);
-        while (frontier.TryDequeue(out Point current))
+        int toIdx = to.Y * width + to.X;
+        distancesBySource ??= new Dictionary<int, int[]>();
+        if (distancesBySource.TryGetValue(fromIdx, out int[]? fromDistances))
         {
-            byte edges = nodes[current].Edges;
-            int nextDistance = distances[current] + 1;
-            for (int i = 0; i < Navigation.Directions.Length; i++)
-            {
-                if (!HasEdge(edges, i))
-                    continue;
+            int d = fromDistances[toIdx];
+            return d >= 0 ? d : null;
+        }
 
-                Point neighbor = current + Navigation.Directions[i];
-                if (distances.TryAdd(neighbor, nextDistance))
-                    frontier.Enqueue(neighbor);
+        // Bug evasion permits some crossings only in the direction away from a bug.
+        if (!directed && distancesBySource.TryGetValue(toIdx, out int[]? toDistances))
+        {
+            int d = toDistances[fromIdx];
+            return d >= 0 ? d : null;
+        }
+
+        int w = width;
+        int total = w * height;
+        int[] dist = new int[total];
+        Array.Fill(dist, -1);
+        int[] queue = new int[total];
+
+        dist[fromIdx] = 0;
+        int head = 0;
+        int tail = 0;
+        queue[tail++] = fromIdx;
+
+        while (head < tail)
+        {
+            int cur = queue[head++];
+            byte curEdges = edges[cur];
+            if (curEdges == 0)
+                continue;
+
+            int nextDist = dist[cur] + 1;
+            if ((curEdges & WalkabilityGrid.NorthMask) != 0)
+            {
+                int nb = cur - w;
+                if (dist[nb] < 0)
+                {
+                    dist[nb] = nextDist;
+                    queue[tail++] = nb;
+                }
+            }
+            if ((curEdges & WalkabilityGrid.EastMask) != 0)
+            {
+                int nb = cur + 1;
+                if (dist[nb] < 0)
+                {
+                    dist[nb] = nextDist;
+                    queue[tail++] = nb;
+                }
+            }
+            if ((curEdges & WalkabilityGrid.SouthMask) != 0)
+            {
+                int nb = cur + w;
+                if (dist[nb] < 0)
+                {
+                    dist[nb] = nextDist;
+                    queue[tail++] = nb;
+                }
+            }
+            if ((curEdges & WalkabilityGrid.WestMask) != 0)
+            {
+                int nb = cur - 1;
+                if (dist[nb] < 0)
+                {
+                    dist[nb] = nextDist;
+                    queue[tail++] = nb;
+                }
             }
         }
 
-        distancesBySource.Add(from, distances);
-        return distances.TryGetValue(to, out int result) ? result : null;
+        distancesBySource.Add(fromIdx, dist);
+        int result = dist[toIdx];
+        return result >= 0 ? result : null;
     }
 
-    public Point? NextStep(Point tile) => nodes.TryGetValue(tile, out var node) && node.Distance > 0
-        ? node.FirstStep
-        : null;
+    public Point? NextStep(Point tile) =>
+        TryGetIndex(tile, out int idx) && distance[idx] > 0 ? IndexToPoint(firstStepIdx[idx]) : null;
 
-    public bool HasStep(Point tile, int direction) => HasEdge(nodes[tile].Edges, direction);
+    public bool HasStep(Point tile, int direction) =>
+        TryGetIndex(tile, out int idx) && distance[idx] >= 0 && HasEdge(edges[idx], direction);
 
     public Dictionary<Point, int> DistancesTo(Point destination)
     {
-        var distances = new Dictionary<Point, int>();
+        var result = new Dictionary<Point, int>();
         if (Distance(destination) is null)
-            return distances;
+            return result;
 
-        distances.Add(destination, 0);
-        var frontier = new Queue<Point>();
-        frontier.Enqueue(destination);
-        while (frontier.TryDequeue(out Point tile))
+        int w = width;
+        int h = height;
+        int total = w * h;
+        int destIdx = destination.Y * w + destination.X;
+
+        int[] dist = new int[total];
+        Array.Fill(dist, -1);
+        int[] queue = new int[total];
+
+        dist[destIdx] = 0;
+        int head = 0;
+        int tail = 0;
+        queue[tail++] = destIdx;
+        result.Add(destination, 0);
+
+        while (head < tail)
         {
-            int distance = distances[tile] + 1;
-            for (int direction = 0; direction < Navigation.Directions.Length; direction++)
+            int cur = queue[head++];
+            int cy = cur / w;
+            int cx = cur - cy * w;
+            int nextDist = dist[cur] + 1;
+
+            // Predecessor to the South reaches cur via NorthMask (dir 0).
+            if (cy + 1 < h)
             {
-                Point predecessor = tile - Navigation.Directions[direction];
-                if (nodes.TryGetValue(predecessor, out Node node) && HasEdge(node.Edges, direction)
-                    && distances.TryAdd(predecessor, distance))
-                    frontier.Enqueue(predecessor);
+                int pred = cur + w;
+                if (distance[pred] >= 0 && (edges[pred] & WalkabilityGrid.NorthMask) != 0 && dist[pred] < 0)
+                {
+                    dist[pred] = nextDist;
+                    queue[tail++] = pred;
+                    result.Add(new Point(cx, cy + 1), nextDist);
+                }
+            }
+            // Predecessor to the West reaches cur via EastMask (dir 1).
+            if (cx > 0)
+            {
+                int pred = cur - 1;
+                if (distance[pred] >= 0 && (edges[pred] & WalkabilityGrid.EastMask) != 0 && dist[pred] < 0)
+                {
+                    dist[pred] = nextDist;
+                    queue[tail++] = pred;
+                    result.Add(new Point(cx - 1, cy), nextDist);
+                }
+            }
+            // Predecessor to the North reaches cur via SouthMask (dir 2).
+            if (cy > 0)
+            {
+                int pred = cur - w;
+                if (distance[pred] >= 0 && (edges[pred] & WalkabilityGrid.SouthMask) != 0 && dist[pred] < 0)
+                {
+                    dist[pred] = nextDist;
+                    queue[tail++] = pred;
+                    result.Add(new Point(cx, cy - 1), nextDist);
+                }
+            }
+            // Predecessor to the East reaches cur via WestMask (dir 3).
+            if (cx + 1 < w)
+            {
+                int pred = cur + 1;
+                if (distance[pred] >= 0 && (edges[pred] & WalkabilityGrid.WestMask) != 0 && dist[pred] < 0)
+                {
+                    dist[pred] = nextDist;
+                    queue[tail++] = pred;
+                    result.Add(new Point(cx + 1, cy), nextDist);
+                }
             }
         }
-        return distances;
+
+        return result;
     }
 
     public RouteMap FilterCrossings(Func<Point, Point, bool> canCross)
     {
-        var filtered = new Dictionary<Point, Node>();
-        if (nodes.ContainsKey(Origin))
+        if (!TryGetIndex(Origin, out int originIdx) || distance[originIdx] < 0)
         {
-            var frontier = new Queue<Point>();
-            filtered.Add(Origin, new Node(0, Origin));
-            frontier.Enqueue(Origin);
-            while (frontier.TryDequeue(out Point current))
-            {
-                Node node = filtered[current];
-                byte edges = nodes[current].Edges;
-                for (int i = 0; i < Navigation.Directions.Length; i++)
-                {
-                    if (!HasEdge(edges, i))
-                        continue;
-
-                    Point next = current + Navigation.Directions[i];
-                    if (!canCross(current, next))
-                        continue;
-
-                    node.Edges |= (byte)(1 << i);
-                    Point first = current == Origin ? next : node.FirstStep;
-                    if (filtered.TryAdd(next, new Node(node.Distance + 1, first, current)))
-                        frontier.Enqueue(next);
-                }
-
-                filtered[current] = node;
-            }
+            return Empty(Origin, characterObstacles, OriginCenterBlockedByCharacter,
+                originCenterBlocked, PermittedVolcanoWarp);
         }
 
-        return new RouteMap(Origin, filtered, characterObstacles, OriginCenterBlockedByCharacter, directed: true,
+        int w = width;
+        int total = w * height;
+        int[] newDist = new int[total];
+        Array.Fill(newDist, -1);
+        int[] newFirst = new int[total];
+        int[] newPrev = new int[total];
+        byte[] newEdges = new byte[total];
+        int[] queue = new int[total];
+
+        newDist[originIdx] = 0;
+        newFirst[originIdx] = originIdx;
+        newPrev[originIdx] = -1;
+        int head = 0;
+        int tail = 0;
+        queue[tail++] = originIdx;
+
+        while (head < tail)
+        {
+            int cur = queue[head++];
+            byte curEdges = edges[cur];
+            if (curEdges == 0)
+                continue;
+
+            Point curPoint = IndexToPoint(cur);
+            int nextDist = newDist[cur] + 1;
+            int curFirst = newFirst[cur];
+            byte filteredEdges = 0;
+
+            for (int d = 0; d < 4; d++)
+            {
+                if (!HasEdge(curEdges, d))
+                    continue;
+
+                Point nextPoint = curPoint + Navigation.Directions[d];
+                if (!canCross(curPoint, nextPoint))
+                    continue;
+
+                filteredEdges |= (byte)(1 << d);
+                int nextIdx = nextPoint.Y * w + nextPoint.X;
+                if (newDist[nextIdx] < 0)
+                {
+                    newDist[nextIdx] = nextDist;
+                    newFirst[nextIdx] = cur == originIdx ? nextIdx : curFirst;
+                    newPrev[nextIdx] = cur;
+                    queue[tail++] = nextIdx;
+                }
+            }
+
+            newEdges[cur] = filteredEdges;
+        }
+
+        Point[] reachable = BuildReachableArray(queue, tail, originIdx, OriginNeedsDeparture, w);
+        return new RouteMap(Origin, w, height, newDist, newFirst, newPrev, newEdges, reachable,
+            characterObstacles, OriginCenterBlockedByCharacter, directed: true,
             originCenterBlocked, PermittedVolcanoWarp);
     }
 
@@ -194,34 +384,104 @@ internal sealed class RouteMap
         if (newOrigin == Origin)
             return this;
 
-        var rerooted = new Dictionary<Point, Node>(nodes.Count);
-        var frontier = new Queue<Point>();
-        byte originEdges = nodes[newOrigin].Edges;
-        rerooted.Add(newOrigin, new Node(0, newOrigin, default, originEdges, Scanned: true));
-        frontier.Enqueue(newOrigin);
-        while (frontier.TryDequeue(out Point current))
+        int w = width;
+        int total = w * height;
+        int originIdx = newOrigin.Y * w + newOrigin.X;
+
+        int[] newDist = new int[total];
+        Array.Fill(newDist, -1);
+        int[] newFirst = new int[total];
+        int[] newPrev = new int[total];
+        int[] queue = new int[total];
+
+        newDist[originIdx] = 0;
+        newFirst[originIdx] = originIdx;
+        newPrev[originIdx] = -1;
+        int head = 0;
+        int tail = 0;
+        queue[tail++] = originIdx;
+
+        while (head < tail)
         {
-            Node currentNode = rerooted[current];
-            byte edges = currentNode.Edges;
-            int nextDistance = currentNode.Distance + 1;
-            for (int i = 0; i < Navigation.Directions.Length; i++)
+            int cur = queue[head++];
+            byte curEdges = edges[cur];
+            if (curEdges == 0)
+                continue;
+
+            int nextDist = newDist[cur] + 1;
+            int curFirst = newFirst[cur];
+
+            if ((curEdges & WalkabilityGrid.NorthMask) != 0)
             {
-                if (!HasEdge(edges, i))
-                    continue;
-
-                Point neighbor = current + Navigation.Directions[i];
-                if (rerooted.ContainsKey(neighbor))
-                    continue;
-
-                Point firstStep = current == newOrigin ? neighbor : currentNode.FirstStep;
-                byte neighborEdges = nodes[neighbor].Edges;
-                rerooted.Add(neighbor, new Node(nextDistance, firstStep, current, neighborEdges, Scanned: true));
-                frontier.Enqueue(neighbor);
+                int nb = cur - w;
+                if (newDist[nb] < 0)
+                {
+                    newDist[nb] = nextDist;
+                    newFirst[nb] = cur == originIdx ? nb : curFirst;
+                    newPrev[nb] = cur;
+                    queue[tail++] = nb;
+                }
+            }
+            if ((curEdges & WalkabilityGrid.EastMask) != 0)
+            {
+                int nb = cur + 1;
+                if (newDist[nb] < 0)
+                {
+                    newDist[nb] = nextDist;
+                    newFirst[nb] = cur == originIdx ? nb : curFirst;
+                    newPrev[nb] = cur;
+                    queue[tail++] = nb;
+                }
+            }
+            if ((curEdges & WalkabilityGrid.SouthMask) != 0)
+            {
+                int nb = cur + w;
+                if (newDist[nb] < 0)
+                {
+                    newDist[nb] = nextDist;
+                    newFirst[nb] = cur == originIdx ? nb : curFirst;
+                    newPrev[nb] = cur;
+                    queue[tail++] = nb;
+                }
+            }
+            if ((curEdges & WalkabilityGrid.WestMask) != 0)
+            {
+                int nb = cur - 1;
+                if (newDist[nb] < 0)
+                {
+                    newDist[nb] = nextDist;
+                    newFirst[nb] = cur == originIdx ? nb : curFirst;
+                    newPrev[nb] = cur;
+                    queue[tail++] = nb;
+                }
             }
         }
 
-        return new RouteMap(newOrigin, rerooted, characterObstacles, OriginCenterBlockedByCharacter, directed,
+        Point[] reachable = BuildReachableArray(queue, tail, originIdx, OriginNeedsDeparture, w);
+        return new RouteMap(newOrigin, w, height, newDist, newFirst, newPrev, edges, reachable,
+            characterObstacles, OriginCenterBlockedByCharacter, directed,
             originCenterBlocked, PermittedVolcanoWarp);
+    }
+
+    internal static Point[] BuildReachableArray(int[] visitedOrder, int count, int originIdx, bool excludeOrigin, int width)
+    {
+        if (count == 0)
+            return [];
+
+        int outCount = excludeOrigin && visitedOrder[0] == originIdx ? count - 1 : count;
+        if (outCount <= 0)
+            return [];
+
+        Point[] tiles = new Point[outCount];
+        int start = excludeOrigin && visitedOrder[0] == originIdx ? 1 : 0;
+        for (int i = 0; i < outCount; i++)
+        {
+            int idx = visitedOrder[start + i];
+            int y = idx / width;
+            tiles[i] = new Point(idx - y * width, y);
+        }
+
+        return tiles;
     }
 
     public Queue<Point>? PathTo(Point target)
@@ -229,9 +489,15 @@ internal sealed class RouteMap
         if (Distance(target) is not > 0)
             return null;
 
+        int originIdx = Origin.Y * width + Origin.X;
+        int cur = target.Y * width + target.X;
         var path = new Stack<Point>();
-        for (Point tile = target; tile != Origin; tile = nodes[tile].Previous)
-            path.Push(tile);
+        while (cur != originIdx && cur >= 0)
+        {
+            path.Push(IndexToPoint(cur));
+            cur = previousIdx[cur];
+        }
+
         return new Queue<Point>(path);
     }
 
@@ -244,7 +510,8 @@ internal sealed class RouteMap
                 continue;
 
             int direction = Array.IndexOf(Navigation.Directions, to - from);
-            if (direction < 0 || !nodes.TryGetValue(from, out Node node) || !HasEdge(node.Edges, direction))
+            if (direction < 0 || !TryGetIndex(from, out int fromIdx) || distance[fromIdx] < 0
+                || !HasEdge(edges[fromIdx], direction))
                 return false;
 
             from = to;
@@ -262,10 +529,10 @@ internal sealed class RouteMap
         foreach (Point offset in Navigation.Directions)
         {
             Point candidate = tile + offset;
-            if (Distance(candidate) is int distance && distance < best && (accepts is null || accepts(candidate)))
+            if (Distance(candidate) is int d && d < best && (accepts is null || accepts(candidate)))
             {
                 nearest = candidate;
-                best = distance;
+                best = d;
             }
         }
 

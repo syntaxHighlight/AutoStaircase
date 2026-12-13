@@ -12,6 +12,15 @@ namespace AutoStaircase.QuickTest;
 
 public sealed class ModEntry : Mod
 {
+    // Isolated, single-screen test adapters only. Resolve the controller used by the public API.
+    internal static object CurrentController(IModHelper helper)
+    {
+        object status = helper.ModRegistry.GetApi("unlikely.AutoStaircase")!;
+        object mod = helper.Reflection.GetField<Func<bool>>(status, "startContinuous").GetValue().Target!;
+        object runs = helper.Reflection.GetField<object>(mod, "runs").GetValue();
+        return runs.GetType().GetProperty("Value")!.GetValue(runs)!;
+    }
+
     private enum Preset { Basic, Dangerous, Extreme }
     private enum LaunchStep { CreateFarm, PrepareFarm, OpenBackpack, Done }
 
@@ -44,6 +53,15 @@ public sealed class ModEntry : Mod
     private LaunchStep launchStep = LaunchStep.CreateFarm;
     private Preset startupPreset;
     private Preset? pendingCavernEntry;
+    private BenchmarkRunner? benchmark;
+    private CoopProbe? coopProbe;
+    private WateringProbe? wateringProbe;
+    private PickaxeProbe? pickaxeProbe;
+    private StaircaseProbe? staircaseProbe;
+    private TrashProbe? trashProbe;
+    private HandoffProbe? handoffProbe;
+    private GamePadProbe? padProbe;
+    private DailyProbe? dailyProbe;
 
     public override void Entry(IModHelper helper)
     {
@@ -57,7 +75,69 @@ public sealed class ModEntry : Mod
         }
 
         QuickTestConfig config = helper.ReadConfig<QuickTestConfig>();
-        startupPreset = config.StartExtreme ? Preset.Extreme : Preset.Dangerous;
+        benchmark = BenchmarkRunner.TryCreateFromEnvironment(helper, Monitor);
+        string? trashMode = Environment.GetEnvironmentVariable("AUTOSTAIRCASE_TRASH_PROBE");
+        string? handoffMode = Environment.GetEnvironmentVariable("AUTOSTAIRCASE_HANDOFF_PROBE");
+        string? dailyMode = Environment.GetEnvironmentVariable("AUTOSTAIRCASE_DAILY_PROBE");
+        string? coop = Environment.GetEnvironmentVariable("AUTOSTAIRCASE_COOP_PROBE");
+        if (benchmark is null && coop is "host" or "guest")
+        {
+            coopProbe = new CoopProbe(helper, Monitor, coop == "host");
+            config.StartExtreme = false;
+        }
+        else if (benchmark is null && trashMode is "1" or "production" or "missing" or "unexpected" or "pickup" or "hold" or "takeover")
+        {
+            trashProbe = new TrashProbe(helper, Monitor, trashMode);
+            config.StartExtreme = false;
+        }
+        else if (benchmark is null && handoffMode is "stairs" or "shaft")
+        {
+            staircaseProbe = new StaircaseProbe(helper, Monitor, handoffMode == "shaft");
+            config.StartExtreme = false;
+        }
+        else if (benchmark is null && handoffMode == "water")
+        {
+            wateringProbe = new WateringProbe(helper, Monitor);
+            config.StartExtreme = false;
+        }
+        else if (benchmark is null && handoffMode == "pickaxe")
+        {
+            pickaxeProbe = new PickaxeProbe(helper, Monitor);
+            config.StartExtreme = false;
+        }
+        else if (benchmark is null && handoffMode == "pad")
+        {
+            padProbe = new GamePadProbe(helper, Monitor);
+            config.StartExtreme = false;
+        }
+        else if (benchmark is null && handoffMode is "1" or "input" or "receipt")
+        {
+            handoffProbe = new HandoffProbe(helper, Monitor, handoffMode == "receipt");
+            if (handoffMode == "input")
+                handoffProbe.EnableInputProbe();
+            config.StartExtreme = false;
+        }
+        else if (benchmark is null && dailyMode is "1" or "interrupt" or "switch")
+        {
+            dailyProbe = new DailyProbe(helper, Monitor, dailyMode);
+            config.StartExtreme = false;
+        }
+        TurboCompatibility.BenchmarkActive = coopProbe is not null || wateringProbe is not null || pickaxeProbe is not null || staircaseProbe is not null
+            || benchmark is not null || trashProbe is not null || handoffProbe is not null || padProbe is not null || dailyProbe is not null;
+        if (benchmark is not null)
+        {
+            startupPreset = benchmark.Scenario == BenchmarkScenario.SkullExtreme ? Preset.Extreme : Preset.Basic;
+            if (benchmark.TurboSpeedOverride is double turboOverride)
+            {
+                config.StartExtreme = true;
+                config.DescentSpeed = turboOverride;
+                config.MiningSpeed = turboOverride;
+            }
+        }
+        else
+        {
+            startupPreset = config.StartExtreme ? Preset.Extreme : Preset.Dangerous;
+        }
         if (config.StartExtreme)
         {
             if ((config.DescentSpeed is double descent && !QuickTestConfig.IsValidSpeed(descent))
@@ -70,11 +150,28 @@ public sealed class ModEntry : Mod
                 (_, args) => SetPhaseSpeeds(config, args));
         }
         helper.Events.GameLoop.GameLaunched += (_, _) =>
+        {
             TurboCompatibility.Apply(helper.ModRegistry, Monitor, helper.Translation, ModManifest.UniqueID, config);
+            if (TurboCompatibility.BenchmarkActive && Game1.options is not null)
+                Game1.options.pauseWhenOutOfFocus = false;
+            benchmark?.OnGameLaunched();
+        };
         helper.Events.GameLoop.ReturnedToTitle += (_, _) =>
         {
             launchStep = LaunchStep.Done;
             pendingCavernEntry = null;
+        };
+        helper.Events.GameLoop.DayStarted += (_, _) =>
+        {
+            if (TurboCompatibility.BenchmarkActive && Game1.options is not null)
+                Game1.options.pauseWhenOutOfFocus = false;
+        };
+        helper.Events.GameLoop.UpdateTicking += (_, _) =>
+        {
+            if (launchStep == LaunchStep.PrepareFarm)
+                wateringProbe?.Update(CanRunCommands() && !Game1.fadeToBlack);
+            if (TurboCompatibility.BenchmarkActive && Game1.options is not null)
+                Game1.options.pauseWhenOutOfFocus = false;
         };
         helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
         RegisterCommand(helper, "autostaircase_test_basic", "command.basic",
@@ -136,6 +233,15 @@ public sealed class ModEntry : Mod
 
     private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
     {
+        if (TurboCompatibility.BenchmarkActive && Game1.options is not null)
+            Game1.options.pauseWhenOutOfFocus = false;
+
+        if (coopProbe is not null)
+        {
+            coopProbe.Update();
+            return;
+        }
+
         if (launchStep == LaunchStep.CreateFarm && Game1.activeClickableMenu is TitleMenu title && TitleMenu.subMenu is null)
         {
             launchStep = LaunchStep.PrepareFarm;
@@ -146,6 +252,42 @@ public sealed class ModEntry : Mod
             title.createdNewCharacter(skipIntro: true);
             return;
         }
+
+        if (staircaseProbe is not null)
+        {
+            staircaseProbe.Update(launchStep == LaunchStep.PrepareFarm && CanRunCommands() && !Game1.fadeToBlack);
+            return;
+        }
+        if (wateringProbe is not null)
+            return;
+        if (pickaxeProbe is not null)
+        {
+            pickaxeProbe.Update(launchStep == LaunchStep.PrepareFarm && CanRunCommands() && !Game1.fadeToBlack);
+            return;
+        }
+        if (dailyProbe is not null)
+        {
+            dailyProbe.Update(launchStep == LaunchStep.PrepareFarm && CanRunCommands() && !Game1.fadeToBlack);
+            return;
+        }
+        if (padProbe is not null)
+        {
+            padProbe.Update(launchStep == LaunchStep.PrepareFarm && CanRunCommands() && !Game1.fadeToBlack);
+            return;
+        }
+        if (handoffProbe is not null)
+        {
+            handoffProbe.Update(launchStep == LaunchStep.PrepareFarm && CanRunCommands() && !Game1.fadeToBlack);
+            return;
+        }
+        if (trashProbe is not null)
+        {
+            trashProbe.Update(launchStep == LaunchStep.PrepareFarm && CanRunCommands() && !Game1.fadeToBlack);
+            return;
+        }
+
+        if (launchStep == LaunchStep.Done)
+            benchmark?.Update();
 
         if (!CanRunCommands())
             return;
@@ -164,7 +306,19 @@ public sealed class ModEntry : Mod
             foreach (Item tool in startingTools)
                 farmer.removeItemFromInventory(tool);
 
-            launchStep = ApplyPreset(startupPreset) ? LaunchStep.OpenBackpack : LaunchStep.Done;
+            bool enterCavern = benchmark is null || benchmark.Scenario is BenchmarkScenario.SkullBasic or BenchmarkScenario.SkullExtreme;
+            bool applied = ApplyPreset(startupPreset, enterCavern);
+            if (applied && benchmark is not null)
+            {
+                benchmark.PrepareExtraEquipment(farmer);
+                if (!enterCavern)
+                    benchmark.EnterTargetLocation();
+                launchStep = LaunchStep.Done;
+            }
+            else
+            {
+                launchStep = applied ? LaunchStep.OpenBackpack : LaunchStep.Done;
+            }
         }
         else if (launchStep == LaunchStep.OpenBackpack && !Game1.fadeToBlack
             && Game1.currentLocation is MineShaft mine && mine.mineLevel == GetPresetLevel(startupPreset))
@@ -174,7 +328,7 @@ public sealed class ModEntry : Mod
         }
     }
 
-    private bool ApplyPreset(Preset preset)
+    private bool ApplyPreset(Preset preset, bool enterCavern = true)
     {
         Farmer farmer = Game1.player;
         bool extreme = preset == Preset.Extreme;
@@ -300,7 +454,8 @@ public sealed class ModEntry : Mod
         farmer.CurrentToolIndex = farmer.Items.IndexOf(weapon);
         farmer.netItemStowed.Value = false;
         farmer.UpdateItemStow();
-        EnterPresetCavern(preset);
+        if (enterCavern)
+            EnterPresetCavern(preset);
         return true;
     }
 
@@ -340,6 +495,8 @@ public sealed class ModEntry : Mod
         }
         int level = GetPresetLevel(preset);
         int displayFloor = level - MineShaft.bottomOfMineLevel;
+        if (launchStep == LaunchStep.PrepareFarm)
+            benchmark?.SeedWorld();
         Game1.enterMine(level);
         string presetName = Helper.Translation.Get(preset switch
         {
