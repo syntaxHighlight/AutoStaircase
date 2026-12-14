@@ -542,6 +542,23 @@ internal sealed partial class SnapshotBuilder
     {
         Farmer farmer = input.Farmer;
         ModConfig config = input.Config;
+        int cost = config.BombCost(Mining.ExplosiveAmmo);
+        double minUsefulValue = (!seekingExit && guaranteedExitPred is null) ? cost * 0.35 : 0.0;
+        if (minUsefulValue > 0.0)
+        {
+            double floorValue = 0.0;
+            foreach (double value in allBreakableStones.Values)
+            {
+                if (value > 0.0)
+                {
+                    floorValue += value;
+                    if (floorValue >= minUsefulValue)
+                        break;
+                }
+            }
+            if (floorValue < minUsefulValue)
+                return;
+        }
 
         List<ExplosiveShotPlanner.ShotCandidate> shots = ExplosiveShotPlanner.FindShotCandidates(
             input.Mine,
@@ -556,12 +573,12 @@ internal sealed partial class SnapshotBuilder
             isRejectedStand: input.IsRejectedStand,
             reservedStones: reservedStones,
             includeExitOnlyShots: seekingExit,
-            maxApproachesPerImpact: 2);
+            maxApproachesPerImpact: 2,
+            minUsefulValue: minUsefulValue);
 
         if (shots.Count == 0)
             return;
 
-        int cost = config.BombCost(Mining.ExplosiveAmmo);
         int fullDamage = Mining.BlastDamage(farmer, Mining.ExplosiveAmmoRadius);
         double actionSec = Mining.ShotActionSeconds(farmer, shotTool, config);
         bool hasActiveBlasts = input.ActiveBlasts.Count > 0;

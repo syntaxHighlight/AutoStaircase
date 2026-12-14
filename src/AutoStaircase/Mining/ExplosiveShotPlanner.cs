@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Tools;
+using xTile;
 
 namespace AutoStaircase;
 
@@ -19,9 +20,14 @@ internal static class ExplosiveShotPlanner
     private const int GraceUpdates = 6;
     private const int BucketShift = 2;
     private const int BucketSize = 1 << BucketShift;
+    private const byte TileUnknown = 0;
+    private const byte TileClear = 1;
+    private const byte TileBlocked = 2;
+    private const int MaxStaticRayCacheEntries = 2048;
 
     // Reusable single-thread scratch buffers to avoid per-replan heap allocations.
     private static bool[] centerMarkBuf = Array.Empty<bool>();
+    private static bool[] usefulCenterBuf = Array.Empty<bool>();
     private static readonly List<Point> candidateCentersBuf = new(256);
     private static readonly List<(Point Center, double Value, int StoneCount, int DistSq)> scoredCentersBuf = new(256);
     private static readonly List<(Point Tile, int Distance)> standListBuf = new(256);
@@ -32,6 +38,27 @@ internal static class ExplosiveShotPlanner
     private static readonly HashSet<(Point Stand, int X, int Y)> tracedBuf = new(MaxShotTraces);
     private static readonly List<Point> stoneBufferBuf = new(64);
     private static readonly List<ShotCandidate> orderedApproachesBuf = new(8);
+
+    // GridVersion-keyed static projectile tile passability bitmap & cross-replan static ray cache.
+    private static GameLocation? cachedLocation;
+    private static Map? cachedMap;
+    private static int cachedGridVersion;
+    private static int cachedGridWidth;
+    private static int cachedGridHeight;
+    private static int cachedObjectsLength;
+    private static int cachedClumpsCount;
+    private static int cachedTerrainLength;
+    private static bool cachedRayReverse;
+    private static float cachedRayMultiplier;
+    private static byte[] projectileTileState = Array.Empty<byte>();
+    private static readonly Dictionary<StaticRayKey, CachedStaticRay> staticRayCache = new(256);
+
+    private readonly record struct StaticRayKey(Vector2 Origin, Point Aim, int RangeTiles);
+    private readonly record struct CachedStaticRay(
+        ShotImpact? Impact,
+        Point? SlowerOnlyCenter,
+        ShotGeometry.PixelBounds RayBounds,
+        bool HasBounds);
 
     internal readonly record struct ShotImpact(
         Point Center,
@@ -142,7 +169,7 @@ internal static class ExplosiveShotPlanner
 
     internal static IEnumerable<ShotOption> FindShotOptions(GameLocation mine, Farmer farmer, Slingshot tool,
         RouteMap routes, IEnumerable<Point> targets, int rangeTiles, int maxWalk, Func<Point, bool>? isRejectedStand = null,
-        int maxTargets = MaxShotTargets, int maxTraces = MaxShotTraces)
+        int maxTargets = MaxShotTargets, int maxTraces = MaxShotTraces, Func<Point, bool>? worthSecondTrace = null)
     {
         List<(Point Tile, int Distance)> standList = standListBuf;
         standList.Clear();
@@ -247,6 +274,13 @@ internal static class ExplosiveShotPlanner
         if (options.Count == 0)
             yield break;
 
+        bool reverse = Game1.options.useLegacySlingshotFiring;
+        float multiplier = 1f + farmer.buffs.WeaponSpeedMultiplier;
+        if (multiplier <= 0)
+            yield break;
+
+        bool hasTerrain = mine.terrainFeatures.Length > 0;
+        bool useStaticCache = EnsureStaticCache(mine, reverse, multiplier);
         Rectangle[] characterBoxes = CollectCharacterBoxes(mine);
         HashSet<(Point Stand, int X, int Y)> traced = tracedBuf;
         traced.Clear();
@@ -266,7 +300,8 @@ internal static class ExplosiveShotPlanner
                 // The camera can move on the way to a different stand. Its actual
                 // viewport is checked again at draw start and at release.
                 Point? cursor = stand == farmerTile ? VisibleAim(origin, target) : ShotAim(origin, target);
-                if (cursor is Point aim && FindImpact(mine, farmer, tool, origin, aim, rangeTiles, characterBoxes) is { } impact)
+                if (cursor is Point aim && FindImpactCached(mine, farmer, tool, origin, aim, rangeTiles,
+                    characterBoxes, reverse, multiplier, hasTerrain, useStaticCache, worthSecondTrace) is { } impact)
                     yield return new ShotOption(stand, target, impact, distance);
                 if (traced.Count >= traceCap)
                     yield break;
@@ -421,18 +456,170 @@ internal static class ExplosiveShotPlanner
         }
     }
 
-    internal static ShotImpact? FindImpact(GameLocation mine, Farmer farmer, Slingshot tool, Vector2 origin, Point aim,
-        int rangeTiles, Rectangle[]? characterBoxes = null)
+    private static bool EnsureStaticCache(GameLocation mine, bool reverse, float multiplier)
+    {
+        var back = mine.Map?.GetLayer("Back");
+        if (back is null || back.LayerWidth <= 0 || back.LayerHeight <= 0)
+            return false;
+
+        int w = back.LayerWidth;
+        int h = back.LayerHeight;
+        WalkabilityGrid grid = WalkabilityGrid.Shared;
+        if (!grid.HasGrid || grid.Width != w || grid.Height != h)
+            return false;
+
+        int gridVersion = grid.GridVersion;
+        int objectsLength = mine.Objects.Length;
+        int clumpsCount = mine.resourceClumps.Count;
+        int terrainLength = mine.terrainFeatures.Length;
+
+        bool topologyMatches = ReferenceEquals(mine, cachedLocation)
+            && ReferenceEquals(mine.Map, cachedMap)
+            && cachedGridVersion == gridVersion
+            && cachedGridWidth == w
+            && cachedGridHeight == h
+            && cachedObjectsLength == objectsLength
+            && cachedClumpsCount == clumpsCount
+            && cachedTerrainLength == terrainLength;
+
+        if (!topologyMatches)
+        {
+            int size = w * h;
+            if (projectileTileState.Length < size)
+                projectileTileState = new byte[size];
+            else
+                Array.Clear(projectileTileState, 0, size);
+
+            staticRayCache.Clear();
+            cachedLocation = mine;
+            cachedMap = mine.Map;
+            cachedGridVersion = gridVersion;
+            cachedGridWidth = w;
+            cachedGridHeight = h;
+            cachedObjectsLength = objectsLength;
+            cachedClumpsCount = clumpsCount;
+            cachedTerrainLength = terrainLength;
+            cachedRayReverse = reverse;
+            cachedRayMultiplier = multiplier;
+        }
+        else if (cachedRayReverse != reverse || cachedRayMultiplier != multiplier)
+        {
+            staticRayCache.Clear();
+            cachedRayReverse = reverse;
+            cachedRayMultiplier = multiplier;
+        }
+
+        return true;
+    }
+
+    private static bool AnyBoxIntersects(Rectangle[] boxes, in ShotGeometry.PixelBounds bounds)
+    {
+        for (int i = 0; i < boxes.Length; i++)
+        {
+            Rectangle b = boxes[i];
+            if (ShotGeometry.Intersects(bounds, b.Left, b.Top, b.Right, b.Bottom))
+                return true;
+        }
+        return false;
+    }
+
+    private static ShotImpact? FindImpactCached(
+        GameLocation mine,
+        Farmer farmer,
+        Slingshot tool,
+        Vector2 origin,
+        Point aim,
+        int rangeTiles,
+        Rectangle[] characterBoxes,
+        bool reverse,
+        float multiplier,
+        bool hasTerrain,
+        bool useStaticCache,
+        Func<Point, bool>? worthSecondTrace)
     {
         Vector2 target = tool.AdjustForHeight(aim.ToVector2());
-        bool reverse = Game1.options.useLegacySlingshotFiring;
-        float multiplier = 1f + farmer.buffs.WeaponSpeedMultiplier;
-        if (multiplier <= 0)
+        if (!useStaticCache)
+            return TracePair(mine, farmer, origin, target, rangeTiles, reverse, multiplier,
+                characterBoxes, hasTerrain, useTileCache: false, worthSecondTrace, out _, out _, out _);
+
+        StaticRayKey key = new(origin, aim, rangeTiles);
+        if (staticRayCache.TryGetValue(key, out CachedStaticRay cached))
+        {
+            bool monsterNear = cached.HasBounds && AnyBoxIntersects(characterBoxes, cached.RayBounds);
+            if (!monsterNear)
+            {
+                if (cached.SlowerOnlyCenter is Point sc)
+                {
+                    if (worthSecondTrace is not null && !worthSecondTrace(sc))
+                        return null;
+
+                    ShotImpact? fullImpact = TracePair(mine, farmer, origin, target, rangeTiles, reverse, multiplier,
+                        Array.Empty<Rectangle>(), hasTerrain, useTileCache: true, worthSecondTrace: null,
+                        out ShotGeometry.PixelBounds fullBounds, out bool hasFullBounds, out _);
+                    staticRayCache[key] = new CachedStaticRay(fullImpact, null, fullBounds, hasFullBounds);
+                    if (hasFullBounds && AnyBoxIntersects(characterBoxes, fullBounds))
+                        return TracePair(mine, farmer, origin, target, rangeTiles, reverse, multiplier,
+                            characterBoxes, hasTerrain, useTileCache: true, worthSecondTrace, out _, out _, out _);
+                    return fullImpact;
+                }
+
+                return cached.Impact;
+            }
+
+            return TracePair(mine, farmer, origin, target, rangeTiles, reverse, multiplier,
+                characterBoxes, hasTerrain, useTileCache: true, worthSecondTrace, out _, out _, out _);
+        }
+
+        ShotImpact? staticImpact = TracePair(mine, farmer, origin, target, rangeTiles, reverse, multiplier,
+            Array.Empty<Rectangle>(), hasTerrain, useTileCache: true, worthSecondTrace,
+            out ShotGeometry.PixelBounds staticBounds, out bool hasStaticBounds, out Point? slowerRejected);
+
+        if (staticRayCache.Count < MaxStaticRayCacheEntries)
+            staticRayCache[key] = new CachedStaticRay(staticImpact, slowerRejected, staticBounds, hasStaticBounds);
+
+        if (hasStaticBounds && AnyBoxIntersects(characterBoxes, staticBounds))
+            return TracePair(mine, farmer, origin, target, rangeTiles, reverse, multiplier,
+                characterBoxes, hasTerrain, useTileCache: true, worthSecondTrace, out _, out _, out _);
+
+        return staticImpact;
+    }
+
+    private static ShotImpact? TracePair(
+        GameLocation mine,
+        Farmer farmer,
+        Vector2 origin,
+        Vector2 target,
+        int rangeTiles,
+        bool reverse,
+        float multiplier,
+        Rectangle[] boxes,
+        bool hasTerrain,
+        bool useTileCache,
+        Func<Point, bool>? worthSecondTrace,
+        out ShotGeometry.PixelBounds bounds,
+        out bool hasBounds,
+        out Point? slowerRejectedCenter)
+    {
+        slowerRejectedCenter = null;
+        ShotImpact? slowerOpt = TraceCore(mine, farmer, origin, target, rangeTiles, reverse, 19f * multiplier,
+            boxes, hasTerrain, useTileCache, out bounds, out hasBounds);
+        if (slowerOpt is not { } slower)
             return null;
 
-        Rectangle[] boxes = characterBoxes ?? CollectCharacterBoxes(mine);
-        bool hasTerrain = mine.terrainFeatures.Length > 0;
-        if (Trace(19f * multiplier) is not { } slower || Trace(20f * multiplier) is not { } faster)
+        if (worthSecondTrace is not null && !worthSecondTrace(slower.Center))
+        {
+            slowerRejectedCenter = slower.Center;
+            return null;
+        }
+
+        ShotImpact? fasterOpt = TraceCore(mine, farmer, origin, target, rangeTiles, reverse, 20f * multiplier,
+            boxes, hasTerrain, useTileCache, out ShotGeometry.PixelBounds fasterBounds, out bool hasFasterBounds);
+        if (hasFasterBounds)
+            ShotGeometry.ExpandBounds(ref bounds, ref hasBounds,
+                fasterBounds.Left, fasterBounds.Top,
+                fasterBounds.Right - fasterBounds.Left, fasterBounds.Bottom - fasterBounds.Top);
+
+        if (fasterOpt is not { } faster)
             return null;
 
         Point? secondary = null;
@@ -449,50 +636,127 @@ internal static class ExplosiveShotPlanner
             FlightUpdates: Math.Max(slower.FlightUpdates, faster.FlightUpdates),
             EarliestFlightUpdates: Math.Min(slower.FlightUpdates, faster.FlightUpdates),
             SecondaryCenter: secondary);
+    }
 
-        ShotImpact? Trace(float speed)
+    private static ShotImpact? TraceCore(
+        GameLocation mine,
+        Farmer farmer,
+        Vector2 origin,
+        Vector2 target,
+        int rangeTiles,
+        bool reverse,
+        float speed,
+        Rectangle[] boxes,
+        bool hasTerrain,
+        bool useTileCache,
+        out ShotGeometry.PixelBounds rayBounds,
+        out bool hasBounds)
+    {
+        rayBounds = default;
+        hasBounds = false;
+
+        Vector2 velocity = Utility.getVelocityTowardPoint(origin, target, speed);
+        if (velocity == Vector2.Zero)
+            return null;
+        if (reverse)
+            velocity = -velocity;
+
+        Vector2 position = origin - new Vector2(TileSize / 2);
+        int updateLimit = ShotGeometry.FlightUpdateLimit(rangeTiles, speed);
+        int gridW = cachedGridWidth;
+        int mapPixelW = gridW * TileSize;
+        int mapPixelH = cachedGridHeight * TileSize;
+
+        for (int tick = 1; tick <= updateLimit; tick++)
         {
-            Vector2 velocity = Utility.getVelocityTowardPoint(origin, target, speed);
-            if (velocity == Vector2.Zero)
-                return null;
-            if (reverse)
-                velocity = -velocity;
-            Vector2 position = origin - new Vector2(TileSize / 2);
-            int updateLimit = ShotGeometry.FlightUpdateLimit(rangeTiles, speed);
-            for (int tick = 1; tick <= updateLimit; tick++)
+            position += velocity;
+            if (tick <= GraceUpdates)
+                continue;
+
+            Point pixel = position.ToPoint() + new Point(TileSize / 2);
+            Rectangle area = new(pixel.X - ProjectileBoxWidth / 2, pixel.Y - ProjectileBoxWidth / 2,
+                ProjectileBoxWidth, ProjectileBoxWidth);
+            ShotGeometry.ExpandBounds(ref rayBounds, ref hasBounds, area.Left, area.Top, area.Width, area.Height);
+
+            bool blocked = false;
+            for (int i = 0; i < boxes.Length; i++)
             {
-                position += velocity;
-                if (tick <= GraceUpdates)
-                    continue;
-
-                Point pixel = position.ToPoint() + new Point(TileSize / 2);
-                Rectangle area = new(pixel.X - ProjectileBoxWidth / 2, pixel.Y - ProjectileBoxWidth / 2,
-                    ProjectileBoxWidth, ProjectileBoxWidth);
-
-                bool blocked = false;
-                for (int i = 0; i < boxes.Length; i++)
+                if (boxes[i].Intersects(area))
                 {
-                    if (boxes[i].Intersects(area))
+                    blocked = true;
+                    break;
+                }
+            }
+
+            if (!blocked)
+            {
+                bool needsExactCheck = true;
+                if (useTileCache
+                    && position.X >= 0f && position.Y >= 0f && position.X < mapPixelW && position.Y < mapPixelH
+                    && area.Left >= 0 && area.Top >= 0 && area.Right < mapPixelW && area.Bottom < mapPixelH)
+                {
+                    int leftTile = area.Left >> 6;
+                    int rightTile = area.Right >> 6;
+                    int topTile = area.Top >> 6;
+                    int bottomTile = area.Bottom >> 6;
+                    needsExactCheck = false;
+
+                    for (int ty = topTile; ty <= bottomTile && !needsExactCheck; ty++)
                     {
-                        blocked = true;
-                        break;
+                        int rowOffset = ty * gridW;
+                        for (int tx = leftTile; tx <= rightTile; tx++)
+                        {
+                            int idx = rowOffset + tx;
+                            byte state = projectileTileState[idx];
+                            if (state == TileUnknown)
+                            {
+                                Rectangle tileBox = new(tx * TileSize, ty * TileSize, TileSize - 1, TileSize - 1);
+                                bool tileBlocked = (hasTerrain && Navigation.HasImpassableBorderTerrain(mine, tileBox))
+                                    || !mine.isTileOnMap(new Vector2(tx, ty))
+                                    || mine.isCollidingPosition(tileBox, Game1.viewport, isFarmer: false, 0, glider: true,
+                                        farmer, pathfinding: false, projectile: true, skipCollisionEffects: true);
+                                state = tileBlocked ? TileBlocked : TileClear;
+                                projectileTileState[idx] = state;
+                            }
+
+                            if (state == TileBlocked)
+                            {
+                                needsExactCheck = true;
+                                break;
+                            }
+                        }
                     }
                 }
 
-                if (!blocked)
+                if (needsExactCheck)
                 {
                     blocked = (hasTerrain && Navigation.HasImpassableBorderTerrain(mine, area))
                         || !mine.isTileOnMap(position / TileSize)
                         || mine.isCollidingPosition(area, Game1.viewport, isFarmer: false, 0, glider: true,
                             farmer, pathfinding: false, projectile: true, skipCollisionEffects: true);
                 }
-
-                if (blocked)
-                    return new ShotImpact(BlastGeometry.TileAtPixel(pixel), tick);
             }
 
-            return null;
+            if (blocked)
+                return new ShotImpact(BlastGeometry.TileAtPixel(pixel), tick);
         }
+
+        return null;
+    }
+
+    internal static ShotImpact? FindImpact(GameLocation mine, Farmer farmer, Slingshot tool, Vector2 origin, Point aim,
+        int rangeTiles, Rectangle[]? characterBoxes = null)
+    {
+        Vector2 target = tool.AdjustForHeight(aim.ToVector2());
+        bool reverse = Game1.options.useLegacySlingshotFiring;
+        float multiplier = 1f + farmer.buffs.WeaponSpeedMultiplier;
+        if (multiplier <= 0)
+            return null;
+
+        Rectangle[] boxes = characterBoxes ?? CollectCharacterBoxes(mine);
+        bool hasTerrain = mine.terrainFeatures.Length > 0;
+        return TracePair(mine, farmer, origin, target, rangeTiles, reverse, multiplier,
+            boxes, hasTerrain, useTileCache: false, worthSecondTrace: null, out _, out _, out _);
     }
 
     internal static int ConservativeDamage(Rectangle box, ShotImpact impact, int radius, int blastDamage)
@@ -550,7 +814,8 @@ internal static class ExplosiveShotPlanner
         bool includeExitOnlyShots = false,
         int maxApproachesPerImpact = 3,
         int maxShotTargets = MaxShotTargets,
-        int maxShotTraces = MaxShotTraces)
+        int maxShotTraces = MaxShotTraces,
+        double minUsefulValue = 0.0)
     {
         var results = new List<ShotCandidate>();
         if (maxApproachesPerImpact <= 0 || allBreakableStones.Count == 0)
@@ -607,7 +872,7 @@ internal static class ExplosiveShotPlanner
                 stoneCount++;
             }
 
-            if (stoneCount == 0)
+            if (stoneCount == 0 || (!includeExitOnlyShots && totalValue < minUsefulValue))
                 continue;
 
             int dx = center.X - origin.X;
@@ -635,39 +900,68 @@ internal static class ExplosiveShotPlanner
             orderedCenters[i] = scoredCenters[i].Center;
 
         List<Point> targetOrder = RankShotTargets(mine, orderedCenters, targetCap);
+        int effectiveTraceCap = ShotGeometry.DynamicTraceBudget(targetOrder.Count, traceCap);
+        if (effectiveTraceCap <= 0)
+            return results;
+
+        if (usefulCenterBuf.Length < gridSize)
+            usefulCenterBuf = new bool[gridSize];
+        for (int i = 0; i < scoredCenters.Count; i++)
+        {
+            Point c = scoredCenters[i].Center;
+            usefulCenterBuf[c.Y * mapWidth + c.X] = true;
+        }
+
+        bool WorthSecondTrace(Point center) =>
+            (uint)center.X < (uint)mapWidth
+            && (uint)center.Y < (uint)mapHeight
+            && usefulCenterBuf[center.Y * mapWidth + center.X];
+
         var byCenter = new Dictionary<Point, Dictionary<Point, ShotCandidate>>();
         List<Point> stoneBuffer = stoneBufferBuf;
 
-        foreach (var (stand, aim, impact, distance) in FindShotOptions(mine, farmer, tool, routes,
-            targetOrder, rangeTiles, maxWalk, isRejectedStand, maxTargets: targetCap, maxTraces: traceCap))
+        try
         {
-            if (!mine.isTileOnMap(impact.Center.ToVector2())
-                || (impact.SecondaryCenter is Point secondaryCenter && !mine.isTileOnMap(secondaryCenter.ToVector2())))
-                continue;
+            foreach (var (stand, aim, impact, distance) in FindShotOptions(mine, farmer, tool, routes,
+                targetOrder, rangeTiles, maxWalk, isRejectedStand, maxTargets: targetCap, maxTraces: effectiveTraceCap,
+                worthSecondTrace: WorthSecondTrace))
+            {
+                if (!mine.isTileOnMap(impact.Center.ToVector2())
+                    || (impact.SecondaryCenter is Point secondaryCenter && !mine.isTileOnMap(secondaryCenter.ToVector2())))
+                    continue;
 
-            CollectConservativeCovered(mine, stoneGrid, impact, radius, offsets, mapHeight, allBreakableStones, stoneBuffer,
-                out double conservativeValue, out int exitStoneCount, reservedStones, includeExitOnlyStones: includeExitOnlyShots);
-            if (stoneBuffer.Count == 0 && (!includeExitOnlyShots || exitStoneCount == 0))
-                continue;
+                CollectConservativeCovered(mine, stoneGrid, impact, radius, offsets, mapHeight, allBreakableStones, stoneBuffer,
+                    out double conservativeValue, out int exitStoneCount, reservedStones, includeExitOnlyStones: includeExitOnlyShots);
+                if (stoneBuffer.Count == 0 && (!includeExitOnlyShots || exitStoneCount == 0))
+                    continue;
 
-            if (!byCenter.TryGetValue(impact.Center, out var byStand))
-                byCenter.Add(impact.Center, byStand = []);
+                if (!byCenter.TryGetValue(impact.Center, out var byStand))
+                    byCenter.Add(impact.Center, byStand = []);
 
-            if (byStand.TryGetValue(stand, out ShotCandidate existing)
-                && !IsBetterShotFromSameStand(conservativeValue, exitStoneCount, impact.SecondaryCenter is null, existing))
-                continue;
+                if (byStand.TryGetValue(stand, out ShotCandidate existing)
+                    && !IsBetterShotFromSameStand(conservativeValue, exitStoneCount, impact.SecondaryCenter is null, existing))
+                    continue;
 
-            byStand[stand] = new ShotCandidate(
-                stand,
-                impact.Center,
-                impact.SecondaryCenter,
-                aim,
-                impact.FlightUpdates,
-                impact.EarliestFlightUpdates,
-                stoneBuffer.Count > 0 ? stoneBuffer.ToArray() : [],
-                conservativeValue,
-                exitStoneCount,
-                distance);
+                byStand[stand] = new ShotCandidate(
+                    stand,
+                    impact.Center,
+                    impact.SecondaryCenter,
+                    aim,
+                    impact.FlightUpdates,
+                    impact.EarliestFlightUpdates,
+                    stoneBuffer.Count > 0 ? stoneBuffer.ToArray() : [],
+                    conservativeValue,
+                    exitStoneCount,
+                    distance);
+            }
+        }
+        finally
+        {
+            for (int i = 0; i < scoredCenters.Count; i++)
+            {
+                Point c = scoredCenters[i].Center;
+                usefulCenterBuf[c.Y * mapWidth + c.X] = false;
+            }
         }
 
         List<ShotCandidate> orderedApproaches = orderedApproachesBuf;

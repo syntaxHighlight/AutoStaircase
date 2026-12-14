@@ -131,4 +131,38 @@ public sealed class AimGeometryTests
 
         Assert.Equal(Enumerable.Range(0, 8), deltas.Select(delta => ShotGeometry.ApproachSector(delta.Item1, delta.Item2)));
     }
+
+    [Theory]
+    [InlineData(0, 160, 0)]
+    [InlineData(1, 160, 24)]
+    [InlineData(5, 160, 24)]
+    [InlineData(10, 160, 40)]
+    [InlineData(40, 160, 160)]
+    [InlineData(80, 160, 160)]
+    [InlineData(10, 16, 16)]
+    [InlineData(5, 0, 0)]
+    public void DynamicTraceBudgetScalesWithTargetCountAndClampsToMax(int targetCount, int maxTraces, int expected) =>
+        Assert.Equal(expected, ShotGeometry.DynamicTraceBudget(targetCount, maxTraces));
+
+    [Fact]
+    public void PixelBoundsExpansionAndIntersectionMatchRectangleSemantics()
+    {
+        ShotGeometry.PixelBounds bounds = default;
+        bool hasBounds = false;
+
+        ShotGeometry.ExpandBounds(ref bounds, ref hasBounds, 100, 200, 29, 29);
+        Assert.True(hasBounds);
+        Assert.Equal(new ShotGeometry.PixelBounds(100, 200, 129, 229), bounds);
+
+        ShotGeometry.ExpandBounds(ref bounds, ref hasBounds, 80, 220, 29, 29);
+        Assert.Equal(new ShotGeometry.PixelBounds(80, 200, 129, 249), bounds);
+
+        // Interior overlap.
+        Assert.True(ShotGeometry.Intersects(bounds, 120, 240, 150, 270));
+        // Touching edges do not intersect under half-open Rectangle semantics.
+        Assert.False(ShotGeometry.Intersects(bounds, 129, 200, 160, 249));
+        Assert.False(ShotGeometry.Intersects(bounds, 80, 249, 129, 280));
+        // Fully disjoint.
+        Assert.False(ShotGeometry.Intersects(bounds, 200, 300, 240, 340));
+    }
 }

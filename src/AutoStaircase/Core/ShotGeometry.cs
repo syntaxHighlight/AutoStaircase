@@ -73,6 +73,36 @@ internal static class ShotGeometry
         return divisor == 0 ? (0, 0) : (deltaX / divisor, deltaY / divisor);
     }
 
+    internal readonly record struct PixelBounds(int Left, int Top, int Right, int Bottom);
+
+    internal static int DynamicTraceBudget(int targetCount, int maxTraces)
+    {
+        if (targetCount <= 0 || maxTraces <= 0)
+            return 0;
+        return Math.Min(maxTraces, Math.Max(24, targetCount * 4));
+    }
+
+    internal static void ExpandBounds(ref PixelBounds bounds, ref bool hasBounds, int left, int top, int width, int height)
+    {
+        int right = left + width;
+        int bottom = top + height;
+        if (!hasBounds)
+        {
+            bounds = new PixelBounds(left, top, right, bottom);
+            hasBounds = true;
+            return;
+        }
+
+        bounds = new PixelBounds(
+            Math.Min(bounds.Left, left),
+            Math.Min(bounds.Top, top),
+            Math.Max(bounds.Right, right),
+            Math.Max(bounds.Bottom, bottom));
+    }
+
+    internal static bool Intersects(in PixelBounds a, int bLeft, int bTop, int bRight, int bBottom) =>
+        a.Left < bRight && a.Right > bLeft && a.Top < bBottom && a.Bottom > bTop;
+
     internal static int ApproachSector(int deltaX, int deltaY)
     {
         int quadrant = (deltaX < 0 ? 2 : 0) + (deltaY < 0 ? 1 : 0);
