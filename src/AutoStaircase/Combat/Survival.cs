@@ -122,6 +122,23 @@ internal sealed class Survival(ToolControls controls)
     internal bool TryHealBeforeRisk(Farmer player, ModConfig config, int damage, int reserve) =>
         Supplies.TryHealBeforeRisk(player, config, damage, reserve);
 
+    internal (SurvivalStatus Status, string? ReasonKey) TryEmergencyHeal(Farmer player, ModConfig config)
+    {
+        if (player.health <= 0)
+            return (SurvivalStatus.Halt, "status.no-health");
+        if (!player.CanMove || player.UsingTool || player.FarmerSprite.PauseForSingleAnimation || IsActionBlocked(player))
+            return (SurvivalStatus.Busy, null);
+
+        bool canEat = SupplyManager.FoodAllowedByOrder(player);
+        if (!SupplyManager.NeedsHealing(player, config.HealBelowHealth))
+        {
+            Supplies.ResetHealingFailures();
+            return (SurvivalStatus.Ready, null);
+        }
+
+        return Supplies.TryHeal(player, config.HealingItemIds, canEat);
+    }
+
     public (SurvivalStatus Status, string? ReasonKey) Tick(
         GameLocation location,
         Farmer player,

@@ -373,7 +373,7 @@ internal sealed partial class SnapshotBuilder
         if (placeableCentersBuffer.Count == 0)
             return;
 
-        var rawCandidates = new List<(BlastActionNode Node, Mining.Candidate Cand, bool IsFindExit, int ItemCode)>(64);
+        var rawCandidates = new List<(Point Center, Point Stand, Point? Retreat, string ItemId, int ItemCode, int Radius, int Cost, int EffectiveDamage, double PlacementSeconds, double GrossValue, Point LootCenter, double ExitProb, bool GuaranteedExit, bool CanOverlap, double WalkSeconds)>(64);
         var candidateMetas = new List<BlastCandidateMeta>(64);
         Span<(Point Stand, int Distance)> validStands = stackalloc (Point, int)[Mining.PlacementOffsets.Length];
         bool hasActiveBlasts = input.ActiveBlasts.Count > 0;
@@ -419,7 +419,6 @@ internal sealed partial class SnapshotBuilder
 
                 int added = 0;
                 Point firstStand = default;
-                int[]? sharedIndices = null;
                 ulong stoneSetHash = 0;
                 Point lootCenter = default;
 
@@ -450,44 +449,27 @@ internal sealed partial class SnapshotBuilder
                         canOverlap = false;
                     }
 
-                    // Allocate final int[] only after value threshold, stand, and retreat checks all succeed.
-                    if (sharedIndices is null)
+                    // Pre-filter with zero int[] / BlastActionNode allocation and cheap Euclidean score.
+                    if (stoneSetHash == 0)
                     {
-                        sharedIndices = coveredIndexBuffer.ToArray();
-                        stoneSetHash = BlastCandidateFilter.ComputeStoneSetHash(sharedIndices);
+                        stoneSetHash = BlastCandidateFilter.ComputeStoneSetHash(coveredIndexBuffer);
                         lootCenter = grossValue > 0.0
                             ? new Point((int)Math.Round(sumX / grossValue), (int)Math.Round(sumY / grossValue))
                             : center;
                     }
 
-                    var node = new BlastActionNode(
-                        Id: 0,
-                        ToGrid(center),
-                        ToGrid(stand),
-                        ToGrid(retreat ?? stand),
-                        itemId,
-                        cost,
-                        effectiveDamage,
-                        Mining.BombFuseSeconds,
-                        ActionSeconds: placementSeconds,
-                        IsSlingshot: false,
-                        AimPixelX: 0,
-                        AimPixelY: 0,
-                        sharedIndices,
-                        ToGrid(lootCenter),
-                        exitProb,
-                        guaranteedExit,
-                        canOverlap);
+                    double walkSec = dist / moveTilesPerSecond;
+                    Point retreatTile = retreat ?? stand;
+                    double estRetreat = retreat.HasValue ? ToGrid(stand).DistanceTo(ToGrid(retreatTile)) / moveTilesPerSecond : 0.0;
+                    double estPickup = grossValue > 0.0 ? ToGrid(retreatTile).DistanceTo(ToGrid(lootCenter)) / moveTilesPerSecond : 0.0;
+                    double approxScore = grossValue - cost - (walkSec + placementSeconds + estRetreat + estPickup) * input.ValuePerSecond
+                        + (guaranteedExit ? 5000.0 : exitProb * (seekingExit ? Math.Max(500.0, input.ValuePerSecond * 10.0) : 0.0));
 
-                    var cand = new Mining.Candidate(stand, center, retreat, itemId);
-                    (node, double rankScore) = rankBlast(node, grossValue, dist / moveTilesPerSecond);
-                    if (!node.CanCollect && !seekingExit && !guaranteedExit)
-                        continue;
-                    bool isFindExit = seekingExit && (!node.CanCollect || grossValue < cost);
-                    rawCandidates.Add((node, cand, isFindExit, itemCode));
+                    rawCandidates.Add((center, stand, retreat, itemId, itemCode, radius, cost, effectiveDamage,
+                        placementSeconds, grossValue, lootCenter, exitProb, guaranteedExit, canOverlap, walkSec));
                     candidateMetas.Add(new BlastCandidateMeta(
                         ToGrid(center),
-                        rankScore,
+                        approxScore,
                         coveredCount,
                         guaranteedExit,
                         stoneSetHash));
@@ -500,7 +482,7 @@ internal sealed partial class SnapshotBuilder
         if (rawCandidates.Count == 0)
             return;
 
-        // Pre-filter to top MaxPlacedBlastCandidates with spatial-bucket and stone-set diversity.
+        // Pre-filter to top MaxPlacedBlastCandidates with spatial-bucket and stone-set diversity before allocating int[] or calling DistanceSeconds.
         List<int> keptOrder = BlastCandidateFilter.SelectIndices(
             candidateMetas,
             MaxPlacedBlastCandidates,
@@ -509,11 +491,37 @@ internal sealed partial class SnapshotBuilder
 
         for (int i = 0; i < keptOrder.Count; i++)
         {
-            var entry = rawCandidates[keptOrder[i]];
-            int id = AllocateId(MakeBlastId(entry.Cand.Center, entry.Cand.Stand, entry.ItemCode));
-            BlastActionNode finalNode = entry.Node with { Id = id };
-            output.Add(finalNode);
-            bindings.Blasts[id] = new BlastBinding(entry.Cand, entry.IsFindExit);
+            var e = rawCandidates[keptOrder[i]];
+            Point[] keptOffsets = BlastGeometry.BlastOffsets(e.Radius);
+            if (!stoneGrid.TryCollectCovered(e.Center, e.Radius, keptOffsets, mapHeight, coveredIndexBuffer,
+                out _, out _, out _, guaranteedExitPred, out _))
+                continue;
+
+            int[] indices = coveredIndexBuffer.ToArray();
+            var node = new BlastActionNode(
+                Id: 0,
+                ToGrid(e.Center),
+                ToGrid(e.Stand),
+                ToGrid(e.Retreat ?? e.Stand),
+                e.ItemId,
+                e.Cost,
+                e.EffectiveDamage,
+                Mining.BombFuseSeconds,
+                ActionSeconds: e.PlacementSeconds,
+                IsSlingshot: false,
+                indices,
+                ToGrid(e.LootCenter),
+                e.ExitProb,
+                e.GuaranteedExit,
+                e.CanOverlap);
+
+            (node, _) = rankBlast(node, e.GrossValue, e.WalkSeconds);
+            if (!node.CanCollect && !seekingExit && !e.GuaranteedExit)
+                continue;
+            bool isFindExit = seekingExit && (!node.CanCollect || e.GrossValue < e.Cost);
+            int id = AllocateId(MakeBlastId(e.Center, e.Stand, e.ItemCode));
+            output.Add(node with { Id = id });
+            bindings.Blasts[id] = new BlastBinding(new Mining.Candidate(e.Stand, e.Center, e.Retreat, e.ItemId), isFindExit);
         }
     }
 
@@ -629,8 +637,6 @@ internal sealed partial class SnapshotBuilder
                 fuseSec,
                 actionSec,
                 IsSlingshot: true,
-                AimPixelX: shot.Aim.X,
-                AimPixelY: shot.Aim.Y,
                 finalIndices,
                 ToGrid(lootCenter),
                 exitProb,
@@ -709,8 +715,6 @@ internal sealed partial class SnapshotBuilder
                     ? Mining.ShotActionSeconds(input.Farmer, cand.ShootingTool!, input.Config)
                     : 0.18 + ToolControls.SelectionSeconds(input.Farmer, Mining.FindBomb(input.Farmer, cand.ItemId)),
                 IsSlingshot: isShot,
-                AimPixelX: cand.ShotTarget.X,
-                AimPixelY: cand.ShotTarget.Y,
                 StoneIndices: Array.Empty<int>(),
                 ToGrid(cand.Center),
                 ExitCreationProbability: 0.0,

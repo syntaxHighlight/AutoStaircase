@@ -609,7 +609,6 @@ internal sealed partial class SnapshotBuilder
                 ToGrid(exit.Tile),
                 ToGrid(approach),
                 exit.IsShaft,
-                IsVolcanoWarp: false,
                 expectedLevels,
                 safeForHealth,
                 healthNeeded));

@@ -36,8 +36,6 @@ internal sealed record BlastActionNode(
     double FuseSeconds,
     double ActionSeconds,
     bool IsSlingshot,
-    int AimPixelX,
-    int AimPixelY,
     int[] StoneIndices,
     GridPoint WeightedLootCenter,
     double ExitCreationProbability,
@@ -96,7 +94,6 @@ internal sealed record ExitNode(
     GridPoint Tile,
     GridPoint Stand,
     bool IsShaft,
-    bool IsVolcanoWarp,
     double ExpectedFallLevels,
     bool SafeForHealth,
     int HealthNeeded);
@@ -248,10 +245,10 @@ internal static class BlastCandidateFilter
         return grossValue - cost - walkSeconds * valuePerSecond + (guaranteedExit ? exitBonus : 0.0);
     }
 
-    internal static ulong ComputeStoneSetHash(int[] stoneIndices)
+    internal static ulong ComputeStoneSetHash(IReadOnlyList<int> stoneIndices)
     {
         ulong hash = 0;
-        for (int i = 0; i < stoneIndices.Length; i++)
+        for (int i = 0; i < stoneIndices.Count; i++)
         {
             ulong x = (ulong)(uint)stoneIndices[i] + 0x9E3779B97F4A7C15UL;
             x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;

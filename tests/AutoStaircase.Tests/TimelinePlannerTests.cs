@@ -27,8 +27,8 @@ public sealed class TimelinePlannerTests
             HasExistingExit = true,
             TimePreference = preference,
             Exits = [
-                new ExitNode(1, default, default, true, false, 2, true, 51),
-                new ExitNode(2, default, default, false, false, 1, true, 0)
+                new ExitNode(1, default, default, true, 2, true, 51),
+                new ExitNode(2, default, default, false, 1, true, 0)
             ]
         }, StandardPrices);
 
@@ -46,7 +46,7 @@ public sealed class TimelinePlannerTests
         var floor = new FloorSnapshot
         {
             HasExistingExit = true,
-            Exits = [new ExitNode(1, nearby, nearby, false, false, 1, true, 0)],
+            Exits = [new ExitNode(1, nearby, nearby, false, 1, true, 0)],
             StaircasePlacements = stairs,
             MoveTilesPerSecond = 5
         };
@@ -73,7 +73,7 @@ public sealed class TimelinePlannerTests
         TimelinePlan Plan(int selection) => new TimelinePlanner().Plan(new FloorSnapshot
         {
             HasExistingExit = true,
-            Exits = [new ExitNode(1, adjacent, adjacent, false, false, 1, true, 0)],
+            Exits = [new ExitNode(1, adjacent, adjacent, false, 1, true, 0)],
             StaircasePlacements = [new StaircasePlacementNode(new GridPoint(0, 1), default)],
             StaircaseSelectionSeconds = selection / 60d,
             DistanceSecondsProvider = (a, b) => a == b ? 0 : 2.5 / 60d
@@ -98,7 +98,7 @@ public sealed class TimelinePlannerTests
             Loot = [new LootClusterNode(1, default, 500, false, false, false, 0.05, false, true,
                 Menu: new MenuTiming(0.05, 0.15))],
             HasExistingExit = true,
-            Exits = [new ExitNode(2, default, default, false, false, 1, true, 0)]
+            Exits = [new ExitNode(2, default, default, false, 1, true, 0)]
         };
 
         var plan = new TimelinePlanner().Plan(snapshot, StandardPrices);
@@ -116,7 +116,7 @@ public sealed class TimelinePlannerTests
             Loot = [new LootClusterNode(1, default, 500, false, false, false, 0, false, true,
                 Menu: new MenuTiming(0.02, 0.4), WithRingChange: new MenuTiming(0.02, 0.46))],
             HasExistingExit = true,
-            Exits = [new ExitNode(2, default, default, false, false, 1, true, 0)]
+            Exits = [new ExitNode(2, default, default, false, 1, true, 0)]
         };
         var plan = new TimelinePlanner().Plan(snapshot, StandardPrices);
         Assert.IsType<SweepLootIntent>(plan.PrimaryIntent);
@@ -136,7 +136,7 @@ public sealed class TimelinePlannerTests
                 VanillaActionTiming.InitialChestReceipt(multiplayer))],
             TimePreference = preference,
             HasExistingExit = true,
-            Exits = [new ExitNode(2, default, default, false, false, 1, true, 0)]
+            Exits = [new ExitNode(2, default, default, false, 1, true, 0)]
         }, StandardPrices);
         Assert.Equal(5000 - updates / 60d * 200, plan.ExpectedScore, 6);
     }
@@ -155,7 +155,7 @@ public sealed class TimelinePlannerTests
             Chests = [chest],
             TimePreference = preference,
             HasExistingExit = true,
-            Exits = [new ExitNode(10, default, default, false, false, 1, true, 0)]
+            Exits = [new ExitNode(10, default, default, false, 1, true, 0)]
         }, StandardPrices);
         Assert.Equal(9, Assert.IsType<OpenChestIntent>(plan.PrimaryIntent).Chest.Id);
         Assert.Equal(5000 - cost, plan.ExpectedScore, 6);
@@ -179,7 +179,7 @@ public sealed class TimelinePlannerTests
                 new LootClusterNode(2, new GridPoint(secondX, 0), 1000, false, false, false, 0.3, true, true)
             ],
             HasExistingExit = true,
-            Exits = [new ExitNode(3, exit, exit, false, false, 1, true, 0)]
+            Exits = [new ExitNode(3, exit, exit, false, 1, true, 0)]
         };
         var plan = new TimelinePlanner().Plan(snapshot, StandardPrices, budgetMilliseconds: 20);
         Assert.Equal(2, plan.PlannedNodeIds.Count);
@@ -203,7 +203,7 @@ public sealed class TimelinePlannerTests
             StoneValues = [1000],
             Pickaxes = [new PickaxeActionNode(2, new GridPoint(4, 1), stand, 1, 0.2, 1000, 0, 0, false, 0, false, false)],
             HasExistingExit = true,
-            Exits = [new ExitNode(3, exit, exit, false, false, 1, true, 0)]
+            Exits = [new ExitNode(3, exit, exit, false, 1, true, 0)]
         }, StandardPrices, budgetMilliseconds: 20);
 
         Assert.Equal(stand, Assert.IsType<SweepLootIntent>(plan.PrimaryIntent).LeadTile);
@@ -222,7 +222,7 @@ public sealed class TimelinePlannerTests
                 new LootClusterNode(3, default, 300, false, false, false, 0.1, true, true)
             ],
             HasExistingExit = true,
-            Exits = [new ExitNode(4, default, default, false, false, 1, true, 0)]
+            Exits = [new ExitNode(4, default, default, false, 1, true, 0)]
         };
         var plan = new TimelinePlanner().Plan(snapshot, StandardPrices, budgetMilliseconds: 20);
         Assert.Equal(3, Assert.IsType<SweepLootIntent>(plan.PrimaryIntent).LootIds.Length);
@@ -250,7 +250,7 @@ public sealed class TimelinePlannerTests
                     Stack: new PickupStack(group, 1, room, limit))
             ],
             HasExistingExit = true,
-            Exits = [new ExitNode(3, default, default, false, false, 1, true, 0)]
+            Exits = [new ExitNode(3, default, default, false, 1, true, 0)]
         };
         var plan = new TimelinePlanner().Plan(snapshot, StandardPrices, budgetMilliseconds: 20);
         Assert.Equal(expected, plan.PlannedNodeIds.Count);
@@ -271,7 +271,7 @@ public sealed class TimelinePlannerTests
                 PickupTilesResolved = true,
                 Loot = drops,
                 HasExistingExit = true,
-                Exits = [new ExitNode(3, default, default, false, false, 1, true, 0)],
+                Exits = [new ExitNode(3, default, default, false, 1, true, 0)],
                 DistanceSecondsProvider = (a, b) => a == b || reachable ? EuclideanTime(a, b) : null
             }, StandardPrices, previousPlannedNodeIds: previous, budgetMilliseconds: 20);
 
@@ -314,7 +314,7 @@ public sealed class TimelinePlannerTests
             TimePreference = preference,
             Loot = drops,
             HasExistingExit = true,
-            Exits = [new ExitNode(51, default, default, false, false, 1, true, 0)]
+            Exits = [new ExitNode(51, default, default, false, 1, true, 0)]
         }, StandardPrices, budgetMilliseconds: 20);
 
         Assert.Equal(49, Assert.Single(Plan(-50).PlannedNodeIds));
@@ -347,7 +347,7 @@ public sealed class TimelinePlannerTests
     public void RemoteBlastNeedsCollectibleNetValueUnlessItCanCreateAnExit()
     {
         var shot = new BlastActionNode(1, new GridPoint(20, 0), default, default, "(O)441", 100, 0,
-            0.2, 0.1, true, 0, 0, [0], new GridPoint(20, 0), 0, false, true);
+            0.2, 0.1, true, [0], new GridPoint(20, 0), 0, false, true);
         var planner = new TimelinePlanner();
         TimelinePlan Plan(double? travel, bool seekExit = false, bool canCollect = true) => planner.Plan(new FloorSnapshot
         {
@@ -356,7 +356,7 @@ public sealed class TimelinePlannerTests
             StoneValues = [900],
             PickupTilesResolved = true,
             HasExistingExit = !seekExit,
-            Exits = seekExit ? [] : [new ExitNode(2, default, default, false, false, 1, true, 0)],
+            Exits = seekExit ? [] : [new ExitNode(2, default, default, false, 1, true, 0)],
             DistanceSecondsProvider = (_, _) => travel
         }, StandardPrices);
 
@@ -388,8 +388,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 0.15,
             ActionSeconds: 0.25,
             IsSlingshot: true,
-            AimPixelX: 480,
-            AimPixelY: 32,
             StoneIndices: new[] { 0 },
             WeightedLootCenter: new GridPoint(7, 0),
             ExitCreationProbability: 0.0,
@@ -443,8 +441,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 0, 1 },
             WeightedLootCenter: new GridPoint(0, 0),
             ExitCreationProbability: 0.0,
@@ -462,8 +458,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 0.15,
             ActionSeconds: 0.25,
             IsSlingshot: true,
-            AimPixelX: 480,
-            AimPixelY: 32,
             StoneIndices: new[] { 2 },
             WeightedLootCenter: new GridPoint(7, 0),
             ExitCreationProbability: 0.0,
@@ -480,7 +474,7 @@ public sealed class TimelinePlannerTests
             Blasts = new[] { bomb },
             StaircasePlacements = new[] { new StaircasePlacementNode(new GridPoint(0, 0), new GridPoint(0, 0)) },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 1), new GridPoint(0, 1), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 1), new GridPoint(0, 1), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -494,7 +488,7 @@ public sealed class TimelinePlannerTests
             Blasts = new[] { bomb, shot },
             StaircasePlacements = new[] { new StaircasePlacementNode(new GridPoint(0, 0), new GridPoint(0, 0)) },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 1), new GridPoint(0, 1), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 1), new GridPoint(0, 1), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -570,8 +564,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 0 },
             WeightedLootCenter: new GridPoint(3, 0),
             ExitCreationProbability: 0.04,
@@ -589,8 +581,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 1 },
             WeightedLootCenter: new GridPoint(-3, 0),
             ExitCreationProbability: 0.65,
@@ -641,7 +631,7 @@ public sealed class TimelinePlannerTests
             StoneValues = new[] { 10.0 },
             Pickaxes = new[] { obstacleRock },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 1), new GridPoint(0, 1), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 1), new GridPoint(0, 1), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -664,7 +654,7 @@ public sealed class TimelinePlannerTests
             {
                 Dungeon = DungeonKind.Volcano,
                 HasExistingExit = true,
-                Exits = [new ExitNode(1, default, default, false, true, 1, true, 0)],
+                Exits = [new ExitNode(1, default, default, false, 1, true, 0)],
                 VolcanoActions = [new VolcanoNode(2, VolcanoActionKind.WaterLava,
                     new GridPoint(0, 1), default, 2, 1, seconds, 276, false, false)]
             }, StandardPrices with { FloorEntryThreshold = 0 });
@@ -718,7 +708,7 @@ public sealed class TimelinePlannerTests
             HasExistingExit = true,
             Exits = new[]
             {
-                new ExitNode(900, new GridPoint(30, 0), new GridPoint(30, 0), false, true, 1.0, true, 0)
+                new ExitNode(900, new GridPoint(30, 0), new GridPoint(30, 0), false, 1.0, true, 0)
             },
             VolcanoActions = new[] { onMainPathTooth, farSideDetourTooth },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
@@ -857,8 +847,6 @@ public sealed class TimelinePlannerTests
                 FuseSeconds: isShot ? 0.15 : 2.6,
                 ActionSeconds: isShot ? 0.25 : 0.15,
                 IsSlingshot: isShot,
-                AimPixelX: x * 64 + 32,
-                AimPixelY: y * 64 + 32,
                 StoneIndices: new[] { s0, s1, s2 },
                 WeightedLootCenter: new GridPoint(x, y),
                 ExitCreationProbability: 0.12,
@@ -909,7 +897,7 @@ public sealed class TimelinePlannerTests
             Pickaxes = pickaxes,
             Loot = loot,
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(25, 12), new GridPoint(25, 12), true, false, 6.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(25, 12), new GridPoint(25, 12), true, 6.0, true, 0) },
             StaircasePlacements = new[] { new StaircasePlacementNode(new GridPoint(0, 1), new GridPoint(0, 0)) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b, 6.0)
         };
@@ -984,8 +972,6 @@ public sealed class TimelinePlannerTests
                     FuseSeconds: 2.6,
                     ActionSeconds: 0.15,
                     IsSlingshot: false,
-                    AimPixelX: 0,
-                    AimPixelY: 0,
                     StoneIndices: new[] { c * 3, c * 3 + 1, c * 3 + 2 },
                     WeightedLootCenter: center,
                     ExitCreationProbability: 0.25,
@@ -1003,8 +989,6 @@ public sealed class TimelinePlannerTests
                     FuseSeconds: 0.15,
                     ActionSeconds: 0.25,
                     IsSlingshot: true,
-                    AimPixelX: x * 64 + 32,
-                    AimPixelY: y * 64 + 32,
                     StoneIndices: new[] { c * 3, c * 3 + 1 },
                     WeightedLootCenter: center,
                     ExitCreationProbability: 0.15,
@@ -1022,7 +1006,6 @@ public sealed class TimelinePlannerTests
                         Tile: new GridPoint(6, 4),
                         Stand: new GridPoint(6, 4),
                         IsShaft: hasShaft,
-                        IsVolcanoWarp: false,
                         ExpectedFallLevels: hasShaft ? 6.0 : 1.0,
                         SafeForHealth: true,
                         HealthNeeded: 0)
@@ -1148,8 +1131,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 0 },
             WeightedLootCenter: new GridPoint(4, 0),
             ExitCreationProbability: 0.0,
@@ -1185,8 +1166,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 0.15,
             ActionSeconds: 0.25,
             IsSlingshot: true,
-            AimPixelX: 480,
-            AimPixelY: 32,
             StoneIndices: new[] { 0 },
             WeightedLootCenter: new GridPoint(7, 0),
             ExitCreationProbability: 0.0,
@@ -1251,7 +1230,7 @@ public sealed class TimelinePlannerTests
             PlayerTile = new GridPoint(0, 0),
             MoveTilesPerSecond = 5.0,
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             ActiveBlasts = new[]
             {
                 new ActiveBlastNode(
@@ -1278,7 +1257,7 @@ public sealed class TimelinePlannerTests
             PlayerTile = new GridPoint(2, 0),
             MoveTilesPerSecond = 5.0,
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             ActiveBlasts = mustWaitAwaySnapshot.ActiveBlasts,
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
@@ -1307,7 +1286,7 @@ public sealed class TimelinePlannerTests
             },
             Exits = new[]
             {
-                new ExitNode(88, blockedExitTile, passableExitStand, false, false, 1.0, true, 0)
+                new ExitNode(88, blockedExitTile, passableExitStand, false, 1.0, true, 0)
             },
             DistanceSecondsProvider = (a, b) =>
                 (a == blockedExitTile || b == blockedExitTile) ? null : EuclideanTime(a, b)
@@ -1364,7 +1343,7 @@ public sealed class TimelinePlannerTests
             },
             Exits = new[]
             {
-                new ExitNode(1, new GridPoint(1, 0), new GridPoint(1, 0), false, false, 1.0, true, 0)
+                new ExitNode(1, new GridPoint(1, 0), new GridPoint(1, 0), false, 1.0, true, 0)
             },
             DistanceSecondsProvider = (a, b) =>
                 (a == unreachableStand || b == unreachableStand) ? null : EuclideanTime(a, b)
@@ -1391,8 +1370,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 0 },
             WeightedLootCenter: new GridPoint(3, 0),
             ExitCreationProbability: 0.75,
@@ -1468,7 +1445,7 @@ public sealed class TimelinePlannerTests
     public void PriorityMummyAndMandatoryObstacleBlastsAreSelectedOnFloorWithExistingExit()
     {
         var planner = new TimelinePlanner();
-        var exitAtFeet = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) };
+        var exitAtFeet = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) };
 
         // An optional priority finisher must pay for itself.
         var mummyBlast = new BlastActionNode(
@@ -1482,8 +1459,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.18,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: Array.Empty<int>(),
             WeightedLootCenter: new GridPoint(2, 0),
             ExitCreationProbability: 0.0,
@@ -1580,7 +1555,7 @@ public sealed class TimelinePlannerTests
             MoveTilesPerSecond = 5.0,
             Pickaxes = new[] { clearNode },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(3, 3), new GridPoint(3, 3), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(3, 3), new GridPoint(3, 3), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -1607,8 +1582,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.18,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 0 },
             WeightedLootCenter: new GridPoint(25, 0),
             ExitCreationProbability: 0.0,
@@ -1657,8 +1630,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 0.15,
             ActionSeconds: 0.25,
             IsSlingshot: true,
-            AimPixelX: 160,
-            AimPixelY: 32,
             StoneIndices: new[] { 135, 190 },
             WeightedLootCenter: new GridPoint(2, 0),
             ExitCreationProbability: 0.0,
@@ -1686,7 +1657,7 @@ public sealed class TimelinePlannerTests
             Stock = new Dictionary<string, int> { ["(O)441"] = 10 },
             Blasts = new[] { blastA, blastB, blastDuplicate },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -1720,8 +1691,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 0 },
             WeightedLootCenter: new GridPoint(0, 0),
             ExitCreationProbability: 0.0,
@@ -1739,8 +1708,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 1 },
             WeightedLootCenter: new GridPoint(25, 0),
             ExitCreationProbability: 0.0,
@@ -1756,7 +1723,7 @@ public sealed class TimelinePlannerTests
             Stock = new Dictionary<string, int> { ["(O)287"] = 5 },
             Blasts = new[] { bombA, bombB },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(25, 0), new GridPoint(25, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(25, 0), new GridPoint(25, 0), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -1787,8 +1754,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.0,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 0 },
             WeightedLootCenter: new GridPoint(0, 0),
             ExitCreationProbability: 0.0,
@@ -1806,8 +1771,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.0,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 1 },
             WeightedLootCenter: new GridPoint(20, 0),
             ExitCreationProbability: 0.0,
@@ -1823,7 +1786,7 @@ public sealed class TimelinePlannerTests
             Stock = new Dictionary<string, int> { ["(O)287"] = 5 },
             Blasts = new[] { bombA, bombB },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(20, 0), new GridPoint(20, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(20, 0), new GridPoint(20, 0), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -1849,7 +1812,7 @@ public sealed class TimelinePlannerTests
             MoveTilesPerSecond = 5.0,
             MagnetRadiusTiles = 2.0,
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             ActiveBlasts = new[]
             {
                 new ActiveBlastNode(
@@ -1879,7 +1842,7 @@ public sealed class TimelinePlannerTests
             MoveTilesPerSecond = 5.0,
             MagnetRadiusTiles = 2.0,
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             ActiveBlasts = new[]
             {
                 new ActiveBlastNode(
@@ -1931,8 +1894,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 2.6,
             ActionSeconds: 0.15,
             IsSlingshot: false,
-            AimPixelX: 0,
-            AimPixelY: 0,
             StoneIndices: new[] { 0 },
             WeightedLootCenter: new GridPoint(0, 0),
             ExitCreationProbability: 0.0,
@@ -1965,7 +1926,7 @@ public sealed class TimelinePlannerTests
             Blasts = new[] { bombWithOppositeRetreat },
             Pickaxes = new[] { safeNextPickaxe },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -1979,7 +1940,7 @@ public sealed class TimelinePlannerTests
             Blasts = new[] { bombNoRetreat },
             Pickaxes = new[] { safeNextPickaxe },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -2092,7 +2053,7 @@ public sealed class TimelinePlannerTests
             StoneValues = new[] { 220.0 },
             Pickaxes = new[] { losingPickaxe },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -2110,7 +2071,7 @@ public sealed class TimelinePlannerTests
             StoneValues = new[] { 940.0 },
             Pickaxes = new[] { profitA, profitB },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -2148,8 +2109,6 @@ public sealed class TimelinePlannerTests
             FuseSeconds: 0.15,
             ActionSeconds: 0.25,
             IsSlingshot: true,
-            AimPixelX: 96,
-            AimPixelY: 32,
             StoneIndices: new[] { 0, 1 },
             WeightedLootCenter: new GridPoint(1, 0),
             ExitCreationProbability: 0.0,
@@ -2181,7 +2140,7 @@ public sealed class TimelinePlannerTests
             Stock = new Dictionary<string, int> { ["(O)441"] = 10 },
             Blasts = new[] { bigTrap, leftShot, rightShot },
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
         };
 
@@ -2252,7 +2211,7 @@ public sealed class TimelinePlannerTests
             MinimumRemainingHealth = 45,
             MagnetRadiusTiles = 2.0,
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(8, 4), new GridPoint(8, 4), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(8, 4), new GridPoint(8, 4), false, 1.0, true, 0) },
             ActiveBlasts = new[]
             {
                 new ActiveBlastNode(
@@ -2288,7 +2247,7 @@ public sealed class TimelinePlannerTests
             PlayerTile = new GridPoint(0, 0),
             MoveTilesPerSecond = 5.0,
             HasExistingExit = true,
-            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
             StoneValues = new[] { 0.0, 0.0 },
             Pickaxes = new[]
             {

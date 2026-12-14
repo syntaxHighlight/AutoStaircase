@@ -91,7 +91,7 @@ internal sealed partial class MiningController
                     {
                         int id = HashCode.Combine(found.Tile.X, found.Tile.Y, bestStand.X, bestStand.Y, found.IsShaft);
                         var exitNode = new ExitNode(id, new GridPoint(found.Tile.X, found.Tile.Y),
-                            new GridPoint(bestStand.X, bestStand.Y), false, false, 1.0, true, 0);
+                            new GridPoint(bestStand.X, bestStand.Y), false, 1.0, true, 0);
                         singleBindings.Exits[id] = new ExitBinding(found, bestStand, 0);
                         actionRunner.SetIntent(new TakeExitIntent(exitNode), singleBindings);
                         goto Execute;

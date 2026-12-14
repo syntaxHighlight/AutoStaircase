@@ -185,14 +185,7 @@ internal sealed class ReflexGate
 
                 if (healingItem is not null || !temporarilyBlocked)
                 {
-                    var (healStatus, healReason) = survival.Tick(
-                        location,
-                        farmer,
-                        nextRouteTile: null,
-                        config,
-                        maintainBuffs: false,
-                        allowWeaponSpecials: false,
-                        focus: null);
+                    var (healStatus, healReason) = survival.TryEmergencyHeal(farmer, config);
                     if (healStatus != SurvivalStatus.Ready)
                         return MapSurvivalStatus(healStatus, healReason);
                 }

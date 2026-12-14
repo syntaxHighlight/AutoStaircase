@@ -457,7 +457,7 @@ internal sealed partial class SnapshotBuilder
                 blastNodes.Add(new BlastActionNode(
                     id, ToGrid(center), ToGrid(route.Stand), ToGrid(retreat ?? route.Stand),
                     itemId, input.Config.BombCost(itemId), canTank ? dmg : 0,
-                    Mining.BombFuseSeconds, 0.18 + ToolControls.SelectionSeconds(input.Farmer, bomb), false, 0, 0, Array.Empty<int>(),
+                    Mining.BombFuseSeconds, 0.18 + ToolControls.SelectionSeconds(input.Farmer, bomb), false, Array.Empty<int>(),
                     ToGrid(center), ExitCreationProbability: 0.0, GuaranteedExit: false, CanOverlapFuse: canTank,
                     BonusValue: unlockValue, IsMandatory: true));
                 bindings.Blasts[id] = new BlastBinding(

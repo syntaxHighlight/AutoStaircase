@@ -462,6 +462,28 @@ internal sealed partial class AtomicActionRunner
         return true;
     }
 
+    private AtomicActionResult? MoveToStand(
+        AtomicExecutionContext ctx,
+        Point stand,
+        bool exactCenter,
+        bool includeLootHints,
+        Point? failedPickaxeRock = null)
+    {
+        if (ctx.Farmer.TilePoint == stand && (!exactCenter || Navigation.IsCentered(ctx.Farmer.StandingPixel, stand)))
+            return null;
+
+        DwaContext dwa = BuildDwaContext(ctx, includeLootHints: includeLootHints);
+        MotionStatus move = ctx.Motion.MoveTowards(ctx.Mine, ctx.Farmer, stand, in dwa,
+            ctx.Config.DiagonalMovement, exactCenter);
+        if (move is MotionStatus.Moving or MotionStatus.Evading)
+            return AtomicActionResult.RunningResult;
+        if (move is MotionStatus.Blocked or MotionStatus.TimedOut)
+            return failedPickaxeRock is Point rock
+                ? AtomicActionResult.Failed(failedPickaxe: (rock, stand))
+                : AtomicActionResult.Failed(failedTile: stand);
+        return null;
+    }
+
     private AtomicActionResult ExecuteBlast(AtomicExecutionContext ctx, BlastActionNode node)
     {
         if (!bindings!.Blasts.TryGetValue(node.Id, out BlastBinding? binding))
@@ -475,17 +497,8 @@ internal sealed partial class AtomicActionRunner
         if (WaitingForLuckRings(ctx))
             return AtomicActionResult.RunningResult;
 
-        // Move to standing tile (exact center for reliable aim/placement).
-        if (ctx.Farmer.TilePoint != cand.Stand || !Navigation.IsCentered(ctx.Farmer.StandingPixel, cand.Stand))
-        {
-            DwaContext dwa = BuildDwaContext(ctx, includeLootHints: false);
-            MotionStatus move = ctx.Motion.MoveTowards(ctx.Mine, ctx.Farmer, cand.Stand, in dwa,
-                ctx.Config.DiagonalMovement, exactCenter: true);
-            if (move is MotionStatus.Moving or MotionStatus.Evading)
-                return AtomicActionResult.RunningResult;
-            if (move is MotionStatus.Blocked or MotionStatus.TimedOut)
-                return AtomicActionResult.Failed(failedTile: cand.Stand);
-        }
+        if (MoveToStand(ctx, cand.Stand, exactCenter: true, includeLootHints: false) is { } moveResult)
+            return moveResult;
 
         if (cand.DownedMummy is not null && Mining.WaitForMummyShot(cand))
         {
@@ -797,17 +810,8 @@ internal sealed partial class AtomicActionRunner
         if (TryEvadeImminentHazard(ctx))
             return AtomicActionResult.RunningResult;
 
-        // Walk to adjacent stand if not already standing on it.
-        if (ctx.Farmer.TilePoint != stand)
-        {
-            DwaContext dwa = BuildDwaContext(ctx, includeLootHints: true);
-            MotionStatus move = ctx.Motion.MoveTowards(ctx.Mine, ctx.Farmer, stand, in dwa,
-                ctx.Config.DiagonalMovement, exactCenter: false);
-            if (move is MotionStatus.Moving or MotionStatus.Evading)
-                return AtomicActionResult.RunningResult;
-            if (move is MotionStatus.Blocked or MotionStatus.TimedOut)
-                return AtomicActionResult.Failed(failedTile: stand);
-        }
+        if (MoveToStand(ctx, stand, exactCenter: false, includeLootHints: true) is { } walkResult)
+            return walkResult;
 
         if (WaitingForLuckRings(ctx))
             return AtomicActionResult.RunningResult;
@@ -822,13 +826,8 @@ internal sealed partial class AtomicActionRunner
         // Off-center inside stand tile can occasionally miss aim; center once before failing.
         if (!Navigation.IsCentered(ctx.Farmer.StandingPixel, stand))
         {
-            DwaContext dwa = BuildDwaContext(ctx, includeLootHints: false);
-            MotionStatus centerMove = ctx.Motion.MoveTowards(ctx.Mine, ctx.Farmer, stand, in dwa,
-                ctx.Config.DiagonalMovement, exactCenter: true);
-            if (centerMove is MotionStatus.Moving or MotionStatus.Evading)
-                return AtomicActionResult.RunningResult;
-            if (centerMove is MotionStatus.Blocked or MotionStatus.TimedOut)
-                return AtomicActionResult.Failed(failedPickaxe: (rock, stand));
+            if (MoveToStand(ctx, stand, exactCenter: true, includeLootHints: false, failedPickaxeRock: rock) is { } centerResult)
+                return centerResult;
 
             swing = ToolSwing.Start(ctx.Tools, ctx.Mine, ctx.Farmer, rock);
             if (swing is not null)
