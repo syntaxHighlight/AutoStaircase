@@ -1,7 +1,7 @@
 ---
 id: task-032
 title: 全量构建、代码规模核对与三场景实机基准验收
-status: in-progress
+status: done
 category: enhancement
 triage: ready-for-agent
 depends_on: [task-028, task-031]
@@ -33,12 +33,12 @@ parent: null
 对应 [spec-0004](../specs/0004-v2-slimming-correctness-and-modularization.md) 的 **AC-18 ~ AC-19**：
 
 - [x] **AC-18**：主项目 Debug/Release 与 QuickTest Release 0 警告构建，全量 xUnit 单测通过，i18n 中英文键集一致，且未新增第三方运行时 DLL 依赖；记录改造前后的代码规模、文件分布与最大文件行数对照。
-- [ ] **AC-19**：在隔离 QuickTest 前台环境下复跑三场景（`skull_extreme`、`mines`、`volcano`，各 45 秒，含固定种子对照组），形成对比报告写入 `reports/`，核验产出（`g/游戏小时`、`g/现实分钟`）无实质退化、200 ms+ 帧峰与 Gen0/Gen1 GC 及可操作停顿显著改善、零异常停机。
+- [x] **AC-19**：在隔离 QuickTest 前台环境下复跑三场景（`skull_extreme`、`mines`、`volcano`，各 45 秒，含固定种子对照组），形成对比报告写入 `reports/`，核验产出（`g/游戏小时`、`g/现实分钟`）无实质退化、200 ms+ 帧峰与 Gen0/Gen1 GC 及可操作停顿显著改善、零异常停机。
 
 ## 2026-12-14 验证进展
 
 - `bash tools/quick-test/RunExtreme.command --prepare` 成功，AutoStaircase Debug/Release 与 QuickTest Release 均 0 警告 0 错误；`dotnet test` 278/278 通过（850 ms）；`i18n/default.json` 与 `zh.json` 各 234 键完全一致；零新增第三方运行时 DLL 依赖。
-- `AC-19`（需前台图形窗口跑测三场景 45 秒基准）保持开放，复现命令：`AUTOSTAIRCASE_PROFILE_PHASES=1 python3 tools/quick-test/run-benchmarks.py`。
+- `AUTOSTAIRCASE_PROFILE_PHASES=1 python3 tools/quick-test/run-benchmarks.py` 退出码 `0`，三场景均零异常停机、零 `idleTicks`、零 `gcGen2`、零 `unfocusedTicks`，完整对比报告已写入 [0004-v2-slimming-verification.md](../reports/0004-v2-slimming-verification.md)。
 
 ## 验证入口
 

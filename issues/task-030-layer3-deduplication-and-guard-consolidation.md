@@ -1,7 +1,7 @@
 ---
 id: task-030
 title: 收敛 Layer 3 守卫原语、武器/威胁扫描与动作样板
-status: in-progress
+status: done
 category: enhancement
 triage: ready-for-agent
 depends_on: [task-026]
@@ -32,7 +32,12 @@ Layer 3 存在大量跨文件复制的规则与执行样板：原版输入/菜�
 对应 [spec-0004](../specs/0004-v2-slimming-correctness-and-modularization.md) 的 **AC-14 ~ AC-15**：
 
 - [x] **AC-14**：将散落 11+ 处的原版输入/菜单/锁定判断收敛为 `VanillaGuards` 共享正交原语；合并 `WeaponLoadout`（3 处 `HasBugKiller`、5 处武器选择）、投射物与怪物速度外推、单石出梯概率及 4 处背包容纳检查，不改变原版合规与交还语义。
-- [ ] **AC-15**：抽取 `AtomicActionRunner` 多意图共享前置阶段（移动/居中/闪避/幸运戒准备）；移除 `ReflexGate.Evaluate` 冗余 `controls` 参数与 `survival.Tick` 重入风险；让 `MiningController.UpdateSingleDescent` 复用共享出口/放梯查找与执行原语。
+- [x] **AC-15**：抽取 `AtomicActionRunner` 多意图共享前置阶段（移动/居中/闪避/幸运戒准备）；移除 `ReflexGate.Evaluate` 冗余 `controls` 参数与 `survival.Tick` 重入风险；让 `MiningController.UpdateSingleDescent` 复用共享出口/放梯查找与执行原语。
+
+## 2026-12-14 验证证据
+
+- 已新增 `VanillaGuards.cs`，统一 `AtomicActionRunner.HasBugKiller` → `MeleeGeometry.HasBugKiller`、`LocalDwa` → `MeleeGeometry.MonsterVelocity`；`ReflexGate` 补齐 `owner is Farmer` 投射物过滤、移除冗余 `controls` 参数，并改用新增 `Survival.TryEmergencyHeal` 消除危险区回血落入 `TryDefend` 的重入风险；`AtomicActionRunner` 抽离 `MoveToStand` 复用至多意图执行流程。
+- 全量 278/278 单测通过，Debug/Release 与 QuickTest Release 均 0 警告 0 错误。
 
 ## 验证入口
 

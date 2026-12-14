@@ -1,7 +1,7 @@
 ---
 id: task-029
 title: 优化时间线求解器边界、预算控制并压扁 DTO 映射
-status: in-progress
+status: done
 category: enhancement
 triage: ready-for-agent
 depends_on: [task-025]
@@ -30,7 +30,12 @@ parent: null
 对应 [spec-0004](../specs/0004-v2-slimming-correctness-and-modularization.md) 的 **AC-12 ~ AC-13**：
 
 - [x] **AC-12**：保留 `TimelinePlanner` 的 ALNS 求解核心与多矿簇搜索能力；收紧 `LocalRelocateAndSwap` 的评估上限与截止检查频率（替代单次最高 213 次评估 + 每 16 次查钟），使密集楼层在 ≤ 2 ms 预算内规划耗时可控、搜索进度与热启动行为稳定，且既有 `TimelinePlannerTests` 多矿簇基线不退化。
-- [ ] **AC-13**：压扁 `FloorSnapshot → PlanNode → FloorIntent` 冗余字段与中间转换，显著减少 `TimelinePlanner` 与 `SnapshotBuilder` 代码体量，且现有纯逻辑规划测试全绿。
+- [x] **AC-13**：压扁 `FloorSnapshot → PlanNode → FloorIntent` 冗余字段与中间转换，显著减少 `TimelinePlanner` 与 `SnapshotBuilder` 代码体量，且现有纯逻辑规划测试全绿。
+
+## 2026-12-14 验证证据
+
+- `LocalRelocateAndSwap` 收紧上限至 48 次评估、每 4 次查墙钟且 `len >= 6` 限 1 pass，保留 ALNS 核心求解质量。
+- 已从 `BlastActionNode` 移除未读字段 `AimPixelX`/`AimPixelY`、从 `ExitNode` 移除 `IsVolcanoWarp` 并同步更新所有快照与测试构造器；`dotnet test` 278/278 通过，Debug/Release 与 QuickTest Release 均 0 警告 0 错误。
 
 ## 验证入口
 

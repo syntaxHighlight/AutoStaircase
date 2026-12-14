@@ -81,7 +81,7 @@ v2.0.0 在确立三层架构（`StrategicMdp` → `FloorSnapshot`/`TimelinePlann
 - [x] **AC-06**：`Navigation.cs` 活逻辑并入 `RouteMap` / `WalkabilityGrid`，`LocationCollision` 收敛进 `WalkabilityGrid`，`VolcanoTraversal` 复用 `WalkabilityGrid` 静态碰撞与边信息，消除跨模块重复倒地木乃伊扫描。
 
 #### [task-027 帧峰分阶段打点归因与热路径缓存/分配优化](../issues/task-027-frame-spike-profiling-and-hotpath-optimization.md)
-- [ ] **AC-07**：在基准/调试路径补充轻量分阶段 `Stopwatch` 打点，明确量化普通矿井/骷髅洞穴/火山中 ~220–320 ms 单帧峰值的构成（`RebuildGrid`、`SnapshotBuilder`、`StrategicMdp`、GC/JIT 等）并记录到验证报告。
+- [x] **AC-07**：在基准/调试路径补充轻量分阶段 `Stopwatch` 打点，明确量化普通矿井/骷髅洞穴/火山中 ~220–320 ms 单帧峰值的构成（`RebuildGrid`、`SnapshotBuilder`、`StrategicMdp`、GC/JIT 等）并记录到验证报告。
 - [x] **AC-08**：`RouteMap` 在 `WalkabilityGrid.GridVersion` 未变时跨 `Reroot` 保留/复用 `distancesBySource` 与 BFS 缓冲（可复用实例缓冲或 `ArrayPool<int>`）；`LazyThetaStar.EstimateDistanceTiles` 扩容缓存并消除无界全图 BFS 回退；`SnapshotBuilder` 在 `SelectIndices` 截断前不再对全部原始候选执行精确 `DistanceSeconds` 与 `ToArray()` 分配。
 - [x] **AC-09**：`WalkabilityGrid` 将 `permittedVolcanoWarp` 改为 O(1) 单格覆盖、移除脆弱的 `UpdateComponentsLocally` 并放宽爆炸局部脏区修补上限、减少无拓扑变化时的 `InvalidateCache()`；`BeginFloor` 仅在配置/策略变化时重建 `MiningValue`；`BuildDwaContext` 透传 `CharacterObstacles` 并缓存/降频 `RingLoadouts.Choose`；`StrategicMdp` 共享 DP 表缓存避免重复 LOH 冷启动。
 
@@ -91,11 +91,11 @@ v2.0.0 在确立三层架构（`StrategicMdp` → `FloorSnapshot`/`TimelinePlann
 
 #### [task-029 优化时间线求解器边界、预算控制并压扁 DTO 映射](../issues/task-029-timeline-solver-slimming-and-dto-flattening.md)
 - [x] **AC-12**：保留 `TimelinePlanner` 的 ALNS 求解核心与多矿簇搜索能力；收紧 `LocalRelocateAndSwap` 的评估上限与截止检查频率（替代单次最高 213 次评估 + 每 16 次查钟），使密集楼层在 ≤ 2 ms 预算内规划耗时可控、搜索进度与热启动行为稳定，且既有 `TimelinePlannerTests` 多矿簇基线不退化。
-- [ ] **AC-13**：压扁 `FloorSnapshot → PlanNode → FloorIntent` 冗余字段与中间转换，显著减少 `TimelinePlanner` 与 `SnapshotBuilder` 代码体量，且现有纯逻辑规划测试全绿。
+- [x] **AC-13**：压扁 `FloorSnapshot → PlanNode → FloorIntent` 冗余字段与中间转换，显著减少 `TimelinePlanner` 与 `SnapshotBuilder` 代码体量，且现有纯逻辑规划测试全绿。
 
 #### [task-030 收敛 Layer 3 守卫原语、武器/威胁扫描与动作样板](../issues/task-030-layer3-deduplication-and-guard-consolidation.md)
 - [x] **AC-14**：将散落 11+ 处的原版输入/菜单/锁定判断收敛为 `VanillaGuards` 共享正交原语；合并 `WeaponLoadout`（3 处 `HasBugKiller`、5 处武器选择）、投射物与怪物速度外推、单石出梯概率及 4 处背包容纳检查，不改变原版合规与交还语义。
-- [ ] **AC-15**：抽取 `AtomicActionRunner` 多意图共享前置阶段（移动/居中/闪避/幸运戒准备）；移除 `ReflexGate.Evaluate` 冗余 `controls` 参数与 `survival.Tick` 重入风险；让 `MiningController.UpdateSingleDescent` 复用共享出口/放梯查找与执行原语。
+- [x] **AC-15**：抽取 `AtomicActionRunner` 多意图共享前置阶段（移动/居中/闪避/幸运戒准备）；移除 `ReflexGate.Evaluate` 冗余 `controls` 参数与 `survival.Tick` 重入风险；让 `MiningController.UpdateSingleDescent` 复用共享出口/放梯查找与执行原语。
 
 #### [task-031 按领域目录模块化重组并拆解超大核心文件](../issues/task-031-directory-modularization-and-large-file-splitting.md)
 - [x] **AC-16**：按领域子目录（`Core/`、`Snapshot/`、`Navigation/`、`Execution/`、`Combat/`、`Inventory/`、`Mining/`、`Config/`）重组源码，拆解 `TimelinePlanner`、`SnapshotBuilder`、`MiningController`、`AtomicActionRunner` 四个超大文件（核心业务文件原则上控制在 ~500–600 行内），不改变既有外部行为与命名空间兼容性。
@@ -103,7 +103,7 @@ v2.0.0 在确立三层架构（`StrategicMdp` → `FloorSnapshot`/`TimelinePlann
 
 #### [task-032 全量构建、代码规模核对与三场景实机基准验收](../issues/task-032-regression-and-benchmark-verification.md)
 - [x] **AC-18**：主项目 Debug/Release 与 QuickTest Release 0 警告构建，全量 xUnit 单测通过，i18n 中英文键集一致，且未新增第三方运行时 DLL 依赖；记录改造前后的代码规模、文件分布与最大文件行数对照。
-- [ ] **AC-19**：在隔离 QuickTest 前台环境下复跑三场景（`skull_extreme`、`mines`、`volcano`，各 45 秒，含固定种子对照组），形成对比报告写入 `reports/`，核验产出（`g/游戏小时`、`g/现实分钟`）无实质退化、200 ms+ 帧峰与 Gen0/Gen1 GC 及可操作停顿显著改善、零异常停机。
+- [x] **AC-19**：在隔离 QuickTest 前台环境下复跑三场景（`skull_extreme`、`mines`、`volcano`，各 45 秒，含固定种子对照组），形成对比报告写入 `reports/`，核验产出（`g/游戏小时`、`g/现实分钟`）无实质退化、200 ms+ 帧峰与 Gen0/Gen1 GC 及可操作停顿显著改善、零异常停机。
 
 ## 范围之外
 
@@ -116,7 +116,7 @@ v2.0.0 在确立三层架构（`StrategicMdp` → `FloorSnapshot`/`TimelinePlann
 
 ## 补充说明
 
-- **实施就绪状态**：`accepted`（已确认并进入实施，从可并行的 `task-025` / `task-026` 起步）。
+- **实施就绪状态**：`accepted`（全部 8 张工单 `task-025`~`task-032` 与 19/19 项 AC 已完成验证并关闭，详见 [0004-v2-slimming-verification.md](../reports/0004-v2-slimming-verification.md)）。
 - **已收口决策**：
   1. **工作区基线**：原未提交的 `SlingshotFire` 改动已独立提交为 commit `6cd8f50`（`feat(mining): 恢复爆炸弹丸自动弹弓发射并清理弹弓战斗分支`），`spec-0004` 以此为干净基线。
   2. **求解器边界策略**：保留 `TimelinePlanner` 的 ALNS 核心，聚焦优化 `LocalRelocateAndSwap` 预算边界与压扁四层 DTO 映射。

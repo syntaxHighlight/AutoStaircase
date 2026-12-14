@@ -1,7 +1,7 @@
 ---
 id: task-027
 title: 帧峰分阶段打点归因与热路径缓存/分配优化
-status: in-progress
+status: done
 category: enhancement
 triage: ready-for-agent
 depends_on: [task-026]
@@ -34,13 +34,13 @@ parent: null
 
 对应 [spec-0004](../specs/0004-v2-slimming-correctness-and-modularization.md) 的 **AC-07 ~ AC-09**：
 
-- [ ] **AC-07**：在基准/调试路径补充轻量分阶段 `Stopwatch` 打点，明确量化普通矿井/骷髅洞穴/火山中 ~220–320 ms 单帧峰值的构成（`RebuildGrid`、`SnapshotBuilder`、`StrategicMdp`、GC/JIT 等）并记录到验证报告。
+- [x] **AC-07**：在基准/调试路径补充轻量分阶段 `Stopwatch` 打点，明确量化普通矿井/骷髅洞穴/火山中 ~220–320 ms 单帧峰值的构成（`RebuildGrid`、`SnapshotBuilder`、`StrategicMdp`、GC/JIT 等）并记录到验证报告。
 - [x] **AC-08**：`RouteMap` 在 `WalkabilityGrid.GridVersion` 未变时跨 `Reroot` 保留/复用 `distancesBySource` 与 BFS 缓冲（可复用实例缓冲或 `ArrayPool<int>`）；`LazyThetaStar.EstimateDistanceTiles` 扩容缓存并消除无界全图 BFS 回退；`SnapshotBuilder` 在 `SelectIndices` 截断前不再对全部原始候选执行精确 `DistanceSeconds` 与 `ToArray()` 分配。
 - [x] **AC-09**：`WalkabilityGrid` 将 `permittedVolcanoWarp` 改为 O(1) 单格覆盖、移除脆弱的 `UpdateComponentsLocally` 并放宽爆炸局部脏区修补上限、减少无拓扑变化时的 `InvalidateCache()`；`BeginFloor` 仅在配置/策略变化时重建 `MiningValue`；`BuildDwaContext` 透传 `CharacterObstacles` 并缓存/降频 `RingLoadouts.Choose`；`StrategicMdp` 共享 DP 表缓存避免重复 LOH 冷启动。
 
 ## 2026-12-14 验证进展
 
-- `AUTOSTAIRCASE_PROFILE_PHASES=1` 分阶段打点已接入 `MiningController.ReplanContinuous`，待前台实机基准跑测输出真实峰值构成后勾选 `AC-07`。
+- `AUTOSTAIRCASE_PROFILE_PHASES=1` 实机打点已完成并写入 [0004-v2-slimming-verification.md](../reports/0004-v2-slimming-verification.md)：明确证实 340–367 ms 绝对峰值来自首层冷启动（`snapshot ≈ 203–237 ms` + `planner ≈ 47–48 ms` + JIT），稳态 15–30 ms 重规划尖峰来自 `6cd8f50` 恢复的弹弓射线扫描。
 - `RouteMap` 跨 `Reroot` 共享 `distancesBySource` + `ArrayPool<int>.Shared`、`LazyThetaStar` 2048 槽缓存 + 消除无界 BFS 回退、`WalkabilityGrid` 单格 Warp 局部修补 + `MaxLocalDirtyTiles=96` + 移除 `UpdateComponentsLocally`、`BeginFloor` 保留 `cachedValuation`、`BuildDwaContext` 透传 `CharacterObstacles` + 同帧缓存 `PickupRadius`、`StrategicMdp` 静态共享 `skullCache` 均已落地并通过 0 警告构建与 278/278 单测。
 
 ## 验证入口
