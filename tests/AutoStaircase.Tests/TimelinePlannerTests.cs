@@ -2192,4 +2192,117 @@ public sealed class TimelinePlannerTests
         Assert.Contains(1603, plan.PlannedNodeIds);
         Assert.DoesNotContain(1601, plan.PlannedNodeIds);
     }
+
+    [Fact]
+    public void SquareBlastGeometryTreatsMegaBombDiagonalCornerAsThreatened()
+    {
+        var planner = new TimelinePlanner();
+
+        // Mega Bomb at (0,0) has RadiusTiles=8.0 (damage box [-7,7]x[-7,7]).
+        // Diagonal tile (6,6) has Euclidean distance 8.49 >= 8.0, but Chebyshev distance 6 < 8.0 -> still inside danger!
+        var snapshot = new FloorSnapshot
+        {
+            PlayerTile = new GridPoint(12, 0),
+            MoveTilesPerSecond = 5.0,
+            MagnetRadiusTiles = 2.0,
+            ActiveBlasts = new[]
+            {
+                new ActiveBlastNode(
+                    Center: new GridPoint(0, 0),
+                    RadiusTiles: 8.0,
+                    RemainingSeconds: 2.0,
+                    Damage: 40,
+                    ExpectedLootCenter: new GridPoint(0, 0),
+                    ExpectedValue: 2500.0,
+                    SafeEdgeTile: new GridPoint(8, 0)),
+                new ActiveBlastNode(
+                    Center: new GridPoint(12, 6),
+                    RadiusTiles: 8.0,
+                    RemainingSeconds: 3.0,
+                    Damage: 40,
+                    ExpectedLootCenter: new GridPoint(12, 6),
+                    ExpectedValue: 2500.0,
+                    SafeEdgeTile: new GridPoint(6, 6))
+            },
+            StaircasePlacements = new[] { new StaircasePlacementNode(new GridPoint(12, 0), new GridPoint(12, 0)) },
+            DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
+        };
+
+        // SafeEdgeTile (8,0) is at Chebyshev 6 from (12,6) -> inside Blast 1's square.
+        // SafeEdgeTile (6,6) is at Chebyshev 6 from (0,0) -> inside Blast 0's square.
+        // Neither safe edge is safe under square geometry, so planner must wait in place instead of prepositioning.
+        TimelinePlan plan = planner.Plan(snapshot, StandardPrices);
+        Assert.IsType<WaitForActiveBlastsIntent>(plan.PrimaryIntent);
+    }
+
+    [Fact]
+    public void NonBlastStepInsidePendingUntankableBlastSquareWaitsForDetonation()
+    {
+        var planner = new TimelinePlanner();
+
+        // Untankable active blast at (0,0) with RadiusTiles=6.0 detonates in 3.0s.
+        // A loot drop sits at (4,4) (Euclidean 5.66, Chebyshev 4 < 6) — inside the blast square.
+        // Waiting 3.0s at 200g/s costs 600g, so a 350g drop inside the blast zone is NOT worth waiting for,
+        // whereas if the planner ignored the blast zone for Loot it would falsely think it takes ~0.5s (100g) and grab it.
+        var snapshot = new FloorSnapshot
+        {
+            PlayerTile = new GridPoint(7, 4),
+            MoveTilesPerSecond = 6.0,
+            Health = 60,
+            MinimumRemainingHealth = 45,
+            MagnetRadiusTiles = 2.0,
+            HasExistingExit = true,
+            Exits = new[] { new ExitNode(1, new GridPoint(8, 4), new GridPoint(8, 4), false, false, 1.0, true, 0) },
+            ActiveBlasts = new[]
+            {
+                new ActiveBlastNode(
+                    Center: new GridPoint(0, 0),
+                    RadiusTiles: 6.0,
+                    RemainingSeconds: 3.0,
+                    Damage: 40,
+                    ExpectedLootCenter: new GridPoint(0, 0),
+                    ExpectedValue: 0.0,
+                    SafeEdgeTile: new GridPoint(6, 4))
+            },
+            Loot = new[]
+            {
+                new LootClusterNode(901, new GridPoint(4, 4), Value: 350.0, Priority: false, Required: false, Special: false,
+                    PullSeconds: 0.2, CanAccept: true, CanMakeRoom: false)
+            },
+            DistanceSecondsProvider = (a, b) => EuclideanTime(a, b, 6.0)
+        };
+
+        TimelinePlan plan = planner.Plan(snapshot, StandardPrices);
+        Assert.IsType<TakeExitIntent>(plan.PrimaryIntent);
+    }
+
+    [Fact]
+    public void AdjacentObstacleClearPickaxesDoNotDoubleCountSameUnlockedCluster()
+    {
+        var planner = new TimelinePlanner();
+
+        // Two adjacent blocking stones both unlock the same cluster (UnlockedClusterId = 42, net value 900g).
+        // Breaking one is profitable (900g - cost); breaking the second must NOT award another 900g.
+        var snapshot = new FloorSnapshot
+        {
+            PlayerTile = new GridPoint(0, 0),
+            MoveTilesPerSecond = 5.0,
+            HasExistingExit = true,
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) },
+            StoneValues = new[] { 0.0, 0.0 },
+            Pickaxes = new[]
+            {
+                new PickaxeActionNode(501, new GridPoint(1, 0), new GridPoint(0, 0), Swings: 1, ActionSeconds: 0.5,
+                    Value: 0.0, StoneIndex: 0, ExitCreationProbability: 0.0, GuaranteedExit: false,
+                    UnlocksClusterValue: 900.0, IsObstacleClear: true, IsCinderShard: false, UnlockedClusterId: 42),
+                new PickaxeActionNode(502, new GridPoint(1, 1), new GridPoint(0, 1), Swings: 1, ActionSeconds: 0.5,
+                    Value: 0.0, StoneIndex: 1, ExitCreationProbability: 0.0, GuaranteedExit: false,
+                    UnlocksClusterValue: 900.0, IsObstacleClear: true, IsCinderShard: false, UnlockedClusterId: 42)
+            },
+            DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
+        };
+
+        TimelinePlan plan = planner.Plan(snapshot, StandardPrices);
+        Assert.Single(plan.PlannedNodeIds);
+    }
 }

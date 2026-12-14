@@ -445,4 +445,16 @@ public sealed class StrategicMdpTests
             }
         }
     }
+
+    [Fact]
+    public void ReachFloorExtraFloorBonusDecaysSmoothlyNearClosingTime()
+    {
+        var mdp = new StrategicMdp();
+        // 2520 -> 2530 = 10 in-game minutes = 9s in single-player Skull Cavern (< 15s horizon decay window).
+        ShadowPrices plentyTime = mdp.Evaluate(DefaultSkullState(goal: MiningGoal.ReachFloor, timeOfDay: 2400, closingTime: 2530, depth: 20, targetFloor: 100));
+        ShadowPrices nearClose = mdp.Evaluate(DefaultSkullState(goal: MiningGoal.ReachFloor, timeOfDay: 2520, closingTime: 2530, depth: 20, targetFloor: 100));
+
+        Assert.True(nearClose.ExtraFloorBonus > 0.0 && nearClose.ExtraFloorBonus < plentyTime.ExtraFloorBonus * 0.75,
+            $"Expected near-close ReachFloor ExtraFloorBonus ({nearClose.ExtraFloorBonus:F1}) to decay smoothly below full ({plentyTime.ExtraFloorBonus:F1})");
+    }
 }

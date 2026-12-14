@@ -1,0 +1,1276 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using Microsoft.Xna.Framework;
+using StardewModdingAPI;
+using StardewValley;
+using StardewValley.Locations;
+using StardewValley.Monsters;
+using StardewValley.Objects;
+using StardewValley.Projectiles;
+
+namespace AutoStaircase;
+
+internal sealed partial class MiningController
+{
+    private const int ActiveIntentHeartbeatTicks = 54;
+    private const int PassiveIntentHeartbeatTicks = 24;
+    private const int MinReplanIntervalTicks = 8;
+    private const int LocalBlastLootGrace = 8;
+    private const int MultiplayerBlastLootGrace = 24;
+    private const int StandBlacklistTicks = 120;
+    private const int VolcanoActionBlacklistTicks = 150;
+    private const int BlastPlanFailureLimit = 3;
+    private const int ConsecutiveFailureLimit = 12;
+    private const int ReflexDisplacementReplanPixels = 48;
+    private const int NonCombatIntentWatchdogTicks = 300;
+    private const int IntentProgressPixels = 64;
+
+    private readonly IModHelper helper;
+    private readonly IMonitor monitor;
+    private readonly ToolControls tools;
+    private readonly MotionController motion;
+    private readonly ReflexGate reflexGate;
+    private readonly Loot loot = new();
+    private readonly AutomaticInventory automaticInventory = new();
+    private readonly HarvestRate harvestRate = new();
+    private readonly StrategicMdp strategicMdp = new();
+    private readonly SnapshotBuilder snapshotBuilder = new();
+    private readonly TimelinePlanner timelinePlanner = new();
+    private readonly AtomicActionRunner actionRunner;
+    private readonly AtomicExecutionContext reusableExecCtx;
+
+    // Run-level state
+    private bool active;
+    private bool single;
+    private bool pauseOnAutomaticStop;
+    private GameLocation? currentLocation;
+    private MineShaft? shaftOrigin;
+    private FloorTransition? pendingTransition;
+    private MenuTiming? lastShaftTime, lastLadderTime;
+    private Item? heldUpItem;
+    private ConditionalWeakTable<GameLocation, List<Mining.Pending>>? abandonedExplosions;
+    private (MiningGoal Goal, MiningItemPolicy Policy, Dictionary<string, int?> Prices,
+        Dictionary<(string Id, int Quality), (int Count, double UnitValue)> Stock, double Seconds, int Ticks)? harvestFloorEntry;
+    private int observedHarvestFloors;
+
+    // Floor-level state
+    private readonly List<Mining.Pending> activeBlasts = new(6);
+    private readonly HashSet<Debris> chestRewards = new();
+    private readonly Dictionary<Point, int> rejectedStands = new();
+    private readonly Dictionary<(VolcanoTraversal.ActionKind, Point, Point), int> rejectedVolcanoActions = new();
+    private readonly HashSet<Point> rejectedPlacements = new();
+    private readonly HashSet<Point> skippedForage = new();
+    private readonly HashSet<(Point Rock, Point Stand)> rejectedPickaxes = new();
+    private readonly HashSet<Monster> attemptedMonsters = new();
+    private readonly Dictionary<string, int> stockScratch = new(StringComparer.Ordinal);
+    private readonly List<Vector2> volcanoChestTiles = new(4);
+    private bool volcanoChestsCached;
+    private bool cachedHasBugKiller;
+    private int bombsUsed;
+    private int profitPickaxeSwings;
+    private int exitSearches;
+    private int treasureSearches;
+    private int blastLootGrace;
+    private int failedBlastPlans;
+    private int consecutiveFailures;
+    private (bool PredictDepth, int Levels, int Damage)? cachedShaftForecast;
+    private (Dictionary<string, int?> Prices, MiningItemPolicy Policy, MiningValue Value)? cachedValuation;
+
+    // MPC planning state
+    private TimelinePlan? currentPlan;
+    private SnapshotBindings? currentBindings;
+    private IReadOnlyList<int>? previousPlannedNodeIds;
+    private bool needsReplan;
+    private bool urgentReplan;
+    private int ticksSinceReplan;
+    private (bool LadderHasSpawned, int UnopenedChests, bool InventoryFull) lastFloorSignature;
+    private bool wasReflexBusy;
+    private Point reflexBusyStartPixel;
+    private FloorIntent? watchedIntent;
+    private Point intentProgressAnchor;
+    private int intentNoProgressTicks;
+
+    internal MiningController(IModHelper helper, IMonitor monitor)
+    {
+        this.helper = helper;
+        this.monitor = monitor;
+        tools = new ToolControls(helper.Input);
+        motion = new MotionController(helper);
+        reflexGate = new ReflexGate(tools, automaticInventory);
+        actionRunner = new AtomicActionRunner(monitor);
+        reusableExecCtx = new AtomicExecutionContext
+        {
+            Motion = motion,
+            Reflex = reflexGate,
+            Tools = tools,
+            Loot = loot,
+            AutomaticInventory = automaticInventory,
+            ActiveBlasts = activeBlasts,
+            ChestRewards = chestRewards,
+            IsPickupSafe = IsPickupSafeCurrent,
+            OnBlastStarted = HandleBlastStarted,
+            OnTransitionStarted = HandleTransitionStarted,
+            OnPickaxeHit = HandlePickaxeHit,
+            OnVolcanoRockBroken = HandleVolcanoRockBroken,
+            GetBombsUsed = GetBombsUsedCurrent,
+            IsRejectedStand = IsRejectedStand,
+            IsRejectedVolcanoAction = IsRejectedVolcanoAction
+        };
+    }
+
+    internal bool Active => active;
+    internal bool ControlsMenu => automaticInventory.HasWork || automaticInventory.Reason != InventoryPauseReason.None
+        || tools.OwnsEatingQuestion || pendingTransition is FloorTransition.Mine { OwnsQuestion: true };
+    internal bool? MiningActivity
+    {
+        get
+        {
+            if (!active)
+                return null;
+            if (single || pendingTransition is not null)
+                return false;
+            if (activeBlasts.Count > 0 || blastLootGrace > 0)
+                return true;
+            return currentPlan?.IsMiningActivity ?? false;
+        }
+    }
+
+    internal void Start(GameLocation mine, Farmer farmer, bool singleDescent)
+    {
+        actionRunner.ReleaseSettlingSwing();
+        if (actionRunner.HasSettlingSwing)
+        {
+            Notify(helper.Translation.Get("status.pickaxe-in-progress"));
+            return;
+        }
+
+        if (HasAbandonedExplosions(mine))
+        {
+            Notify(helper.Translation.Get("status.explosive-in-progress"));
+            return;
+        }
+
+        reflexGate.Reset();
+        lastShaftTime = lastLadderTime = null;
+        single = singleDescent;
+        active = true;
+        harvestRate.Reset();
+        harvestFloorEntry = null;
+        observedHarvestFloors = 0;
+        BeginFloor(mine, farmer);
+
+        if (single && MineExpedition.IsSkullCavern(mine) && !Stairs.Has(farmer))
+            Stop(farmer, helper.Translation.Get("status.no-staircase"));
+    }
+
+    internal void Stop(Farmer farmer, string? message = null)
+    {
+        // Finish owned draws while their selection still identifies the local tool.
+        actionRunner.ResetHard();
+        tools.Reset();
+        reflexGate.Reset();
+
+        if (currentLocation is not null && activeBlasts.Count > 0)
+        {
+            (abandonedExplosions ??= new()).GetOrCreateValue(currentLocation).AddRange(activeBlasts);
+        }
+
+        ClearRun();
+        if (message is not null)
+            Notify(message);
+    }
+
+    internal void ResumeManually(Farmer farmer, [CallerMemberName] string source = "", [CallerLineNumber] int line = 0)
+    {
+        monitor.Log($"Control returned at {source}:{line}. Menu={Game1.activeClickableMenu?.GetType().Name}, cursor={farmer.CursorSlotItem?.QualifiedItemId}, inventory={automaticInventory.Reason}.", LogLevel.Trace);
+        Stop(farmer, helper.Translation.Get("status.manual-control"));
+    }
+
+    internal void Reset()
+    {
+        motion.Stop();
+        motion.InvalidateCache();
+        actionRunner.ResetHard();
+        tools.Reset();
+        reflexGate.Reset();
+        abandonedExplosions = null;
+        ClearRun();
+    }
+
+    internal void Update(Farmer farmer, ModConfig config, bool manualInput)
+    {
+        UpdateAbandonedExplosions();
+        actionRunner.ReleaseSettlingSwing();
+
+        reflexGate.ObserveMeleeSwing(farmer, config.Enabled && config.CancelMeleeRecovery && (active || (!manualInput && config.DailySelfDefense)));
+        if (!active && (manualInput || !config.Enabled || !config.DailyPolicy.Enabled
+            || tools.PendingMeal is { } purpose && !config.DailyPolicy.Allows(purpose)))
+        {
+            // Give the question to the player. A later decline isn't a failed recovery.
+            if (tools.PendingMeal.HasValue)
+                reflexGate.CancelPendingRecovery();
+            tools.Reset();
+        }
+        else if (config.Enabled)
+        {
+            EatingStatus meal = tools.AdvanceEating(farmer);
+            if (meal == EatingStatus.Handoff)
+            {
+                if (active)
+                    ResumeManually(farmer);
+                else
+                    reflexGate.CancelPendingRecovery();
+            }
+            if (meal != EatingStatus.Idle)
+                return;
+        }
+
+        if (!active)
+        {
+            tools.ReleaseFinished(farmer);
+            if (config.Enabled && config.DailyPolicy.Enabled)
+                reflexGate.EvaluateDaily(farmer, config, manualInput);
+            return;
+        }
+
+        pauseOnAutomaticStop = config.PauseOnAutomaticStop;
+        if (!config.Enabled)
+        {
+            Stop(farmer);
+            return;
+        }
+
+        GameLocation mine = farmer.currentLocation;
+        GameLocation floorLocation = currentLocation!;
+        // The native hold-up animation captures the original item. Toolbar selection
+        // or another pickup can replace mostRecentlyGrabbedItem before the dialogue.
+        if (Game1.activeClickableMenu is not StardewValley.Menus.DialogueBox)
+        {
+            if (Game1.activeClickableMenu is null && farmer.freezePause > 0 && farmer.FarmerSprite.PauseForSingleAnimation)
+                heldUpItem ??= farmer.mostRecentlyGrabbedItem;
+            else
+                heldUpItem = null;
+        }
+        if (!MineExpedition.IsSupported(mine))
+        {
+            Stop(farmer, helper.Translation.Get(DepartureStatus(floorLocation)));
+            return;
+        }
+
+        if (MineExpedition.IsVolcano(mine))
+            tools.ReleaseFinished(farmer);
+
+        MiningItemPolicy policy = config.ItemPolicy(mine);
+        if (harvestFloorEntry is { } harvest && (harvest.Goal != config.Goal
+            || !ReferenceEquals(harvest.Prices, config.ItemValues) || !ReferenceEquals(harvest.Policy, policy)))
+        {
+            harvestRate.Reset();
+            harvestFloorEntry = null;
+            observedHarvestFloors = 0;
+        }
+
+        bool fastStaircases = !single && config.FastStaircases && MineExpedition.IsSkullCavern(mine);
+        if (!fastStaircases && automaticInventory.Reason == InventoryPauseReason.StaircaseFade)
+        {
+            automaticInventory.Close();
+            return;
+        }
+
+        FloorTransition? activeTransition = pendingTransition ?? actionRunner.ArmedVolcanoWarp;
+        if (activeTransition is FloorTransition.Mine mineTransition)
+        {
+            mineTransition.ObserveRequest(floorLocation);
+            mineTransition.ObserveClock();
+        }
+
+        bool awaitingDescent = activeTransition is not null;
+
+        // Floor transition detection (preserves multiplayer origin-map-replacement guard).
+        if (mine != floorLocation && (!awaitingDescent
+            || MineExpedition.IsVolcano(mine) != MineExpedition.IsVolcano(floorLocation)
+            || MineExpedition.Level(mine) != MineExpedition.Level(floorLocation)))
+        {
+            if (activeTransition?.Matches(floorLocation, mine) != true)
+            {
+                monitor.Log($"Mine changed from level {MineExpedition.Level(floorLocation)} to {MineExpedition.Level(mine)}. Expected: {activeTransition}.", LogLevel.Trace);
+                Stop(farmer, helper.Translation.Get("status.unexpected-floor-change"));
+                return;
+            }
+
+            if (HasAbandonedExplosions(mine))
+            {
+                Handoff(farmer, helper.Translation.Get("status.explosive-in-progress"));
+                return;
+            }
+
+            monitor.Log($"Reached mine level {MineExpedition.Level(mine)} via an original game exit. Tick {Game1.ticks}, fading {Game1.fadeToBlack}.", LogLevel.Trace);
+            if (single && !MineExpedition.ReachedTarget(mine, config))
+            {
+                Stop(farmer);
+                return;
+            }
+
+            bool viaShaft = activeTransition is FloorTransition.Mine { IsShaft: true };
+            if (activeTransition is FloorTransition.Mine completed)
+            {
+                if (viaShaft)
+                {
+                    shaftOrigin = floorLocation as MineShaft;
+                    lastShaftTime = completed.Elapsed;
+                }
+                else
+                    lastLadderTime = completed.Elapsed;
+            }
+
+            if (!single)
+                ObserveHarvestFloor(mine, farmer, config, completedFloor: true);
+
+            BeginFloor(mine, farmer);
+            if (fastStaircases && !viaShaft)
+                automaticInventory.BufferStaircaseFade(farmer, config.AllowMultiplayerInventoryPause);
+        }
+        else if (!single && harvestFloorEntry is null)
+        {
+            ObserveHarvestFloor(mine, farmer, config, completedFloor: false);
+        }
+
+        if (automaticInventory.Reason == InventoryPauseReason.StaircaseFade
+            && Context.IsMultiplayer
+            && (!config.AllowMultiplayerInventoryPause
+                || farmer.health <= config.HealBelowHealth
+                || HasImminentMultiplayerThreat(mine, farmer)))
+        {
+            automaticInventory.Close();
+            return;
+        }
+
+        if (automaticInventory.HoldStaircaseFade(farmer, config.AllowMultiplayerInventoryPause))
+            return;
+
+        if (shaftOrigin is not null && Stairs.TryDismissShaftLanding(MineExpedition.Level(mine) - shaftOrigin.mineLevel))
+            shaftOrigin = null;
+
+        // Pickup pause menu lifecycle (with multiplayer health/threat safety guard via IsPickupSafe).
+        if (automaticInventory.IsPickupPause)
+        {
+            if (!automaticInventory.OwnsMenu)
+            {
+                ResumeManually(farmer);
+                return;
+            }
+
+            if (!config.PauseWhilePullingLoot || (Context.IsMultiplayer && !config.AllowMultiplayerInventoryPause)
+                || !IsPickupSafe(mine, farmer, config) || Stairs.IsInputLocked(farmer)
+                || Game1.currentMinigame is not null || Game1.messagePause || Game1.pauseTime > 0f
+                || farmer.health <= 0 || farmer.UsingTool || farmer.isEating || farmer.FarmerSprite.PauseForSingleAnimation)
+            {
+                automaticInventory.Close();
+                urgentReplan = true;
+                needsReplan = true;
+            }
+            else if (!loot.ContinuePullPause(mine, farmer))
+            {
+                automaticInventory.Close();
+                urgentReplan = true;
+                needsReplan = true;
+            }
+            return;
+        }
+
+        if (Game1.newDay || Game1.timeOfDay >= 2600 || farmer.passedOut)
+        {
+            Stop(farmer);
+            return;
+        }
+
+        // Advance active floor warp transition.
+        if (pendingTransition is not null)
+        {
+            if (!pendingTransition.Advance(mine, out string? timeoutReason))
+                Handoff(farmer, helper.Translation.Get(timeoutReason!));
+            return;
+        }
+
+        // Update active explosions & loot grace window.
+        if (blastLootGrace > 0 && Game1.shouldTimePass())
+        {
+            blastLootGrace--;
+            if (blastLootGrace == 0)
+                needsReplan = true;
+        }
+
+        if (!UpdateExplosions(farmer))
+            return;
+
+        // Pre-check death and night protection ahead of locked substates (protects multiplayer chest/volcano locks).
+        if (farmer.health <= 0)
+        {
+            Handoff(farmer, helper.Translation.Get("status.no-health"));
+            return;
+        }
+
+        if (!single && NightProtection.IsDue(Game1.timeOfDay, config.NightProtectionTime))
+        {
+            StopForNight(farmer);
+            return;
+        }
+
+        automaticInventory.RequestsBlocked = Context.IsMultiplayer
+            && (farmer.health <= config.HealBelowHealth || HasNearbyThreat(mine, farmer, 224));
+        if (automaticInventory.HasWork)
+        {
+            motion.Stop();
+            bool hadMenu = automaticInventory.Reason == InventoryPauseReason.Batch;
+            if (automaticInventory.RequestsBlocked)
+                automaticInventory.Relinquish();
+            else if (automaticInventory.Tick(farmer))
+            {
+                needsReplan = urgentReplan = true;
+                return;
+            }
+            if (hadMenu || Game1.activeClickableMenu is not null)
+            {
+                ResumeManually(farmer);
+                return;
+            }
+        }
+
+        // Compute unified untankable blast threat summary once per frame for ReflexGate, TryEvade, and DWA.
+        BlastThreatSummary blastThreat = BlastThreatSummary.Compute(activeBlasts, farmer, config);
+
+        // Refresh reusable execution context once for this tick (zero per-frame allocations).
+        AtomicExecutionContext execCtx = RefreshExecutionContext(mine, farmer, config, policy, blastThreat);
+
+        // Progress the one interaction that owns input before the busy-player gate.
+        if (actionRunner.TickLockedSubstate(execCtx, out AtomicActionResult lockedResult))
+        {
+            HandleActionResult(farmer, mine, lockedResult);
+            return;
+        }
+
+        // First finds (e.g. the first geode) also raise native receipts outside chests.
+        if (Game1.activeClickableMenu is StardewValley.Menus.DialogueBox dialogue && !Game1.eventUp)
+        {
+            motion.Stop();
+            if (farmer.isEating || dialogue.transitioning || dialogue.questionFinishPauseTimer > 0)
+                return;
+            if (!dialogue.isQuestion && dialogue.characterDialogue is null
+                && Treasure.AdvancePickupMessage(heldUpItem, farmer.mostRecentlyGrabbedItem))
+                return;
+            monitor.Log($"Unrecognized dialogue during automation. Question={mine.lastQuestionKey}, last item={farmer.mostRecentlyGrabbedItem?.QualifiedItemId}.", LogLevel.Trace);
+            ResumeManually(farmer);
+            return;
+        }
+
+        // Hard Reflex Gate (Layer 3): night cutoff, healing/nausea, melee defense, projectile observation, buffs.
+        Point? nextWaypoint = motion.CurrentWaypoints.Count > 0 && motion.WaypointIndex < motion.CurrentWaypoints.Count
+            ? motion.CurrentWaypoints[motion.WaypointIndex]
+            : null;
+        if (nextWaypoint is null || nextWaypoint == farmer.TilePoint)
+            nextWaypoint = actionRunner.CurrentInteractionTargetTile(farmer) ?? nextWaypoint;
+        RouteMap? reflexRoutes = currentBindings?.Routes;
+        ReflexResult reflex = reflexGate.Evaluate(
+            mine,
+            farmer,
+            config,
+            reflexRoutes,
+            nextWaypoint,
+            allowBuffs: !single && activeBlasts.Count == 0,
+            hasActiveBlasts: activeBlasts.Count > 0,
+            isSingleDescent: single,
+            focusTarget: actionRunner.FocusMonster,
+            inBlastDanger: blastThreat.FarmerInUntankableBlast);
+
+        switch (reflex.Outcome)
+        {
+            case ReflexOutcome.NightCutoff:
+                StopForNight(farmer);
+                return;
+            case ReflexOutcome.Halt:
+                Handoff(farmer, helper.Translation.Get(reflex.ReasonKey ?? "status.intervention-needed"));
+                return;
+            case ReflexOutcome.RouteBlocked:
+                motion.InvalidateCache();
+                urgentReplan = true;
+                needsReplan = true;
+                break;
+            case ReflexOutcome.Busy:
+                if (!wasReflexBusy)
+                {
+                    wasReflexBusy = true;
+                    reflexBusyStartPixel = farmer.StandingPixel;
+                }
+                TickNonCombatIntentWatchdog(farmer);
+                motion.PauseForReflex();
+                return;
+        }
+
+        if (wasReflexBusy)
+        {
+            wasReflexBusy = false;
+            int dx = farmer.StandingPixel.X - reflexBusyStartPixel.X;
+            int dy = farmer.StandingPixel.Y - reflexBusyStartPixel.Y;
+            if (dx * dx + dy * dy >= ReflexDisplacementReplanPixels * ReflexDisplacementReplanPixels)
+            {
+                urgentReplan = true;
+                needsReplan = true;
+            }
+        }
+
+        if (fastStaircases && Stairs.IsInputLocked(farmer))
+        {
+            motion.Stop();
+            return;
+        }
+
+        // Single-descent fast path (bypasses continuous MPC/ALNS).
+        if (single)
+        {
+            UpdateSingleDescent(mine, farmer, config, execCtx);
+            return;
+        }
+
+        // Target floor reached check (ordinary mines / volcano).
+        if (activeBlasts.Count == 0 && MineExpedition.ReachedTarget(mine, config))
+        {
+            IReadOnlyList<TreasureChest> unopened = Treasure.GetUnopened(mine);
+            bool needOpenChest = unopened.Count > 0 && config.AutoCollectTreasure;
+            bool needCollectReward = HasActiveChestRewards(mine);
+            if (!needOpenChest && !needCollectReward)
+            {
+                string status = TargetStatus(mine, unopened.Count > 0);
+                Handoff(farmer, helper.Translation.Get(status, new { Floor = MineExpedition.Level(mine) }));
+                return;
+            }
+        }
+
+        TickNonCombatIntentWatchdog(farmer);
+
+        // Event-driven MPC replanning check (suppressed while awaiting placed ladder or armed volcano warp).
+        bool replannedThisTick = false;
+        ticksSinceReplan++;
+        if (!actionRunner.IsTransitionLocked)
+        {
+            var signature = CaptureFloorSignature(mine, farmer);
+            bool signatureTriggered = (!lastFloorSignature.LadderHasSpawned && signature.LadderHasSpawned)
+                || signature.UnopenedChests != lastFloorSignature.UnopenedChests
+                || signature.InventoryFull != lastFloorSignature.InventoryFull;
+            bool immediateTrigger = currentPlan is null || urgentReplan || signatureTriggered;
+            int heartbeatTicks = currentPlan is not null
+                ? HeartbeatTicksFor(currentPlan.PrimaryIntent)
+                : ActiveIntentHeartbeatTicks;
+            bool throttledTrigger = ticksSinceReplan >= MinReplanIntervalTicks
+                && (needsReplan || (!actionRunner.WaitingForLurkApproach && ticksSinceReplan >= heartbeatTicks));
+
+            if (immediateTrigger || throttledTrigger)
+            {
+                lastFloorSignature = signature;
+                if (!ReplanContinuous(mine, farmer, config, policy))
+                    return;
+                replannedThisTick = true;
+            }
+        }
+
+        // Hold leaving the floor during brief post-blast debris spawn grace window.
+        if (ShouldHoldForBlastLootGrace())
+        {
+            HoldForBlastLootGrace(mine, farmer, config, execCtx);
+            return;
+        }
+
+        // Execute current primary intent via AtomicActionRunner.
+        AtomicActionResult actionResult = actionRunner.Tick(execCtx);
+        HandleActionResult(farmer, mine, actionResult);
+
+        // Allow at most one same-tick replan + first tick of the next intent when an action completes/fails
+        // while the player remains free to act, eliminating the fixed 1-tick idle gap between intents.
+        if (active
+            && !replannedThisTick
+            && pendingTransition is null
+            && !actionRunner.IsTransitionLocked
+            && actionResult.Status is IntentStatus.Succeeded or IntentStatus.Failed
+            && CanContinueSameTick(farmer))
+        {
+            lastFloorSignature = CaptureFloorSignature(mine, farmer);
+            if (!ReplanContinuous(mine, farmer, config, policy))
+                return;
+
+            if (ShouldHoldForBlastLootGrace())
+            {
+                HoldForBlastLootGrace(mine, farmer, config, execCtx);
+                return;
+            }
+
+            execCtx.BlastThreat = BlastThreatSummary.Compute(activeBlasts, farmer, config);
+            AtomicActionResult followUp = actionRunner.Tick(execCtx);
+            HandleActionResult(farmer, mine, followUp);
+        }
+    }
+
+    private bool ReplanContinuous(GameLocation mine, Farmer farmer, ModConfig config, MiningItemPolicy policy)
+    {
+        DungeonKind dungeon = SnapshotBuilder.ResolveDungeonKind(mine);
+        int depth = SnapshotBuilder.ResolveDungeonDepth(mine, dungeon);
+        int targetFloor = dungeon switch
+        {
+            DungeonKind.SkullCavern => config.SkullCavernTargetFloor,
+            DungeonKind.Volcano => config.VolcanoTargetFloor,
+            _ => config.MinesTargetFloor
+        };
+
+        Mining.InventoryStock invStock = Mining.ScanInventoryStock(mine, farmer, stockScratch, canLoad: !automaticInventory.RequestsBlocked);
+        cachedHasBugKiller = invStock.HasBugKiller;
+        reusableExecCtx.HasBugKiller = cachedHasBugKiller;
+        int totalBombs = invStock.TotalBombs;
+        int totalAmmo = invStock.TotalAmmo;
+        int staircases = invStock.Staircases;
+
+        var baseStrategicState = new StrategicState(
+            dungeon,
+            config.Goal,
+            config.Aggressiveness,
+            Game1.timeOfDay,
+            config.NightProtectionTime ?? 2600,
+            depth,
+            targetFloor,
+            staircases,
+            totalBombs,
+            totalAmmo,
+            config.StaircaseCost,
+            ObservedRatePerSecond: 0.0,
+            IsMultiplayer: Context.IsMultiplayer);
+
+        ShadowPrices prices;
+        if (observedHarvestFloors > 0)
+        {
+            double priorRate = strategicMdp.Evaluate(baseStrategicState with { Aggressiveness = 0 }).ValuePerSecond;
+            double observedRate = harvestRate.ScorePerSecond(priorRate);
+            prices = strategicMdp.Evaluate(baseStrategicState with { ObservedRatePerSecond = observedRate });
+        }
+        else
+        {
+            prices = strategicMdp.Evaluate(baseStrategicState);
+        }
+
+        reusableExecCtx.ValuePerSecond = prices.ValuePerSecond;
+        bool descendFirst = MineExpedition.IsSkullCavern(mine)
+            && depth < config.DescendFirstDepth;
+        bool skipTreasureFloor = config.SkipTreasureFloors
+            && MineExpedition.IsSkullCavern(mine)
+            && (Treasure.IsRewardFloor(mine) || Treasure.GetUnopened(mine).Count > 0);
+        bool reachedTarget = MineExpedition.ReachedTarget(mine, config);
+        MiningValue valuation = GetMiningValue(farmer, config, policy);
+
+        var input = new SnapshotInput(
+            Mine: mine,
+            Farmer: farmer,
+            Config: config,
+            Motion: motion,
+            Reflex: reflexGate,
+            Loot: loot,
+            Valuation: valuation,
+            Policy: policy,
+            ActiveBlasts: activeBlasts,
+            ChestRewards: chestRewards,
+            BombsUsed: bombsUsed,
+            ProfitPickaxeSwings: profitPickaxeSwings,
+            ExitSearches: exitSearches,
+            TreasureSearches: treasureSearches,
+            DescendFirst: descendFirst,
+            SkipTreasureFloor: skipTreasureFloor,
+            ReachedTarget: reachedTarget,
+            AllowBlasts: failedBlastPlans < BlastPlanFailureLimit,
+            IsRejectedStand: IsRejectedStand,
+            IsRejectedPlacement: rejectedPlacements.Contains,
+            IsRejectedVolcanoAction: IsRejectedVolcanoAction,
+            IsSkippedForage: skippedForage.Contains,
+            IsRejectedPickaxe: rejectedPickaxes.Contains,
+            AttemptedMonsters: attemptedMonsters,
+            GetShaftForecast: shaft => GetShaftForecast(shaft, config.PredictShaftDepth),
+            ValuePerSecond: prices.ValuePerSecond,
+            PreScannedStock: invStock,
+            PreScannedStockMap: stockScratch,
+            ChestReceiptTime: actionRunner.ChestReceiptTime,
+            ShaftDelay: VanillaActionTiming.ShaftDelay(lastShaftTime, lastLadderTime, Context.IsMultiplayer),
+            AllowRecovery: policy.HasDiscards && mine.debris.Count > 0
+                && TrashRecovery.Enabled(Context.IsMultiplayer, config.AllowMultiplayerTrashRecovery)
+                && IsPickupSafe(mine, farmer, config));
+
+        bool profilePhases = string.Equals(Environment.GetEnvironmentVariable("AUTOSTAIRCASE_PROFILE_PHASES"), "1", StringComparison.Ordinal);
+        long t0 = profilePhases ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        BuiltSnapshot built = snapshotBuilder.Build(input);
+        long t1 = profilePhases ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        if (built.HasUnreachableTreasure)
+        {
+            Handoff(farmer, helper.Translation.Get("status.treasure-unreachable"));
+            return false;
+        }
+
+        TimelinePlan plan = timelinePlanner.Plan(
+            built.Snapshot,
+            prices.ForStaircaseUse(baseStrategicState, descendFirst, built.Snapshot),
+            previousPlannedNodeIds,
+            TimelinePlanner.DefaultBudgetMilliseconds);
+        if (profilePhases)
+        {
+            long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            double snapMs = (t1 - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            double planMs = (t2 - t1) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            if (snapMs + planMs >= 15.0)
+                monitor.Log($"Replan spike on {mine.NameOrUniqueName}: snapshot={snapMs:F2}ms, planner={planMs:F2}ms, blasts={built.Snapshot.Blasts.Count}, pickaxes={built.Snapshot.Pickaxes.Count}, loot={built.Snapshot.Loot.Count}", LogLevel.Info);
+        }
+
+        currentPlan = plan;
+        currentBindings = built.Bindings;
+        previousPlannedNodeIds = plan.PlannedNodeIds;
+        needsReplan = false;
+        urgentReplan = false;
+        ticksSinceReplan = 0;
+
+        if (plan.PrimaryIntent is HandoffIntent handoff)
+            monitor.Log($"Planner handoff on {mine.NameOrUniqueName}: reason={handoff.ReasonKey}, exits={built.Snapshot.Exits.Count}, volcanoActions={built.Snapshot.VolcanoActions.Count}, player={farmer.TilePoint}, failedStands={rejectedStands.Count}, failedVolcano={rejectedVolcanoActions.Count}", LogLevel.Trace);
+        actionRunner.SetIntent(plan.PrimaryIntent, built.Bindings);
+        return true;
+    }
+
+    private void HandleActionResult(Farmer farmer, GameLocation mine, AtomicActionResult result)
+    {
+        switch (result.Status)
+        {
+            case IntentStatus.Running:
+                return;
+
+            case IntentStatus.Succeeded:
+                consecutiveFailures = 0;
+                actionRunner.ReleaseAll();
+                urgentReplan = true;
+                needsReplan = true;
+                return;
+
+            case IntentStatus.Failed:
+                monitor.Log($"Intent failed on {mine.NameOrUniqueName}: intent={actionRunner.CurrentIntent?.GetType().Name}, player={farmer.TilePoint}, failedTile={result.FailedTile}, failedVolcano={result.FailedVolcanoAction}, failedPickaxe={result.FailedPickaxe}", LogLevel.Trace);
+                if (actionRunner.CurrentIntent is PlaceBombIntent or ShootExplosiveIntent)
+                {
+                    if (++failedBlastPlans == BlastPlanFailureLimit)
+                    {
+                        monitor.Log($"Skipping further explosives on level {MineExpedition.Level(mine)} after {failedBlastPlans} failed attempts.", LogLevel.Info);
+                        Game1.chatBox.addInfoMessage(helper.Translation.Get("status.blast-plan-skipped"));
+                    }
+                }
+
+                if (result.FailedTile is Point tile)
+                    RejectStand(tile);
+                if (result.FailedPlacement is Point placement)
+                    rejectedPlacements.Add(placement);
+                if (result.FailedPickaxe is { } pickFail)
+                    rejectedPickaxes.Add(pickFail);
+                if (result.FailedVolcanoAction is { } volFail)
+                    RejectVolcanoAction(volFail);
+                if (result.SkippedForage is Point forage)
+                    skippedForage.Add(forage);
+                if (result.FailedMonster is { } monster)
+                    attemptedMonsters.Add(monster);
+
+                motion.InvalidateCache();
+                actionRunner.ReleaseAll();
+                urgentReplan = true;
+                needsReplan = true;
+
+                if (++consecutiveFailures >= ConsecutiveFailureLimit)
+                    Handoff(farmer, helper.Translation.Get("status.intervention-needed"));
+                return;
+
+            case IntentStatus.Handoff:
+                bool isChestScenario = currentBindings?.Chests.Count > 0;
+                string key = ResolveStatusKey(mine, result.ReasonKey, isChestScenario);
+                object? tokens = result.ReasonTokens;
+                if (tokens is null && key == "status.pickup-inventory-full")
+                    tokens = new { Item = ResolveBlockedLootName(farmer) };
+                string message = tokens is not null
+                    ? helper.Translation.Get(key, tokens)
+                    : helper.Translation.Get(key);
+                Handoff(farmer, message);
+                return;
+        }
+    }
+
+    private AtomicExecutionContext RefreshExecutionContext(
+        GameLocation mine,
+        Farmer farmer,
+        ModConfig config,
+        MiningItemPolicy policy,
+        BlastThreatSummary blastThreat)
+    {
+        reusableExecCtx.Mine = mine;
+        reusableExecCtx.Farmer = farmer;
+        reusableExecCtx.Config = config;
+        reusableExecCtx.Valuation = GetMiningValue(farmer, config, policy);
+        reusableExecCtx.Policy = policy;
+        reusableExecCtx.BlastThreat = blastThreat;
+        reusableExecCtx.SingleDescent = single;
+        reusableExecCtx.HasBugKiller = cachedHasBugKiller;
+        return reusableExecCtx;
+    }
+
+    private bool IsPickupSafeCurrent() =>
+        IsPickupSafe(reusableExecCtx.Mine, reusableExecCtx.Farmer, reusableExecCtx.Config);
+
+    private void HandleBlastStarted(Mining.Pending explosion, BlastBinding binding)
+    {
+        failedBlastPlans = 0;
+        bombsUsed++;
+        if (binding.IsFindExit)
+            exitSearches++;
+        // Reserve only after a successful placement. Replans during the fuse see the same monster.
+        if (binding.Candidate.DownedMummy is { } mummy)
+            attemptedMonsters.Add(mummy);
+        activeBlasts.Add(explosion);
+    }
+
+    private void HandleTransitionStarted(FloorTransition transition)
+    {
+        pendingTransition = transition;
+        motion.Stop();
+    }
+
+    private void HandlePickaxeHit(PickaxePurpose purpose)
+    {
+        switch (purpose)
+        {
+            case PickaxePurpose.TreasureShaft: treasureSearches++; break;
+            case PickaxePurpose.Exit: exitSearches++; break;
+            case PickaxePurpose.Profit or PickaxePurpose.VolcanoShard or PickaxePurpose.ObstacleClear:
+                profitPickaxeSwings++; break;
+        }
+    }
+
+    private void HandleVolcanoRockBroken() => exitSearches++;
+    private int GetBombsUsedCurrent() => bombsUsed;
+
+    private void BeginFloor(GameLocation mine, Farmer farmer)
+    {
+        heldUpItem = null;
+        currentLocation = mine;
+        pendingTransition = null;
+        activeBlasts.Clear();
+        chestRewards.Clear();
+        rejectedStands.Clear();
+        rejectedVolcanoActions.Clear();
+        rejectedPlacements.Clear();
+        skippedForage.Clear();
+        rejectedPickaxes.Clear();
+        attemptedMonsters.Clear();
+        volcanoChestTiles.Clear();
+        volcanoChestsCached = false;
+        cachedHasBugKiller = AtomicActionRunner.HasBugKiller(farmer);
+        bombsUsed = 0;
+        profitPickaxeSwings = 0;
+        exitSearches = 0;
+        treasureSearches = 0;
+        blastLootGrace = 0;
+        failedBlastPlans = 0;
+        consecutiveFailures = 0;
+        cachedShaftForecast = null;
+        currentPlan = null;
+        currentBindings = null;
+        previousPlannedNodeIds = null;
+        needsReplan = true;
+        urgentReplan = true;
+        ticksSinceReplan = 0;
+        lastFloorSignature = default;
+        wasReflexBusy = false;
+        reflexBusyStartPixel = default;
+        watchedIntent = null;
+        intentProgressAnchor = default;
+        intentNoProgressTicks = 0;
+
+        actionRunner.ReleaseAll();
+        loot.Reset();
+        motion.Stop();
+        motion.InvalidateCache();
+    }
+
+    private void ClearRun()
+    {
+        heldUpItem = null;
+        active = false;
+        single = false;
+        automaticInventory.Relinquish();
+        loot.Reset();
+        motion.Stop();
+        motion.InvalidateCache();
+        actionRunner.ReleaseAll();
+        snapshotBuilder.Reset();
+        currentLocation = null;
+        pendingTransition = null;
+        shaftOrigin = null;
+        harvestFloorEntry = null;
+        activeBlasts.Clear();
+        chestRewards.Clear();
+        rejectedStands.Clear();
+        rejectedVolcanoActions.Clear();
+        rejectedPlacements.Clear();
+        skippedForage.Clear();
+        rejectedPickaxes.Clear();
+        attemptedMonsters.Clear();
+        volcanoChestTiles.Clear();
+        volcanoChestsCached = false;
+        cachedHasBugKiller = false;
+        cachedShaftForecast = null;
+        currentPlan = null;
+        currentBindings = null;
+        previousPlannedNodeIds = null;
+        needsReplan = false;
+        urgentReplan = false;
+        ticksSinceReplan = 0;
+        lastFloorSignature = default;
+        wasReflexBusy = false;
+        reflexBusyStartPixel = default;
+        watchedIntent = null;
+        intentProgressAnchor = default;
+        intentNoProgressTicks = 0;
+    }
+
+    private bool ShouldHoldForBlastLootGrace() =>
+        blastLootGrace > 0
+        && !actionRunner.IsTransitionLocked
+        && currentPlan is not null
+        && IsDepartureIntent(currentPlan.PrimaryIntent);
+
+    private void HoldForBlastLootGrace(GameLocation mine, Farmer farmer, ModConfig config, AtomicExecutionContext execCtx)
+    {
+        DwaContext dwa = actionRunner.BuildDwaContext(execCtx, includeLootHints: true);
+        if (LocalDwa.IsPositionThreatened(farmer, in dwa))
+            motion.Evade(mine, farmer, in dwa, config.DiagonalMovement);
+        else
+            motion.Stop();
+    }
+
+    private bool CanContinueSameTick(Farmer farmer) =>
+        Context.IsPlayerFree
+        && !Game1.isWarping
+        && !Game1.fadeToBlack
+        && !farmer.UsingTool
+        && !farmer.isEating
+        && farmer.CanMove
+        && !farmer.FarmerSprite.PauseForSingleAnimation
+        && !automaticInventory.IsPickupPause
+        && Game1.activeClickableMenu is null
+        && farmer.health > 0;
+
+    private void TickNonCombatIntentWatchdog(Farmer farmer)
+    {
+        FloorIntent? intent = actionRunner.CurrentIntent;
+        if (intent is null
+            || actionRunner.IsTransitionLocked
+            || intent is FightTargetIntent or WaitForActiveBlastsIntent or PrepositionForBlastIntent
+                or SweepLootIntent or HandoffIntent)
+        {
+            watchedIntent = null;
+            intentNoProgressTicks = 0;
+            return;
+        }
+
+        Point standing = farmer.StandingPixel;
+        if (!AtomicActionRunner.IsSameOngoingIntent(watchedIntent, intent))
+        {
+            watchedIntent = intent;
+            intentProgressAnchor = standing;
+            intentNoProgressTicks = 0;
+            return;
+        }
+
+        int dx = standing.X - intentProgressAnchor.X;
+        int dy = standing.Y - intentProgressAnchor.Y;
+        if (dx * dx + dy * dy >= IntentProgressPixels * IntentProgressPixels)
+        {
+            intentProgressAnchor = standing;
+            intentNoProgressTicks = 0;
+            return;
+        }
+
+        if (++intentNoProgressTicks >= NonCombatIntentWatchdogTicks)
+        {
+            intentProgressAnchor = standing;
+            intentNoProgressTicks = 0;
+            urgentReplan = true;
+            needsReplan = true;
+        }
+    }
+
+    private void Handoff(Farmer farmer, string message)
+    {
+        bool wasSingle = single;
+        Stop(farmer, message);
+        if (!wasSingle && pauseOnAutomaticStop && Game1.activeClickableMenu is null && Context.IsPlayerFree
+            && !Game1.isWarping && !Game1.fadeToBlack && farmer.health > 0)
+            automaticInventory.OpenForPlayer();
+    }
+
+    private void StopForNight(Farmer farmer)
+    {
+        actionRunner.PrepareForNight();
+        bool inventoryOpen = AutomaticInventory.IsOpen;
+        if (!inventoryOpen && (!Context.IsPlayerFree || Game1.isWarping || Game1.fadeToBlack
+            || farmer.UsingTool || farmer.isEating || farmer.health <= 0))
+        {
+            motion.Stop();
+            return;
+        }
+
+        automaticInventory.Relinquish();
+        Stop(farmer, helper.Translation.Get("status.night-protection"));
+        if (!inventoryOpen)
+            automaticInventory.OpenForPlayer();
+    }
+
+    private bool UpdateExplosions(Farmer farmer)
+    {
+        for (int i = activeBlasts.Count - 1; i >= 0; i--)
+        {
+            Mining.ActionState state = activeBlasts[i].Update();
+            if (state == Mining.ActionState.Working)
+                continue;
+
+            activeBlasts.RemoveAt(i);
+            if (state == Mining.ActionState.Failed)
+            {
+                Handoff(farmer, helper.Translation.Get("status.blast-unconfirmed"));
+                return false;
+            }
+
+            blastLootGrace = Context.IsMultiplayer ? MultiplayerBlastLootGrace : LocalBlastLootGrace;
+            urgentReplan = true;
+            needsReplan = true;
+        }
+
+        return true;
+    }
+
+    private void UpdateAbandonedExplosions()
+    {
+        if (abandonedExplosions is null || Game1.player?.currentLocation is not { } loc
+            || !abandonedExplosions.TryGetValue(loc, out List<Mining.Pending>? list))
+            return;
+
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].Update() != Mining.ActionState.Working)
+                list.RemoveAt(i);
+        }
+
+        if (list.Count == 0)
+            abandonedExplosions.Remove(loc);
+    }
+
+    private bool HasAbandonedExplosions(GameLocation mine) =>
+        abandonedExplosions is not null
+        && abandonedExplosions.TryGetValue(mine, out List<Mining.Pending>? list)
+        && list.Count > 0;
+
+    private bool IsPickupSafe(GameLocation mine, Farmer farmer, ModConfig config)
+    {
+        if (Context.IsMultiplayer && farmer.health <= config.HealBelowHealth)
+            return false;
+
+        int threatMargin = Context.IsMultiplayer ? 224 : 128;
+        return !HasNearbyThreat(mine, farmer, threatMargin);
+    }
+
+    private bool HasImminentMultiplayerThreat(GameLocation mine, Farmer farmer) =>
+        HasNearbyThreat(mine, farmer, marginPixels: 224);
+
+    private bool HasNearbyThreat(GameLocation mine, Farmer farmer, int marginPixels)
+    {
+        if (activeBlasts.Count > 0 || HasAbandonedExplosions(mine))
+            return true;
+
+        var sprites = mine.temporarySprites;
+        for (int i = 0; i < sprites.Count; i++)
+        {
+            if (sprites[i].bombRadius > 0)
+                return true;
+        }
+
+        Rectangle nearby = farmer.GetBoundingBox();
+        nearby.Inflate(marginPixels, marginPixels);
+        var characters = mine.characters;
+        for (int i = 0; i < characters.Count; i++)
+        {
+            if (characters[i] is Monster { Health: > 0, IsInvisible: false, DamageToFarmer: > 0 } monster
+                && monster is not Mummy { reviveTimer.Value: > 0 } && nearby.Intersects(monster.GetBoundingBox()))
+                return true;
+        }
+
+        foreach (Projectile shot in mine.projectiles)
+        {
+            if (!shot.destroyMe
+                && (shot is BasicProjectile basic && basic.collisionBehavior == BasicProjectile.explodeOnImpact
+                    || !shot.damagesMonsters.Value && nearby.Intersects(shot.getBoundingBox())))
+                return true;
+        }
+
+        return false;
+    }
+
+    private MiningValue GetMiningValue(Farmer farmer, ModConfig config, MiningItemPolicy policy)
+    {
+        if (cachedValuation is not { } entry || !ReferenceEquals(entry.Prices, config.ItemValues)
+            || !ReferenceEquals(entry.Policy, policy))
+        {
+            cachedValuation = entry = (config.ItemValues, policy, new MiningValue(farmer, config, policy));
+        }
+        return entry.Value;
+    }
+
+    private (int Levels, int Damage) GetShaftForecast(MineShaft mine, bool predictDepth)
+    {
+        if (cachedShaftForecast is not { } forecast || forecast.PredictDepth != predictDepth)
+        {
+            var (levels, damage) = Stairs.ForecastShaft(mine, predictDepth);
+            cachedShaftForecast = forecast = (predictDepth, levels, damage);
+        }
+        return (forecast.Levels, forecast.Damage);
+    }
+
+    private bool HasActiveChestRewards(GameLocation mine)
+    {
+        if (chestRewards.Count == 0)
+            return false;
+
+        foreach (Debris d in chestRewards)
+        {
+            if (d.Chunks.Count > 0 && mine.debris.Contains(d) && !loot.IsSkipped(d))
+                return true;
+        }
+        return false;
+    }
+
+    private string ResolveBlockedLootName(Farmer farmer)
+    {
+        if (currentBindings is not null)
+        {
+            foreach (LootBinding lb in currentBindings.Loot.Values)
+            {
+                if (!lb.Required)
+                    continue;
+                for (int i = 0; i < lb.Drops.Length; i++)
+                {
+                    Debris drop = lb.Drops[i];
+                    if (drop.Chunks.Count > 0 && loot.TryGetDropInfo(drop, out DropItemInfo info)
+                        && !Loot.CanAccept(farmer, drop, in info))
+                        return info.Materialize().DisplayName;
+                }
+            }
+
+            foreach (LootBinding lb in currentBindings.Loot.Values)
+            {
+                if (lb.Required && lb.ItemIds.Length > 0
+                    && ItemRegistry.GetData(lb.ItemIds[0])?.DisplayName is { Length: > 0 } name)
+                    return name;
+            }
+        }
+
+        return "loot";
+    }
+
+    private (bool LadderHasSpawned, int UnopenedChests, bool InventoryFull) CaptureFloorSignature(
+        GameLocation mine, Farmer farmer)
+    {
+        bool ladderSpawned = mine is MineShaft shaft && shaft.ladderHasSpawned;
+        int unopenedChests = CountUnopenedChests(mine);
+        bool inventoryFull = farmer.freeSpotsInInventory() == 0;
+        return (ladderSpawned, unopenedChests, inventoryFull);
+    }
+
+    private int CountUnopenedChests(GameLocation mine)
+    {
+        int count = 0;
+        if (mine is VolcanoDungeon)
+        {
+            if (!volcanoChestsCached)
+            {
+                volcanoChestTiles.Clear();
+                foreach (var pair in mine.Objects.Pairs)
+                {
+                    if (pair.Value is Chest chest && !chest.playerChest.Value && !chest.giftbox.Value && chest.Items.HasAny())
+                        volcanoChestTiles.Add(pair.Key);
+                }
+                volcanoChestsCached = true;
+                return volcanoChestTiles.Count;
+            }
+
+            for (int i = volcanoChestTiles.Count - 1; i >= 0; i--)
+            {
+                if (mine.Objects.TryGetValue(volcanoChestTiles[i], out StardewValley.Object? obj)
+                    && obj is Chest chest && !chest.playerChest.Value && !chest.giftbox.Value && chest.Items.HasAny())
+                {
+                    count++;
+                }
+                else
+                {
+                    volcanoChestTiles.RemoveAt(i);
+                }
+            }
+            return count;
+        }
+        else
+        {
+            foreach (var pair in mine.overlayObjects)
+            {
+                if (pair.Value is Chest chest && !chest.playerChest.Value && !chest.giftbox.Value && chest.Items.HasAny())
+                    count++;
+            }
+        }
+        return count;
+    }
+
+    private static int HeartbeatTicksFor(FloorIntent intent) => intent switch
+    {
+        SweepLootIntent or WaitForActiveBlastsIntent => PassiveIntentHeartbeatTicks,
+        _ => ActiveIntentHeartbeatTicks
+    };
+
+    private void RejectStand(Point tile) => rejectedStands[tile] = Game1.ticks + StandBlacklistTicks;
+
+    private bool IsRejectedStand(Point tile) =>
+        rejectedStands.TryGetValue(tile, out int expiry) && Game1.ticks < expiry;
+
+    private void RejectVolcanoAction((VolcanoTraversal.ActionKind Kind, Point Stand, Point Tile) action) =>
+        rejectedVolcanoActions[action] = Game1.ticks + VolcanoActionBlacklistTicks;
+
+    private bool IsRejectedVolcanoAction((VolcanoTraversal.ActionKind Kind, Point Stand, Point Tile) action) =>
+        rejectedVolcanoActions.TryGetValue(action, out int expiry) && Game1.ticks < expiry;
+
+    private static bool IsDepartureIntent(FloorIntent intent) => intent switch
+    {
+        TakeExitIntent or PlaceStaircaseIntent => true,
+        VolcanoActionIntent v => v.Action.Kind == VolcanoActionKind.ExitWarp,
+        _ => false
+    };
+
+    private static string ResolveStatusKey(GameLocation mine, string? reasonKey, bool isChestScenario) => reasonKey switch
+    {
+        "status.no-exit-found" => mine is VolcanoDungeon ? "status.volcano-route-blocked" : "status.exit-no-targets",
+        "status.inventory-full" => isChestScenario ? "status.treasure-inventory-full" : "status.pickup-inventory-full",
+        null or "" => "status.intervention-needed",
+        _ => reasonKey
+    };
+
+    private static string DepartureStatus(GameLocation location) => MineExpedition.IsVolcano(location) ? "status.left-volcano"
+        : MineExpedition.IsOrdinaryMine(location) ? "status.left-mines" : "status.left-cavern";
+
+    private static string TargetStatus(GameLocation location, bool hasChest)
+    {
+        if (MineExpedition.IsVolcano(location))
+            return hasChest ? "status.volcano-target-chest" : "status.volcano-target";
+        return hasChest ? "status.mines-target-treasure" : "status.mines-target";
+    }
+
+    private void Notify(string message)
+    {
+        Game1.chatBox.addInfoMessage(message);
+        monitor.Log(message, LogLevel.Trace);
+    }
+}

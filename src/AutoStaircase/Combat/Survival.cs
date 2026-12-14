@@ -1,0 +1,801 @@
+using System;
+using System.Collections.Generic;
+using Microsoft.Xna.Framework;
+using StardewValley;
+using StardewValley.Enchantments;
+using StardewValley.Monsters;
+using StardewValley.Tools;
+using SObject = StardewValley.Object;
+
+namespace AutoStaircase;
+
+internal enum SurvivalStatus
+{
+    Ready,
+    Busy,
+    RouteBlocked,
+    Halt
+}
+
+internal sealed class Survival(ToolControls controls)
+{
+    internal const string NauseaRemedyTag = SupplyManager.NauseaRemedyTag;
+    private const int MaximumIneffectiveSwings = 6;
+    private const int ObstructionGraceTicks = 120;
+    private const int ObstructionProgressPixels = 32;
+    private const int RetryMovementPixels = 64;
+
+    private enum ThreatKind { Contact, RouteObstruction, Approach }
+
+    private readonly record struct Weapon(int Slot, MeleeWeapon Item);
+    private readonly record struct ConfiguredWeapon(
+        int Priority,
+        Weapon Weapon,
+        bool HasBugKiller,
+        bool HasCrusader);
+    private readonly record struct ThreatCandidate(
+        Monster Monster,
+        Rectangle Box,
+        ThreatKind Kind,
+        int Priority,
+        bool NeedsBugKiller,
+        bool ClosedShell,
+        bool CanReach);
+    private readonly record struct Threat(Monster Target, ThreatKind Kind, int? Facing, int? HitFrame, bool Guard, Point Center)
+    {
+        public bool WithinHitbox => HitFrame.HasValue;
+    }
+    private readonly record struct SwingPosition(Point Farmer, Point Target, bool WithinHitbox);
+
+    private struct WeaponBest
+    {
+        private Weapon? held;
+        private Weapon? strongest;
+        private Weapon? scythe;
+
+        public void Add(int slot, MeleeWeapon weapon, int currentSlot)
+        {
+            var candidate = new Weapon(slot, weapon);
+            if (weapon.isScythe())
+            {
+                if (scythe is not { } bestScythe || MeleeGeometry.DamageScore(weapon) > MeleeGeometry.DamageScore(bestScythe.Item))
+                    scythe = candidate;
+                return;
+            }
+
+            if (slot == currentSlot)
+                held = candidate;
+            if (strongest is not { } best || MeleeGeometry.DamageScore(weapon) > MeleeGeometry.DamageScore(best.Item))
+                strongest = candidate;
+        }
+
+        public readonly Weapon? Best => held ?? strongest ?? scythe;
+    }
+
+    private readonly record struct WeaponInventory(
+        Weapon? Standard,
+        Weapon? BugKiller,
+        Weapon? Crusader,
+        int MaxAddedArea,
+        bool HasAnyMelee);
+
+    private struct FightProgress(Monster target)
+    {
+        public int Health = target.Health;
+        public int Shell = MeleeGeometry.ShellHealth(target);
+        public SwingPosition LastSwing;
+        public int Misses;
+        public bool RetriedAfterHealing;
+        public bool RetriedAfterHitboxChange;
+
+        public readonly bool HasHistory => Misses > 0 || RetriedAfterHealing || RetriedAfterHitboxChange;
+        public readonly bool TookDamage(Monster monster) => monster.Health < Health || MeleeGeometry.ShellHealth(monster) < Shell;
+        public readonly bool MovedAway(Point position) => MeleeGeometry.ManhattanDistance(position, LastSwing.Farmer) >= RetryMovementPixels;
+        public readonly bool CanRetryChangedHitbox(Threat threat) => !RetriedAfterHitboxChange && threat.WithinHitbox
+            && (!LastSwing.WithinHitbox || MeleeGeometry.ManhattanDistance(threat.Center, LastSwing.Target) >= RetryMovementPixels);
+    }
+
+    private static readonly Comparison<ConfiguredWeapon> CompareConfiguredWeapon = static (left, right) =>
+    {
+        int byPriority = left.Priority.CompareTo(right.Priority);
+        return byPriority != 0 ? byPriority : left.Weapon.Slot.CompareTo(right.Weapon.Slot);
+    };
+
+    private ToolSwing? shellSwing;
+    internal SupplyManager Supplies { get; } = new(controls);
+    private readonly List<ThreatCandidate> meleeCandidates = [];
+    private readonly List<ConfiguredWeapon> configuredWeapons = [];
+    private GameLocation? combatLocation;
+    private Monster? combatTarget;
+    private FightProgress fight;
+    private readonly Dictionary<Monster, FightProgress> inactiveFights = [];
+    private bool swingPending;
+    private (Monster Target, int Health, MeleeWeapon Tool)? recovery;
+    private int obstructedTicks;
+    private Point obstructionStart;
+
+    public bool IsHandlingObstruction => obstructedTicks > 0;
+
+    internal int HealthAfterAvailableRiskHealing(Farmer player, ModConfig config) =>
+        Supplies.HealthAfterAvailableRiskHealing(player, config);
+
+    internal bool TryHealBeforeRisk(Farmer player, ModConfig config, int damage, int reserve) =>
+        Supplies.TryHealBeforeRisk(player, config, damage, reserve);
+
+    public (SurvivalStatus Status, string? ReasonKey) Tick(
+        GameLocation location,
+        Farmer player,
+        Point? nextRouteTile,
+        ModConfig config,
+        bool maintainBuffs,
+        bool allowWeaponSpecials,
+        Monster? focus)
+    {
+        ReleaseFinishedShellSwing();
+        controls.ReleaseFinished(player);
+        if (player.health <= 0)
+            return (SurvivalStatus.Halt, "status.no-health");
+
+        if (!player.CanMove || player.UsingTool || player.FarmerSprite.PauseForSingleAnimation || IsActionBlocked(player))
+            return (SurvivalStatus.Busy, null);
+
+        ObserveRecovery(location, player);
+
+        bool canEat = SupplyManager.FoodAllowedByOrder(player);
+        bool needsHealing = SupplyManager.NeedsHealing(player, config.HealBelowHealth);
+        bool nauseated = player.hasBuff(Buff.nauseous);
+        if (needsHealing)
+        {
+            var healingResult = Supplies.TryHeal(player, config.HealingItemIds, canEat);
+            if (healingResult.Status != SurvivalStatus.Ready)
+                return healingResult;
+        }
+        else
+        {
+            Supplies.ResetHealingFailures();
+        }
+
+        // Decoupled from maintainBuffs so low-HP nauseated players can still cure and heal during active blasts,
+        // and prioritized ahead of non-urgent Approach swings.
+        SObject? healingRemedy = needsHealing && nauseated && canEat && config.ClearNauseaForHealing
+            ? SupplyManager.FindDebuffRemedy(player, config.DebuffRemedyItemIds)
+            : null;
+
+        var combat = TryDefend(location, player, nextRouteTile, config,
+            allowWeaponSpecials && !player.onBridge.Value, focus, healingRemedy);
+        if (combat.Status != SurvivalStatus.Ready)
+            return combat;
+
+        if (maintainBuffs && canEat && Supplies.TryMaintainSupplies(player, config, needsHealing, nauseated))
+            return (SurvivalStatus.Busy, null);
+
+        return (SurvivalStatus.Ready, null);
+    }
+
+    internal void ObserveRecovery(GameLocation location, Farmer player)
+    {
+        bool recoveredHealth = Supplies.ObservePendingRecovery(player);
+
+        if (location != combatLocation)
+        {
+            ClearCombatProgress();
+            combatLocation = location;
+            Supplies.ResetFloor();
+        }
+
+        ObserveCombatProgress(player.StandingPixel, recoveredHealth);
+    }
+
+    internal bool TryDailyDefense(GameLocation location, Farmer player, ModConfig config)
+    {
+        if (player.onBridge.Value || location.characters.Count == 0)
+            return false;
+
+        WeaponInventory weapons = ScanWeapons(player, config.WeaponIds);
+        if (!weapons.HasAnyMelee)
+            return false;
+
+        ScanCandidates(location, player, nextRouteTile: null, prioritizeSpecialSlimes: false, focus: null, weapons);
+        if (config.WeaponIds.Length > 0 && TryPreferredWeapon(location, player, config, allowWeaponSpecials: false,
+            weapons, focus: null, urgentOnly: false))
+            return true;
+
+        var (target, weapon) = FindThreat(player, allowWeaponSpecials: false, focus: null, weapons,
+            preferred: null, urgentOnly: false);
+        if (target is not { WithinHitbox: true, Facing: int facing } threat || weapon is not { } selected
+            || threat.Target.isInvincible() || !CanTryAttack(threat, player.StandingPixel))
+            return false;
+
+        TrackTarget(threat.Target, player.StandingPixel);
+        RetryChangedHitbox(threat);
+        return TrySwing(player, selected, facing, threat, special: false);
+    }
+
+    internal bool TryInterceptProjectile(GameLocation location, Farmer player, IReadOnlyList<string> weaponIds, ProjectileDefense projectiles)
+    {
+        if (player.onBridge.Value)
+            return false;
+
+        if (weaponIds.Count == 0)
+            return FindNonScytheWeapon(player) is { } available && TryInterceptWith(available);
+
+        var items = player.Items;
+        for (int priority = 0; priority < weaponIds.Count; priority++)
+        {
+            string id = weaponIds[priority];
+            for (int slot = 0; slot < items.Count; slot++)
+            {
+                if (items[slot] is MeleeWeapon weapon && weapon.maxDamage.Value > 0 && !weapon.isScythe()
+                    && ModConfig.ItemMatches(id, weapon.QualifiedItemId) && TryInterceptWith(new Weapon(slot, weapon)))
+                    return true;
+            }
+        }
+
+        return false;
+
+        bool TryInterceptWith(Weapon weapon)
+        {
+            Rectangle playerBox = player.GetBoundingBox();
+            for (int turn = 0; turn < Navigation.Directions.Length; turn++)
+            {
+                int facing = (player.FacingDirection + turn) % Navigation.Directions.Length;
+                Rectangle swipe = MeleeGeometry.GetFirstSwipeBox(weapon.Item, playerBox, facing);
+                if (!projectiles.CanIntercept(location, swipe, swingLockTicks: 12))
+                    continue;
+
+                if (controls.TryStartAttack(player, weapon.Slot, weapon.Item, facing, special: false)
+                    || controls.ChangedSelectionThisTick)
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    internal static bool IsActionBlocked(Farmer player) => player.isEating || player.canOnlyWalk
+        || player.TemporaryItem is not null || Game1.activeClickableMenu is not null || Game1.fadeToBlack
+        || Game1.dialogueUp || Game1.eventUp || Game1.freezeControls;
+
+    public void Reset()
+    {
+        shellSwing = null;
+        Supplies.Reset();
+        combatLocation = null;
+        ClearCombatProgress();
+    }
+
+    private void ObserveCombatProgress(Point position, bool recoveredHealth)
+    {
+        if (combatTarget is not { } target)
+            return;
+
+        if (fight.TookDamage(target))
+        {
+            fight.RetriedAfterHealing = false;
+            fight.RetriedAfterHitboxChange = false;
+            fight.Misses = 0;
+            obstructedTicks = 0;
+        }
+        else if (fight.Misses > 0 && fight.MovedAway(position))
+        {
+            fight.Misses = 0;
+            obstructedTicks = 0;
+        }
+        else if (swingPending)
+        {
+            fight.Misses++;
+        }
+
+        fight.Health = target.Health;
+        fight.Shell = MeleeGeometry.ShellHealth(target);
+        swingPending = false;
+
+        // A successful heal buys one more attempt at a stalled fight. Re-arm it when the monster takes damage.
+        if (recoveredHealth && !fight.RetriedAfterHealing && (fight.Misses > 0 || obstructedTicks > 0))
+        {
+            fight.RetriedAfterHealing = true;
+            fight.Misses = 0;
+            obstructedTicks = 0;
+        }
+    }
+
+    private (SurvivalStatus Status, string? ReasonKey) TryDefend(GameLocation location, Farmer player, Point? nextRouteTile,
+        ModConfig config, bool allowWeaponSpecials, Monster? focus, SObject? healingRemedy)
+    {
+        if (location.characters.Count == 0)
+        {
+            obstructedTicks = 0;
+            if (healingRemedy is not null && Supplies.TryStartRemedy(player, healingRemedy))
+                return (SurvivalStatus.Busy, null);
+            return (SurvivalStatus.Ready, null);
+        }
+
+        WeaponInventory weapons = ScanWeapons(player, config.WeaponIds);
+        bool hasUrgentCandidate = ScanCandidates(location, player, nextRouteTile,
+            config.PrioritizeSpecialSlimes, focus, weapons);
+        try
+        {
+            if (meleeCandidates.Count == 0)
+            {
+                if (healingRemedy is not null && Supplies.TryStartRemedy(player, healingRemedy))
+                    return (SurvivalStatus.Busy, null);
+
+                obstructedTicks = 0;
+                return (SurvivalStatus.Ready, null);
+            }
+
+            if (healingRemedy is not null)
+            {
+                if (hasUrgentCandidate)
+                {
+                    if (config.WeaponIds.Length > 0 && TryPreferredWeapon(location, player, config,
+                        allowWeaponSpecials, weapons, focus, urgentOnly: true))
+                        return (SurvivalStatus.Busy, null);
+
+                    var (urgentThreat, urgentWeapon) = FindThreat(player, allowWeaponSpecials,
+                        focus, weapons, preferred: null, urgentOnly: true);
+                    if (urgentThreat is { Facing: int urgentFacing } urgent && !urgent.Target.isInvincible()
+                        && urgentWeapon is { } selectedUrgent && CanTryAttack(urgent, player.StandingPixel))
+                    {
+                        TrackTarget(urgent.Target, player.StandingPixel);
+                        RetryChangedHitbox(urgent);
+                        if (fight.Misses < MaximumIneffectiveSwings
+                            && ((allowWeaponSpecials && MeleeGeometry.SpecialCooldown(selectedUrgent.Item) is <= 0
+                                && TrySpecial(location, player, selectedUrgent, urgent))
+                                || TrySwing(player, selectedUrgent, urgentFacing, urgent, special: false)))
+                            return (SurvivalStatus.Busy, null);
+                    }
+                }
+
+                if (Supplies.TryStartRemedy(player, healingRemedy))
+                    return (SurvivalStatus.Busy, null);
+            }
+
+            var (foundThreat, weapon) = FindThreat(player, allowWeaponSpecials,
+                focus, weapons, preferred: null, urgentOnly: false);
+            if (foundThreat is { Target: RockCrab crab } blocked && MeleeGeometry.HasClosedShell(crab) && !crab.isStickBug.Value
+                && !crab.isInvincible() && player.Stamina > 2 && MeleeGeometry.CanReachMonster(location, player.TilePoint, crab))
+            {
+                TrackTarget(crab, player.StandingPixel);
+                if (fight.Misses < MaximumIneffectiveSwings && ToolSwing.Start(controls, location, player, crab) is { } swing)
+                {
+                    shellSwing = swing;
+                    fight.LastSwing = new SwingPosition(player.StandingPixel, blocked.Center, WithinHitbox: true);
+                    swingPending = true;
+                    obstructedTicks = 0;
+                    return (SurvivalStatus.Busy, null);
+                }
+                if (controls.ChangedSelectionThisTick)
+                    return (SurvivalStatus.Busy, null);
+            }
+
+            if (config.WeaponIds.Length > 0 && TryPreferredWeapon(location, player, config,
+                allowWeaponSpecials, weapons, focus, urgentOnly: false))
+                return (SurvivalStatus.Busy, null);
+
+            if (foundThreat is not { } threat)
+            {
+                obstructedTicks = 0;
+                return (SurvivalStatus.Ready, null);
+            }
+
+            TrackTarget(threat.Target, player.StandingPixel);
+            bool invincible = threat.Target.isInvincible();
+            // A blocked fight gets one new window when a real hit becomes possible from the new position.
+            if (!invincible)
+                RetryChangedHitbox(threat);
+
+            bool waitingForVulnerability = false;
+            if (weapon is { } selected && threat.Facing is int facing && fight.Misses < MaximumIneffectiveSwings)
+            {
+                if (!invincible && ((allowWeaponSpecials && MeleeGeometry.SpecialCooldown(selected.Item) is <= 0
+                    && TrySpecial(location, player, selected, threat))
+                    || ((threat.WithinHitbox || threat.Kind != ThreatKind.Approach)
+                        && TrySwing(player, selected, facing, threat, special: false))))
+                    return (SurvivalStatus.Busy, null);
+
+                waitingForVulnerability = threat.Target.invincibleCountdown > 0;
+            }
+
+            if (threat.Kind == ThreatKind.Approach)
+            {
+                obstructedTicks = 0;
+                return (SurvivalStatus.Ready, null);
+            }
+
+            Point position = player.StandingPixel;
+            if (obstructedTicks == 0 || MeleeGeometry.ManhattanDistance(position, obstructionStart) >= ObstructionProgressPixels)
+            {
+                obstructionStart = position;
+                obstructedTicks = 0;
+            }
+
+            if (++obstructedTicks >= ObstructionGraceTicks)
+            {
+                if (threat.Kind == ThreatKind.RouteObstruction)
+                {
+                    obstructedTicks = 0;
+                    return (SurvivalStatus.RouteBlocked, "status.monster-blocked");
+                }
+
+                return (SurvivalStatus.Halt, "status.monster-blocked");
+            }
+
+            return (waitingForVulnerability ? SurvivalStatus.Busy : SurvivalStatus.Ready, null);
+        }
+        finally
+        {
+            meleeCandidates.Clear();
+            configuredWeapons.Clear();
+        }
+    }
+
+    private WeaponInventory ScanWeapons(Farmer player, string[] weaponIds)
+    {
+        configuredWeapons.Clear();
+        WeaponBest standard = default;
+        WeaponBest bugKiller = default;
+        WeaponBest crusader = default;
+        int maxAddedArea = 0;
+        bool hasAnyMelee = false;
+        int currentSlot = player.CurrentToolIndex;
+        bool hasConfigured = weaponIds.Length > 0;
+        var items = player.Items;
+
+        for (int slot = 0; slot < items.Count; slot++)
+        {
+            if (items[slot] is not MeleeWeapon { maxDamage.Value: > 0 } melee)
+                continue;
+
+            hasAnyMelee = true;
+            int addedArea = melee.addedAreaOfEffect.Value;
+            if (addedArea > maxAddedArea)
+                maxAddedArea = addedArea;
+
+            bool hasBugKiller = melee.hasEnchantmentOfType<BugKillerEnchantment>();
+            bool hasCrusader = melee.hasEnchantmentOfType<CrusaderEnchantment>();
+            standard.Add(slot, melee, currentSlot);
+            if (hasBugKiller)
+                bugKiller.Add(slot, melee, currentSlot);
+            if (hasCrusader)
+                crusader.Add(slot, melee, currentSlot);
+
+            if (!hasConfigured)
+                continue;
+
+            string qualifiedId = melee.QualifiedItemId;
+            for (int priority = 0; priority < weaponIds.Length; priority++)
+            {
+                if (ModConfig.ItemMatches(weaponIds[priority], qualifiedId))
+                    configuredWeapons.Add(new ConfiguredWeapon(priority, new Weapon(slot, melee), hasBugKiller, hasCrusader));
+            }
+        }
+
+        if (configuredWeapons.Count > 1)
+            configuredWeapons.Sort(CompareConfiguredWeapon);
+
+        return new WeaponInventory(standard.Best, bugKiller.Best, crusader.Best, maxAddedArea, hasAnyMelee);
+    }
+
+    private bool ScanCandidates(GameLocation location, Farmer player,
+        Point? nextRouteTile, bool prioritizeSpecialSlimes, Monster? focus, WeaponInventory weapons)
+    {
+        meleeCandidates.Clear();
+        Rectangle playerBox = player.GetBoundingBox();
+        Point playerTile = player.TilePoint;
+        Rectangle? routeStep = null;
+        if (!player.temporarilyInvincible && player.TemporaryPassableTiles.IsEmpty()
+            && nextRouteTile is Point next && MeleeGeometry.ManhattanDistance(next, playerTile) == 1)
+        {
+            Rectangle box = playerBox;
+            box.Offset(Navigation.TileCenter(next) - player.StandingPixel);
+            routeStep = Rectangle.Union(playerBox, box);
+        }
+
+        Rectangle maxReachBox = playerBox;
+        if (weapons.HasAnyMelee)
+        {
+            int maxReach = MeleeGeometry.BaseMeleeReach + Math.Max(0, weapons.MaxAddedArea);
+            maxReachBox.Inflate(maxReach, maxReach);
+        }
+
+        int pursuitPriority = prioritizeSpecialSlimes && focus is not null ? FloorCombat.SpecialSlimePriority(focus) : 0;
+        bool hasUrgentCandidate = false;
+        var characters = location.characters;
+        for (int i = 0; i < characters.Count; i++)
+        {
+            if (characters[i] is not Monster { Health: > 0, IsMonster: true, IsInvisible: false } monster
+                || (monster is Mummy mummy && mummy.reviveTimer.Value > 0)
+                || !MeleeGeometry.CanDamageNow(monster))
+                continue;
+
+            bool needsBugKiller = MeleeGeometry.RequiresBugKiller(monster);
+            bool closedShell = MeleeGeometry.HasClosedShell(monster);
+            bool dangerous = monster.DamageToFarmer > 0;
+            int slimePriority = prioritizeSpecialSlimes ? FloorCombat.SpecialSlimePriority(monster) : 0;
+            int priority = monster == focus ? int.MaxValue : slimePriority;
+
+            Rectangle monsterBox = monster.GetBoundingBox();
+            bool contact = dangerous && monster.OverlapsFarmerForDamage(player);
+            bool blocksRoute = routeStep is Rectangle step && step.Intersects(monsterBox) && !playerBox.Intersects(monsterBox)
+                && !monster.isGlider.Value && !monster.farmerPassesThrough;
+            if (!contact && !blocksRoute && (priority < pursuitPriority || (!dangerous && priority == 0)))
+                continue;
+
+            ThreatKind kind = contact ? ThreatKind.Contact : blocksRoute ? ThreatKind.RouteObstruction : ThreatKind.Approach;
+            if (kind == ThreatKind.Approach)
+            {
+                if (!weapons.HasAnyMelee || closedShell || monster.isInvincible()
+                    || !monster.TakesDamageFromHitbox(maxReachBox)
+                    || !MeleeGeometry.CanReachMonster(location, playerTile, monster))
+                    continue;
+
+                meleeCandidates.Add(new ThreatCandidate(monster, monsterBox, kind, priority, needsBugKiller, ClosedShell: false, CanReach: true));
+            }
+            else
+            {
+                hasUrgentCandidate = true;
+                bool canReach = MeleeGeometry.CanReachMonster(location, playerTile, monster);
+                meleeCandidates.Add(new ThreatCandidate(monster, monsterBox, kind, priority, needsBugKiller, closedShell, canReach));
+            }
+        }
+
+        return hasUrgentCandidate;
+    }
+
+    private bool TryPreferredWeapon(GameLocation location, Farmer player, ModConfig config,
+        bool allowWeaponSpecials, WeaponInventory weapons, Monster? focus, bool urgentOnly)
+    {
+        for (int i = 0; i < configuredWeapons.Count; i++)
+        {
+            ConfiguredWeapon entry = configuredWeapons[i];
+            var (target, _) = FindThreat(player, allowWeaponSpecials, focus, weapons, entry, urgentOnly);
+            if (target is not { Facing: int facing } threat)
+                continue;
+
+            Weapon weapon = entry.Weapon;
+            TrackTarget(threat.Target, player.StandingPixel);
+            RetryChangedHitbox(threat);
+            if (allowWeaponSpecials && MeleeGeometry.SpecialCooldown(weapon.Item) is int cooldown
+                && (cooldown <= 0 ? TrySpecial(location, player, weapon, threat)
+                    : config.SwitchWeaponsForSpecials && TryBackupSpecial(location, player, i + 1, entry.Priority + 1, entry.HasCrusader, threat)))
+                return true;
+
+            if (threat.WithinHitbox && TrySwing(player, weapon, facing, threat, special: false))
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool TryBackupSpecial(GameLocation location, Farmer player, int startIndex, int firstBackup,
+        bool primaryHasCrusader, Threat threat)
+    {
+        bool needsBugKiller = MeleeGeometry.RequiresBugKiller(threat.Target);
+        bool needsCrusader = threat.Target is Mummy && primaryHasCrusader;
+        Rectangle playerBox = player.GetBoundingBox();
+        Rectangle targetBox = threat.Target.GetBoundingBox();
+        bool canGuard = MeleeWeapon.defenseCooldown <= 0 && player.CanBeDamaged();
+
+        for (int i = startIndex; i < configuredWeapons.Count; i++)
+        {
+            ConfiguredWeapon entry = configuredWeapons[i];
+            MeleeWeapon melee = entry.Weapon.Item;
+            if (entry.Priority < firstBackup || MeleeGeometry.SpecialCooldown(melee) is not <= 0
+                || (needsBugKiller && !entry.HasBugKiller)
+                || (needsCrusader && !entry.HasCrusader)
+                || !MeleeGeometry.WithinMeleeReach(melee, playerBox, threat.Target))
+                continue;
+
+            Threat backup = AimMelee(player, playerBox, threat.Target, targetBox, threat.Kind, melee, canGuard);
+            if (TrySpecial(location, player, entry.Weapon, backup))
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool TrySpecial(GameLocation location, Farmer player, Weapon weapon, Threat threat) =>
+        threat.Facing is int facing && (threat.Guard || MeleeGeometry.WantsOffensiveSpecial(location, player, weapon.Item, threat.Target, threat.WithinHitbox))
+        && TrySwing(player, weapon, facing, threat, special: true);
+
+    private bool TrySwing(Farmer player, Weapon weapon, int facing, Threat threat, bool special)
+    {
+        if (!controls.TryStartAttack(player, weapon.Slot, weapon.Item, facing, special))
+            return controls.ChangedSelectionThisTick;
+
+        if (!special)
+            recovery = (threat.Target, fight.Health, weapon.Item);
+        RecordSwing(player.StandingPixel, threat.Center, threat.WithinHitbox);
+        return true;
+    }
+
+    internal void ObserveMeleeSwing(Farmer farmer, bool cancel)
+    {
+        if (recovery is not { } pending)
+            return;
+        if (cancel && farmer.UsingTool && ReferenceEquals(farmer.CurrentTool, pending.Tool)
+            && ReferenceEquals(farmer.currentLocation, combatLocation))
+        {
+            if (pending.Target.Health >= pending.Health)
+                return;
+            controls.RequestRecoveryCancel();
+        }
+        recovery = null;
+    }
+
+    private void RecordSwing(Point position, Point center, bool withinHitbox)
+    {
+        fight.LastSwing = new SwingPosition(position, center, withinHitbox);
+        swingPending = true;
+        obstructedTicks = 0;
+    }
+
+    private FightProgress PreviousFight(Monster target) =>
+        target == combatTarget ? fight : inactiveFights.GetValueOrDefault(target);
+
+    private bool CanTryAttack(Threat threat, Point position)
+    {
+        var previous = PreviousFight(threat.Target);
+        return previous.Misses < MaximumIneffectiveSwings || previous.TookDamage(threat.Target)
+            || previous.MovedAway(position) || previous.CanRetryChangedHitbox(threat);
+    }
+
+    private void RetryChangedHitbox(Threat threat)
+    {
+        if (fight.Misses < MaximumIneffectiveSwings || !fight.CanRetryChangedHitbox(threat))
+            return;
+
+        fight.RetriedAfterHitboxChange = true;
+        fight.Misses = 0;
+        obstructedTicks = 0;
+    }
+
+    private void TrackTarget(Monster target, Point position)
+    {
+        if (target == combatTarget)
+            return;
+
+        if (combatTarget is { Health: > 0 } previous && fight.HasHistory)
+            inactiveFights[previous] = fight;
+
+        combatTarget = target;
+        obstructedTicks = 0;
+        swingPending = false;
+        if (inactiveFights.Remove(target, out fight))
+            ObserveCombatProgress(position, recoveredHealth: false);
+        else
+            fight = new FightProgress(target);
+    }
+
+    private void ClearCombatProgress()
+    {
+        combatTarget = null;
+        recovery = null;
+        fight = default;
+        inactiveFights.Clear();
+        meleeCandidates.Clear();
+        configuredWeapons.Clear();
+        swingPending = false;
+        obstructedTicks = 0;
+    }
+
+    private void ReleaseFinishedShellSwing()
+    {
+        if (shellSwing is { } swing && swing.ReleaseIfComplete())
+            shellSwing = null;
+    }
+
+    private (Threat? Target, Weapon? Weapon) FindThreat(Farmer player,
+        bool allowWeaponSpecials, Monster? focus, WeaponInventory weapons, ConfiguredWeapon? preferred, bool urgentOnly)
+    {
+        Rectangle playerBox = player.GetBoundingBox();
+        Vector2 playerCenter = Utility.PointToVector2(playerBox.Center);
+        bool canGuard = allowWeaponSpecials && MeleeWeapon.defenseCooldown <= 0 && player.CanBeDamaged();
+
+        Threat? closest = null;
+        Weapon? closestWeapon = null;
+        float closestDistance = float.PositiveInfinity;
+        int closestPriority = 0;
+
+        for (int i = 0; i < meleeCandidates.Count; i++)
+        {
+            ThreatCandidate candidate = meleeCandidates[i];
+            if (urgentOnly && candidate.Kind == ThreatKind.Approach)
+                continue;
+
+            Monster monster = candidate.Monster;
+            Weapon? weapon;
+            if (preferred is { } configured)
+            {
+                if ((candidate.NeedsBugKiller && !configured.HasBugKiller)
+                    || (monster is Mummy && weapons.Crusader is not null && !configured.HasCrusader))
+                    continue;
+
+                weapon = configured.Weapon;
+            }
+            else if (candidate.NeedsBugKiller)
+            {
+                if (weapons.BugKiller is null)
+                    continue;
+
+                weapon = weapons.BugKiller;
+            }
+            else
+            {
+                weapon = monster is Mummy ? weapons.Crusader ?? weapons.Standard : weapons.Standard;
+            }
+
+            if ((preferred is not null || candidate.Kind == ThreatKind.Approach) && (weapon is not { } armed
+                || monster.isInvincible() || !MeleeGeometry.WithinMeleeReach(armed.Item, playerBox, monster)))
+                continue;
+
+            Threat threat = !candidate.ClosedShell && weapon is { } selected && candidate.CanReach
+                ? AimMelee(player, playerBox, monster, candidate.Box, candidate.Kind, selected.Item, canGuard)
+                : new Threat(monster, candidate.Kind, null, null, false, candidate.Box.Center);
+
+            if (preferred is not null && ((!threat.WithinHitbox && !threat.Guard) || !CanTryAttack(threat, player.StandingPixel)))
+                continue;
+
+            if (candidate.Kind == ThreatKind.Approach && threat.Facing is null)
+                continue;
+
+            float distance = monster == focus ? -1f
+                : Vector2.DistanceSquared(playerCenter, Utility.PointToVector2(candidate.Box.Center));
+            // Keep a real obstruction in view, but let targets we can attack take priority.
+            if (closest is not { } best || (threat.Facing.HasValue != best.Facing.HasValue
+                ? threat.Facing.HasValue
+                : candidate.Kind < best.Kind || (candidate.Kind == best.Kind && (candidate.Priority > closestPriority
+                    || (candidate.Priority == closestPriority && distance < closestDistance)))))
+            {
+                closest = threat;
+                closestWeapon = weapon;
+                closestDistance = distance;
+                closestPriority = candidate.Priority;
+            }
+        }
+
+        return (closest, closestWeapon);
+    }
+
+    private Threat AimMelee(Farmer player, Rectangle playerBox, Monster monster, Rectangle monsterBox,
+        ThreatKind kind, MeleeWeapon weapon, bool canGuard)
+    {
+        int toward = player.getGeneralDirectionTowards(monsterBox.Center.ToVector2(), useTileCalculations: false);
+        var swing = MeleeGeometry.FindSwing(weapon, playerBox, monster, toward);
+        // A guard without damage must give normal attacks or movement a chance to make progress.
+        bool guard = canGuard && weapon.type.Value == MeleeWeapon.defenseSword && MeleeGeometry.SpecialCooldown(weapon) is not null
+            && monster.DamageToFarmer > 0 && !monster.isInvincible() && swing?.Frame != 0
+            && (kind == ThreatKind.Contact || MeleeGeometry.PredictsContact(playerBox, monster, monsterBox))
+            && CanTryGuard(monster, player.StandingPixel);
+        int? facing = guard ? toward : swing?.Facing ?? (kind != ThreatKind.Approach ? toward : null);
+        return new Threat(monster, kind, facing, swing?.Frame, guard, monsterBox.Center);
+    }
+
+    private bool CanTryGuard(Monster target, Point position)
+    {
+        var previous = PreviousFight(target);
+        return previous.Misses == 0 || previous.TookDamage(target) || previous.MovedAway(position);
+    }
+
+    private static Weapon? FindNonScytheWeapon(Farmer player)
+    {
+        Weapon? held = null;
+        Weapon? strongest = null;
+        int currentSlot = player.CurrentToolIndex;
+        var items = player.Items;
+        for (int slot = 0; slot < items.Count; slot++)
+        {
+            if (items[slot] is not MeleeWeapon weapon || weapon.maxDamage.Value <= 0 || weapon.isScythe())
+                continue;
+
+            var candidate = new Weapon(slot, weapon);
+            if (slot == currentSlot)
+                held = candidate;
+            if (strongest is not { } best || MeleeGeometry.DamageScore(weapon) > MeleeGeometry.DamageScore(best.Item))
+                strongest = candidate;
+        }
+
+        return held ?? strongest;
+    }
+}

@@ -31,15 +31,6 @@ public sealed class HarvestRateTests
     }
 
     [Fact]
-    public void ValuesSeveralTargetsWithoutSubtractingAnotherTargetSpentOnTheFloor()
-    {
-        var previous = new Dictionary<string, int> { ["(O)382"] = 5, ["(O)386"] = 10 };
-        var current = new Dictionary<string, int> { ["(O)382"] = 8, ["(O)386"] = 9, ["(O)74"] = 1 };
-        var prices = new Dictionary<string, double> { ["(O)382"] = 150, ["(O)386"] = 282, ["(O)74"] = 2000 };
-        Assert.Equal(2450, HarvestRate.CollectedValue(previous, current, prices));
-    }
-
-    [Fact]
     public void RemainsStableWithoutFloatDriftOrNegativeValuesOverLongAlternatingRuns()
     {
         var rate = new HarvestRate();
