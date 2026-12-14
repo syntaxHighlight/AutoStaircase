@@ -30,11 +30,9 @@ internal sealed class Survival(ToolControls controls)
     private readonly record struct Weapon(int Slot, MeleeWeapon Item);
     private readonly record struct ConfiguredWeapon(
         int Priority,
-        int Slot,
-        Tool Tool,
+        Weapon Weapon,
         bool HasBugKiller,
-        bool HasCrusader,
-        bool IsHeldSlingshot);
+        bool HasCrusader);
     private readonly record struct ThreatCandidate(
         Monster Monster,
         Rectangle Box,
@@ -100,16 +98,11 @@ internal sealed class Survival(ToolControls controls)
     private static readonly Comparison<ConfiguredWeapon> CompareConfiguredWeapon = static (left, right) =>
     {
         int byPriority = left.Priority.CompareTo(right.Priority);
-        if (byPriority != 0)
-            return byPriority;
-        int leftKey = left.IsHeldSlingshot ? -1 : left.Slot;
-        int rightKey = right.IsHeldSlingshot ? -1 : right.Slot;
-        return leftKey.CompareTo(rightKey);
+        return byPriority != 0 ? byPriority : left.Weapon.Slot.CompareTo(right.Weapon.Slot);
     };
 
     private ToolSwing? shellSwing;
     internal SupplyManager Supplies { get; } = new(controls);
-    private readonly SlingshotCombat slingshot = new(controls);
     private readonly List<ThreatCandidate> meleeCandidates = [];
     private readonly List<ConfiguredWeapon> configuredWeapons = [];
     private GameLocation? combatLocation;
@@ -163,7 +156,7 @@ internal sealed class Survival(ToolControls controls)
         }
 
         // Decoupled from maintainBuffs so low-HP nauseated players can still cure and heal during active blasts,
-        // and prioritized ahead of non-urgent Approach swings and ranged slingshot shots.
+        // and prioritized ahead of non-urgent Approach swings.
         SObject? healingRemedy = needsHealing && nauseated && canEat && config.ClearNauseaForHealing
             ? SupplyManager.FindDebuffRemedy(player, config.DebuffRemedyItemIds)
             : null;
@@ -204,7 +197,7 @@ internal sealed class Survival(ToolControls controls)
 
         ScanCandidates(location, player, nextRouteTile: null, prioritizeSpecialSlimes: false, focus: null, weapons);
         if (config.WeaponIds.Length > 0 && TryPreferredWeapon(location, player, config, allowWeaponSpecials: false,
-            slingshotReady: false, weapons, focus: null, urgentOnly: false))
+            weapons, focus: null, urgentOnly: false))
             return true;
 
         var (target, weapon) = FindThreat(player, allowWeaponSpecials: false, focus: null, weapons,
@@ -266,7 +259,6 @@ internal sealed class Survival(ToolControls controls)
     public void Reset()
     {
         shellSwing = null;
-        slingshot.Reset();
         Supplies.Reset();
         combatLocation = null;
         ClearCombatProgress();
@@ -310,7 +302,6 @@ internal sealed class Survival(ToolControls controls)
     private (SurvivalStatus Status, string? ReasonKey) TryDefend(GameLocation location, Farmer player, Point? nextRouteTile,
         ModConfig config, bool allowWeaponSpecials, Monster? focus, SObject? healingRemedy)
     {
-        bool slingshotReady = slingshot.IsReady(location);
         if (location.characters.Count == 0)
         {
             obstructedTicks = 0;
@@ -320,16 +311,13 @@ internal sealed class Survival(ToolControls controls)
         }
 
         WeaponInventory weapons = ScanWeapons(player, config.WeaponIds);
-        var (hasSlingshotCandidate, hasUrgentCandidate) = ScanCandidates(location, player, nextRouteTile,
+        bool hasUrgentCandidate = ScanCandidates(location, player, nextRouteTile,
             config.PrioritizeSpecialSlimes, focus, weapons);
         try
         {
             if (meleeCandidates.Count == 0)
             {
                 if (healingRemedy is not null && Supplies.TryStartRemedy(player, healingRemedy))
-                    return (SurvivalStatus.Busy, null);
-
-                if (slingshotReady && hasSlingshotCandidate && TryShootAny(location, player, config, focus))
                     return (SurvivalStatus.Busy, null);
 
                 obstructedTicks = 0;
@@ -341,7 +329,7 @@ internal sealed class Survival(ToolControls controls)
                 if (hasUrgentCandidate)
                 {
                     if (config.WeaponIds.Length > 0 && TryPreferredWeapon(location, player, config,
-                        allowWeaponSpecials, slingshotReady: false, weapons, focus, urgentOnly: true))
+                        allowWeaponSpecials, weapons, focus, urgentOnly: true))
                         return (SurvivalStatus.Busy, null);
 
                     var (urgentThreat, urgentWeapon) = FindThreat(player, allowWeaponSpecials,
@@ -382,12 +370,7 @@ internal sealed class Survival(ToolControls controls)
             }
 
             if (config.WeaponIds.Length > 0 && TryPreferredWeapon(location, player, config,
-                allowWeaponSpecials, slingshotReady && hasSlingshotCandidate, weapons, focus, urgentOnly: false))
-                return (SurvivalStatus.Busy, null);
-
-            if (config.WeaponIds.Length == 0 && slingshotReady && hasSlingshotCandidate && player.CurrentTool is Slingshot held
-                && SlingshotCombat.IsLoaded(held)
-                && slingshot.TryShoot(location, player, held, player.CurrentToolIndex, config.PrioritizeSpecialSlimes, focus))
+                allowWeaponSpecials, weapons, focus, urgentOnly: false))
                 return (SurvivalStatus.Busy, null);
 
             if (foundThreat is not { } threat)
@@ -461,41 +444,30 @@ internal sealed class Survival(ToolControls controls)
 
         for (int slot = 0; slot < items.Count; slot++)
         {
-            Item? item = items[slot];
-            if (item is MeleeWeapon { maxDamage.Value: > 0 } melee)
-            {
-                hasAnyMelee = true;
-                int addedArea = melee.addedAreaOfEffect.Value;
-                if (addedArea > maxAddedArea)
-                    maxAddedArea = addedArea;
+            if (items[slot] is not MeleeWeapon { maxDamage.Value: > 0 } melee)
+                continue;
 
-                bool hasBugKiller = melee.hasEnchantmentOfType<BugKillerEnchantment>();
-                bool hasCrusader = melee.hasEnchantmentOfType<CrusaderEnchantment>();
-                standard.Add(slot, melee, currentSlot);
-                if (hasBugKiller)
-                    bugKiller.Add(slot, melee, currentSlot);
-                if (hasCrusader)
-                    crusader.Add(slot, melee, currentSlot);
+            hasAnyMelee = true;
+            int addedArea = melee.addedAreaOfEffect.Value;
+            if (addedArea > maxAddedArea)
+                maxAddedArea = addedArea;
 
-                if (hasConfigured)
-                {
-                    string qualifiedId = melee.QualifiedItemId;
-                    for (int priority = 0; priority < weaponIds.Length; priority++)
-                    {
-                        if (ModConfig.ItemMatches(weaponIds[priority], qualifiedId))
-                            configuredWeapons.Add(new ConfiguredWeapon(priority, slot, melee, hasBugKiller, hasCrusader, IsHeldSlingshot: false));
-                    }
-                }
-            }
-            else if (hasConfigured && item is Slingshot ranged && SlingshotCombat.IsLoaded(ranged))
+            bool hasBugKiller = melee.hasEnchantmentOfType<BugKillerEnchantment>();
+            bool hasCrusader = melee.hasEnchantmentOfType<CrusaderEnchantment>();
+            standard.Add(slot, melee, currentSlot);
+            if (hasBugKiller)
+                bugKiller.Add(slot, melee, currentSlot);
+            if (hasCrusader)
+                crusader.Add(slot, melee, currentSlot);
+
+            if (!hasConfigured)
+                continue;
+
+            string qualifiedId = melee.QualifiedItemId;
+            for (int priority = 0; priority < weaponIds.Length; priority++)
             {
-                string qualifiedId = ranged.QualifiedItemId;
-                bool isHeld = slot == currentSlot;
-                for (int priority = 0; priority < weaponIds.Length; priority++)
-                {
-                    if (ModConfig.ItemMatches(weaponIds[priority], qualifiedId))
-                        configuredWeapons.Add(new ConfiguredWeapon(priority, slot, ranged, HasBugKiller: false, HasCrusader: false, IsHeldSlingshot: isHeld));
-                }
+                if (ModConfig.ItemMatches(weaponIds[priority], qualifiedId))
+                    configuredWeapons.Add(new ConfiguredWeapon(priority, new Weapon(slot, melee), hasBugKiller, hasCrusader));
             }
         }
 
@@ -505,7 +477,7 @@ internal sealed class Survival(ToolControls controls)
         return new WeaponInventory(standard.Best, bugKiller.Best, crusader.Best, maxAddedArea, hasAnyMelee);
     }
 
-    private (bool HasSlingshotCandidate, bool HasUrgentCandidate) ScanCandidates(GameLocation location, Farmer player,
+    private bool ScanCandidates(GameLocation location, Farmer player,
         Point? nextRouteTile, bool prioritizeSpecialSlimes, Monster? focus, WeaponInventory weapons)
     {
         meleeCandidates.Clear();
@@ -528,7 +500,6 @@ internal sealed class Survival(ToolControls controls)
         }
 
         int pursuitPriority = prioritizeSpecialSlimes && focus is not null ? FloorCombat.SpecialSlimePriority(focus) : 0;
-        bool hasSlingshotCandidate = false;
         bool hasUrgentCandidate = false;
         var characters = location.characters;
         for (int i = 0; i < characters.Count; i++)
@@ -543,10 +514,6 @@ internal sealed class Survival(ToolControls controls)
             bool dangerous = monster.DamageToFarmer > 0;
             int slimePriority = prioritizeSpecialSlimes ? FloorCombat.SpecialSlimePriority(monster) : 0;
             int priority = monster == focus ? int.MaxValue : slimePriority;
-
-            if (!hasSlingshotCandidate && !needsBugKiller && !closedShell && !monster.isInvincible()
-                && (dangerous || slimePriority > 0 || monster == focus))
-                hasSlingshotCandidate = true;
 
             Rectangle monsterBox = monster.GetBoundingBox();
             bool contact = dangerous && monster.OverlapsFarmerForDamage(player);
@@ -573,58 +540,23 @@ internal sealed class Survival(ToolControls controls)
             }
         }
 
-        return (hasSlingshotCandidate, hasUrgentCandidate);
-    }
-
-    private bool TryShootAny(GameLocation location, Farmer player, ModConfig config, Monster? focus)
-    {
-        if (config.WeaponIds.Length == 0)
-            return player.CurrentTool is Slingshot held && SlingshotCombat.IsLoaded(held)
-                && slingshot.TryShoot(location, player, held, player.CurrentToolIndex, config.PrioritizeSpecialSlimes, focus);
-
-        for (int i = 0; i < configuredWeapons.Count; i++)
-        {
-            ConfiguredWeapon entry = configuredWeapons[i];
-            if (entry.Tool is Slingshot ranged)
-                // Supported slingshots share the same shot geometry and flight limits.
-                return slingshot.TryShoot(location, player, ranged, entry.Slot, config.PrioritizeSpecialSlimes, focus)
-                    || controls.ChangedSelectionThisTick;
-        }
-
-        return false;
+        return hasUrgentCandidate;
     }
 
     private bool TryPreferredWeapon(GameLocation location, Farmer player, ModConfig config,
-        bool allowWeaponSpecials, bool slingshotReady, WeaponInventory weapons, Monster? focus, bool urgentOnly)
+        bool allowWeaponSpecials, WeaponInventory weapons, Monster? focus, bool urgentOnly)
     {
         for (int i = 0; i < configuredWeapons.Count; i++)
         {
             ConfiguredWeapon entry = configuredWeapons[i];
-            if (entry.Tool is Slingshot ranged)
-            {
-                if (!slingshotReady)
-                    continue;
-
-                if (slingshot.TryShoot(location, player, ranged, entry.Slot, config.PrioritizeSpecialSlimes, focus)
-                    || controls.ChangedSelectionThisTick)
-                    return true;
-
-                // Supported slingshots share the same shot geometry and flight limits.
-                slingshotReady = false;
-                continue;
-            }
-
-            if (entry.Tool is not MeleeWeapon melee)
-                continue;
-
             var (target, _) = FindThreat(player, allowWeaponSpecials, focus, weapons, entry, urgentOnly);
             if (target is not { Facing: int facing } threat)
                 continue;
 
-            var weapon = new Weapon(entry.Slot, melee);
+            Weapon weapon = entry.Weapon;
             TrackTarget(threat.Target, player.StandingPixel);
             RetryChangedHitbox(threat);
-            if (allowWeaponSpecials && MeleeGeometry.SpecialCooldown(melee) is int cooldown
+            if (allowWeaponSpecials && MeleeGeometry.SpecialCooldown(weapon.Item) is int cooldown
                 && (cooldown <= 0 ? TrySpecial(location, player, weapon, threat)
                     : config.SwitchWeaponsForSpecials && TryBackupSpecial(location, player, i + 1, entry.Priority + 1, entry.HasCrusader, threat)))
                 return true;
@@ -648,17 +580,15 @@ internal sealed class Survival(ToolControls controls)
         for (int i = startIndex; i < configuredWeapons.Count; i++)
         {
             ConfiguredWeapon entry = configuredWeapons[i];
-            if (entry.Priority < firstBackup || entry.Tool is not MeleeWeapon melee)
-                continue;
-
-            if (MeleeGeometry.SpecialCooldown(melee) is not <= 0
+            MeleeWeapon melee = entry.Weapon.Item;
+            if (entry.Priority < firstBackup || MeleeGeometry.SpecialCooldown(melee) is not <= 0
                 || (needsBugKiller && !entry.HasBugKiller)
                 || (needsCrusader && !entry.HasCrusader)
                 || !MeleeGeometry.WithinMeleeReach(melee, playerBox, threat.Target))
                 continue;
 
             Threat backup = AimMelee(player, playerBox, threat.Target, targetBox, threat.Kind, melee, canGuard);
-            if (TrySpecial(location, player, new Weapon(entry.Slot, melee), backup))
+            if (TrySpecial(location, player, entry.Weapon, backup))
                 return true;
         }
 
@@ -782,7 +712,7 @@ internal sealed class Survival(ToolControls controls)
                     || (monster is Mummy && weapons.Crusader is not null && !configured.HasCrusader))
                     continue;
 
-                weapon = new Weapon(configured.Slot, (MeleeWeapon)configured.Tool);
+                weapon = configured.Weapon;
             }
             else if (candidate.NeedsBugKiller)
             {

@@ -38,7 +38,7 @@ internal sealed class Loot
 
     internal bool IsSkipped(Debris drop) => skipped.Contains(drop);
 
-    internal bool ShouldWalkAfterPullPause(Debris drop) => pullTracker.ShouldWalkAfterPullPause(drop);
+    internal bool ShouldApproach(Debris drop) => pullTracker.ShouldApproach(drop);
 
     internal void SetUnsettled(List<LootDrop> drops) => pullTracker.SetUnsettled(drops);
 
@@ -50,18 +50,17 @@ internal sealed class Loot
     internal bool ContinuePullPause(GameLocation location, Farmer farmer) =>
         pullTracker.ContinuePullPause(location, farmer, out _);
 
-    internal bool SkipTimedOut(List<LootDrop> drops, Point standing, int limit)
+    internal bool ShouldReplanPickup(List<LootDrop> drops, Point standing)
     {
-        bool skippedAny = false;
+        bool replan = false;
         foreach (LootDrop drop in drops)
         {
-            if (!pullTracker.HasTimedOut(drop, standing, limit))
-                continue;
-
-            SkipDrop(drop.Debris);
-            skippedAny = true;
+            var action = pullTracker.ObserveWait(drop, standing);
+            if (action == DecisionRules.PickupAction.Skip)
+                SkipDrop(drop.Debris);
+            replan |= action != DecisionRules.PickupAction.Wait;
         }
-        return skippedAny;
+        return replan;
     }
 
     internal void Reset()

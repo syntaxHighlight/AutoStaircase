@@ -107,7 +107,6 @@ internal readonly record struct SnapshotInput(
     Func<(Point, Point), bool> IsRejectedPickaxe,
     HashSet<Monster> AttemptedMonsters,
     Func<MineShaft, (int Levels, int Damage)> GetShaftForecast,
-    Mining.ShotRelease? LastShot,
     double ValuePerSecond = 0.0,
     Mining.InventoryStock? PreScannedStock = null,
     IReadOnlyDictionary<string, int>? PreScannedStockMap = null,
@@ -343,6 +342,9 @@ internal sealed class SnapshotBuilder
                 CollectVolcanoForage(volcano, input, routes, volcanoNodes);
         }
 
+        bool skipClear = isInfested && staircaseNodes.Count > 0 && (config.PreferInfestedStaircase || input.DescendFirst);
+        bool needsCombatClear = mustClearMonsters && !hasExistingExit && !skipClear;
+
         // 7. Stones, Blasts, Pickaxes, 1-Tile Obstacle Clears
         double[] stoneValues = Array.Empty<double>();
 
@@ -434,9 +436,8 @@ internal sealed class SnapshotBuilder
                 }
             }
 
-            // Downed mummies can be finished with a blast even during combat/infested floors.
             if (input.AllowBlasts && input.BombsUsed < config.BombsPerFloor)
-                CollectDownedMummyBlasts(input, routes, planningHealth, blastNodes);
+                CollectDownedMummyBlasts(input, routes, planningHealth, shotTool, needsCombatClear, blastNodes);
 
             // Ordinary mines / Skull Cavern blocking obstacles (rocks/crates/twigs/weeds/trees/boulders)
             // when route to an existing exit or staircase placement is blocked.
@@ -458,7 +459,7 @@ internal sealed class SnapshotBuilder
         var combatNodes = new List<CombatTargetNode>(6);
         if (!input.ReachedTarget && !input.SkipTreasureFloor)
         {
-            CollectCombatTargets(input, routes, planningHealth, mustClearMonsters, needExitSearch,
+            CollectCombatTargets(input, routes, inventoryStock, needsCombatClear, needExitSearch,
                 combatNodes, volcanoNodes);
         }
 
@@ -677,7 +678,7 @@ internal sealed class SnapshotBuilder
             {
                 if (VolcanoTraversal.PlanObstruction(volcano, farmer, routes, approaches,
                     input.IsRejectedStand, allowRock: true,
-                    allowCombat: CanClearVolcanoMonsters(farmer, config),
+                    allowCombat: FloorCombat.HasMelee(farmer),
                     rejectAction: a => input.IsRejectedVolcanoAction((a.Kind, a.Stand, a.Tile))) is { } action)
                 {
                     AddVolcanoTraversalNode(action, VolcanoGoalKind.Treasure, value: 4500.0,
@@ -1036,7 +1037,7 @@ internal sealed class SnapshotBuilder
             routes,
             input.IsRejectedStand,
             allowRock: true,
-            allowCombat: CanClearVolcanoMonsters(input.Farmer, input.Config),
+            allowCombat: FloorCombat.HasMelee(input.Farmer),
             rejectAction: a => input.IsRejectedVolcanoAction((a.Kind, a.Stand, a.Tile)));
 
         if (action is null)
@@ -1147,7 +1148,7 @@ internal sealed class SnapshotBuilder
 
         if (approaches.Count > 0 && VolcanoTraversal.PlanObstruction(volcano, input.Farmer, routes, approaches,
             input.IsRejectedStand, allowRock: input.ExitSearches < input.Config.FindExitAttempts,
-            allowCombat: CanClearVolcanoMonsters(input.Farmer, input.Config),
+            allowCombat: FloorCombat.HasMelee(input.Farmer),
             rejectAction: a => input.IsRejectedVolcanoAction((a.Kind, a.Stand, a.Tile))) is { } action)
         {
             double shardVal = Math.Max(400.0, input.Valuation.HarvestScore(VolcanoDrops.CinderShardId) * 2.5);
@@ -1442,7 +1443,7 @@ internal sealed class SnapshotBuilder
 
         int cost = config.BombCost(Mining.ExplosiveAmmo);
         int fullDamage = Mining.BlastDamage(farmer, Mining.ExplosiveAmmoRadius);
-        double chargeRemaining = ExplosiveShotPlanner.ShotChargeRemaining(shotTool, input.LastShot);
+        double actionSec = Mining.ShotActionSeconds(farmer, shotTool, config);
         bool hasActiveBlasts = input.ActiveBlasts.Count > 0;
 
         var rawCandidates = new List<(BlastActionNode Node, Mining.Candidate Cand, bool IsFindExit)>(shots.Count);
@@ -1504,7 +1505,6 @@ internal sealed class SnapshotBuilder
             int[] finalIndices = coveredIndexBuffer.Count > 0 ? coveredIndexBuffer.ToArray() : Array.Empty<int>();
 
             double fuseSec = shot.FlightUpdates * ExplosiveShotPlanner.FixedFrameSeconds;
-            double actionSec = 0.25 + chargeRemaining + ToolControls.SelectionSeconds(farmer, shotTool);
 
             var node = new BlastActionNode(
                 Id: 0,
@@ -1526,7 +1526,7 @@ internal sealed class SnapshotBuilder
                 CanOverlapFuse: true);
 
             var cand = new Mining.Candidate(shot.Stand, shot.Center, Retreat: null, Mining.ExplosiveAmmo,
-                ShotTarget: shot.Aim, ShootingTool: shotTool, ShotFlightUpdates: shot.FlightUpdates);
+                ShotTarget: shot.Aim, ShootingTool: shotTool, Impact: shot.Impact, ShotStones: shot.Stones);
             (node, double rankScore) = rankBlast(node, grossValue, shot.Distance / moveTilesPerSecond);
             if (!node.CanCollect && !seekingExit && !guaranteedExit)
                 continue;
@@ -1563,6 +1563,8 @@ internal sealed class SnapshotBuilder
         SnapshotInput input,
         RouteMap routes,
         int planningHealth,
+        Slingshot? shotTool,
+        bool required,
         List<BlastActionNode> output)
     {
         var characters = input.Mine.characters;
@@ -1570,15 +1572,16 @@ internal sealed class SnapshotBuilder
         {
             if (characters[i] is not Mummy { Health: > 0, IsInvisible: false } mummy || mummy.reviveTimer.Value <= 0)
                 continue;
-            if (input.AttemptedMonsters.Contains(mummy))
+            if (!DecisionRules.ShouldFinishMummy(required, FloorCombat.Priority(mummy, input.Config) > 0,
+                input.AttemptedMonsters.Contains(mummy), input.ActiveBlasts.Count))
                 continue;
 
-            if (Mining.PlanMummyBlast(input.Mine, input.Farmer, routes, input.Config, mummy, planningHealth) is not { } cand)
+            if (Mining.PlanMummyBlast(input.Mine, input.Farmer, routes, input.Config, mummy, planningHealth, shotTool) is not { } cand)
                 continue;
 
             bool isShot = cand.ItemId == Mining.ExplosiveAmmo;
             int cost = input.Config.BombCost(cand.ItemId);
-            int damage = cand.Retreat is null ? Mining.BlastDamage(input.Farmer, cand.ItemId) : 0;
+            int damage = cand.EstimatedDamage(input.Farmer);
             int id = AllocateId(MakeBlastId(cand.Center, cand.Stand, itemCode: 9));
 
             output.Add(new BlastActionNode(
@@ -1589,10 +1592,9 @@ internal sealed class SnapshotBuilder
                 cand.ItemId,
                 cost,
                 damage,
-                isShot ? cand.ShotFlightUpdates * ExplosiveShotPlanner.FixedFrameSeconds : Mining.BombFuseSeconds,
+                cand.Impact?.FlightUpdates * ExplosiveShotPlanner.FixedFrameSeconds ?? Mining.BombFuseSeconds,
                 ActionSeconds: isShot
-                    ? 0.25 + ExplosiveShotPlanner.ShotChargeRemaining(cand.ShootingTool, input.LastShot)
-                        + ToolControls.SelectionSeconds(input.Farmer, cand.ShootingTool)
+                    ? Mining.ShotActionSeconds(input.Farmer, cand.ShootingTool!, input.Config)
                     : 0.18 + ToolControls.SelectionSeconds(input.Farmer, Mining.FindBomb(input.Farmer, cand.ItemId)),
                 IsSlingshot: isShot,
                 AimPixelX: cand.ShotTarget.X,
@@ -1602,8 +1604,8 @@ internal sealed class SnapshotBuilder
                 ExitCreationProbability: 0.0,
                 GuaranteedExit: false,
                 CanOverlapFuse: isShot || cand.Retreat is null,
-                BonusValue: 3500.0,
-                IsMandatory: true));
+                BonusValue: required ? 0 : 3500.0,
+                IsMandatory: required));
             bindings.Blasts[id] = new BlastBinding(cand, IsFindExit: false);
             break;
         }
@@ -2105,17 +2107,18 @@ internal sealed class SnapshotBuilder
             var clusterDrops = new List<LootDrop>(4) { seed };
             Vector2 centroid = seed.Geometry.Center;
             bool allInMagnetRange = seed.InMagnetRange;
+            bool approach = input.Loot.ShouldApproach(seed.Debris);
             Point? standTile = FindLootStandTile(routes, centroid, standingRadius, input.IsRejectedStand,
-                seed.Recovery ? (input.Mine, seed.Debris, pickupRadiusPixels) : null);
+                seed.Recovery ? (input.Mine, seed.Debris, pickupRadiusPixels) : null, preferClosest: approach);
             if (standTile is null && (!allInMagnetRange || seed.Recovery))
                 continue;
 
             // A centroid within reach does not imply every pile is within reach.
             // Keep a common stand, or leave the new pile available for a later stop.
-            for (int j = i + 1; seed.CanAccept && stack.Quantity == 0 && j < dropBuffer.Count; j++)
+            for (int j = i + 1; !approach && seed.CanAccept && stack.Quantity == 0 && j < dropBuffer.Count; j++)
             {
                 LootDrop next = dropBuffer[j];
-                if (assigned[j] || !next.CanAccept || competing?[j].Quantity > 0
+                if (assigned[j] || input.Loot.ShouldApproach(next.Debris) || !next.CanAccept || competing?[j].Quantity > 0
                     || Vector2.DistanceSquared(centroid, next.Geometry.Center) > clusterRadiusSq)
                     continue;
 
@@ -2218,7 +2221,7 @@ internal sealed class SnapshotBuilder
         int standingRadius,
         Func<Point, bool> isRejectedStand,
         (GameLocation Location, Debris Target, int Radius)? recovery = null,
-        List<LootDrop>? drops = null)
+        List<LootDrop>? drops = null, bool preferClosest = false)
     {
         // Bound tile centers in pixels. A pile on a tile edge can reach an extra row or column.
         int minX = (int)MathF.Ceiling((centroid.X - standingRadius - TileSize / 2) / TileSize);
@@ -2244,7 +2247,9 @@ internal sealed class SnapshotBuilder
                     continue;
 
                 float pixDistSq = Vector2.DistanceSquared(centroid, tileCenter.ToVector2());
-                if (walkDist < bestDist || (walkDist == bestDist && pixDistSq < bestPixelDistSq))
+                if (preferClosest
+                    ? (pixDistSq, walkDist).CompareTo((bestPixelDistSq, bestDist)) < 0
+                    : (walkDist, pixDistSq).CompareTo((bestDist, bestPixelDistSq)) < 0)
                 {
                     bestDist = walkDist;
                     bestPixelDistSq = pixDistSq;
@@ -2278,7 +2283,7 @@ internal sealed class SnapshotBuilder
     private void CollectCombatTargets(
         SnapshotInput input,
         RouteMap routes,
-        int planningHealth,
+        Mining.InventoryStock stock,
         bool mustClearMonsters,
         bool needExitSearch,
         List<CombatTargetNode> combatNodes,
@@ -2288,8 +2293,8 @@ internal sealed class SnapshotBuilder
         Farmer farmer = input.Farmer;
         ModConfig config = input.Config;
 
-        bool CanBombMummy() => input.AllowBlasts
-            && Mining.HasUsableExplosive(mine, farmer, config, config.BombsPerFloor - input.BombsUsed, planningHealth);
+        bool CanBombMummy() => input.AllowBlasts && input.BombsUsed < config.BombsPerFloor
+            && (stock.TotalBombs > 0 || stock.TotalAmmo > 0);
 
         var addedMonsters = new HashSet<Monster>();
 
@@ -2335,7 +2340,7 @@ internal sealed class SnapshotBuilder
         if (mustClearMonsters || (!input.DescendFirst && needExitSearch && input.ExitSearches < config.FindExitAttempts))
         {
             if (FloorCombat.FindTarget(mine, farmer, routes, config, input.AttemptedMonsters,
-                infested: mustClearMonsters, canBombMummy: CanBombMummy()) is { } target
+                infested: mustClearMonsters, canBombMummy: mustClearMonsters && CanBombMummy()) is { } target
                 && !addedMonsters.Contains(target.Monster))
             {
                 AddCombatNode(target.Monster, target.Stand, priority: mustClearMonsters,
@@ -2456,16 +2461,5 @@ internal sealed class SnapshotBuilder
         }
 
         return false;
-    }
-
-    private static bool CanClearVolcanoMonsters(Farmer farmer, ModConfig config)
-    {
-        var items = farmer.Items;
-        for (int i = 0; i < items.Count; i++)
-        {
-            if (items[i] is MeleeWeapon { maxDamage.Value: > 0 })
-                return true;
-        }
-        return SlingshotCombat.FindLoadedWeapon(farmer, config.WeaponIds) is not null;
     }
 }

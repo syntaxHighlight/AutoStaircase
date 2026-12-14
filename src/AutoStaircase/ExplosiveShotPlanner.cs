@@ -55,14 +55,18 @@ internal static class ExplosiveShotPlanner
     }
     private readonly record struct ShotApproach(Point Stand, Vector2 Origin, int Distance);
 
-    internal static double ShotSeconds(int flightUpdates) =>
-        0.25 + ShotGeometry.FlightSeconds(flightUpdates, FixedFrameSeconds);
+    internal static double DrawSeconds(Slingshot tool) =>
+        VanillaActionTiming.DrawSeconds(Game1.options.useLegacySlingshotFiring, tool.GetRequiredChargeTime());
 
-    // Idle travel after a shot cannot pre-charge the next draw.
-    internal static double ShotChargeRemaining(Slingshot? tool, Mining.ShotRelease? lastShot) =>
-        tool?.GetRequiredChargeTime() ?? 0;
+    internal static Point? VisibleAim(Vector2 origin, Point target)
+    {
+        var view = Game1.viewport;
+        var cursor = ShotGeometry.VisibleCursor(origin.X, origin.Y, target.X, target.Y,
+            Game1.options.useLegacySlingshotFiring, view.X, view.Y, view.Width, view.Height);
+        return cursor is { } p ? new Point(p.X, p.Y) : null;
+    }
 
-    internal static Point ShotAim(Vector2 origin, Point target)
+    private static Point ShotAim(Vector2 origin, Point target)
     {
         var (x, y) = ShotGeometry.CursorForTarget(origin.X, origin.Y, target.X, target.Y, Game1.options.useLegacySlingshotFiring);
         return new Point(x, y);
@@ -247,72 +251,40 @@ internal static class ExplosiveShotPlanner
         HashSet<(Point Stand, int X, int Y)> traced = tracedBuf;
         traced.Clear();
 
-        // Phase 1: center aim (sample 0) from up to 2 best angles per target.
-        for (int approach = 0; approach < 2; approach++)
+        foreach (var (approach, sample) in AimOrder)
         {
-            for (int i = 0; i < options.Count; i++)
+            foreach (var (tile, approaches) in options)
             {
-                var (tile, approaches) = options[i];
                 if (approach >= approaches.Length)
                     continue;
-
-                var (stand, origin, distance) = approaches[approach];
-                Point target = ShotTargetPixel(origin, tile, sample: 0);
-                var (x, y) = ShotGeometry.Heading(target.X - (int)origin.X, target.Y - (int)origin.Y);
-                if ((x == 0 && y == 0) || !traced.Add((stand, x, y)))
-                    continue;
-
-                if (FindImpact(mine, farmer, tool, origin, ShotAim(origin, target), rangeTiles, characterBoxes) is { } impact)
-                    yield return new ShotOption(stand, target, impact, distance);
-                if (traced.Count >= traceCap)
-                    yield break;
-            }
-        }
-
-        // Phase 2: offset aim samples from the primary approach (handles wall/corner clips).
-        for (int sample = 1; sample < ShotGeometry.AimSamples; sample++)
-        {
-            for (int i = 0; i < options.Count; i++)
-            {
-                var (tile, approaches) = options[i];
-                var (stand, origin, distance) = approaches[0];
-                Point target = ShotTargetPixel(origin, tile, sample);
-                var (x, y) = ShotGeometry.Heading(target.X - (int)origin.X, target.Y - (int)origin.Y);
-                if ((x == 0 && y == 0) || !traced.Add((stand, x, y)))
-                    continue;
-
-                if (FindImpact(mine, farmer, tool, origin, ShotAim(origin, target), rangeTiles, characterBoxes) is { } impact)
-                    yield return new ShotOption(stand, target, impact, distance);
-                if (traced.Count >= traceCap)
-                    yield break;
-            }
-        }
-
-        // Phase 3: explore remaining angles and samples on sparse floors while trace budget remains.
-        for (int approach = 1; approach < NearestShotApproaches + 8; approach++)
-        for (int sample = 0; sample < ShotGeometry.AimSamples; sample++)
-        {
-            if (approach == 1 && sample == 0)
-                continue;
-
-            for (int i = 0; i < options.Count; i++)
-            {
-                var (tile, approaches) = options[i];
-                if (approach >= approaches.Length)
-                    continue;
-
                 var (stand, origin, distance) = approaches[approach];
                 Point target = ShotTargetPixel(origin, tile, sample);
                 var (x, y) = ShotGeometry.Heading(target.X - (int)origin.X, target.Y - (int)origin.Y);
                 if ((x == 0 && y == 0) || !traced.Add((stand, x, y)))
                     continue;
 
-                if (FindImpact(mine, farmer, tool, origin, ShotAim(origin, target), rangeTiles, characterBoxes) is { } impact)
+                // The camera can move on the way to a different stand. Its actual
+                // viewport is checked again at draw start and at release.
+                Point? cursor = stand == farmerTile ? VisibleAim(origin, target) : ShotAim(origin, target);
+                if (cursor is Point aim && FindImpact(mine, farmer, tool, origin, aim, rangeTiles, characterBoxes) is { } impact)
                     yield return new ShotOption(stand, target, impact, distance);
                 if (traced.Count >= traceCap)
                     yield break;
             }
         }
+    }
+
+    private static readonly (int Approach, int Sample)[] AimOrder = BuildAimOrder().ToArray();
+
+    private static IEnumerable<(int Approach, int Sample)> BuildAimOrder()
+    {
+        // Give every target two center traces before spending the remaining
+        // budget on corner offsets, then try the more distant approaches.
+        yield return (0, 0);
+        yield return (1, 0);
+        for (int approach = 0; approach < NearestShotApproaches + 8; approach++)
+        for (int sample = approach < 2 ? 1 : 0; sample < ShotGeometry.AimSamples; sample++)
+            yield return (approach, sample);
     }
 
     private static ShotApproach[] ShotApproaches(Point target, List<(Point Tile, int Distance)> stands,

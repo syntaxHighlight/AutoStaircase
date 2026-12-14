@@ -57,6 +57,7 @@ public sealed class ModEntry : Mod
     private CoopProbe? coopProbe;
     private WateringProbe? wateringProbe;
     private PickaxeProbe? pickaxeProbe;
+    private SlingshotProbe? slingshotProbe;
     private StaircaseProbe? staircaseProbe;
     private TrashProbe? trashProbe;
     private HandoffProbe? handoffProbe;
@@ -100,6 +101,11 @@ public sealed class ModEntry : Mod
             wateringProbe = new WateringProbe(helper, Monitor);
             config.StartExtreme = false;
         }
+        else if (benchmark is null && handoffMode is "shot" or "shot-legacy")
+        {
+            slingshotProbe = new SlingshotProbe(helper, Monitor, handoffMode == "shot-legacy");
+            config.StartExtreme = false;
+        }
         else if (benchmark is null && handoffMode == "pickaxe")
         {
             pickaxeProbe = new PickaxeProbe(helper, Monitor);
@@ -122,7 +128,7 @@ public sealed class ModEntry : Mod
             dailyProbe = new DailyProbe(helper, Monitor, dailyMode);
             config.StartExtreme = false;
         }
-        TurboCompatibility.BenchmarkActive = coopProbe is not null || wateringProbe is not null || pickaxeProbe is not null || staircaseProbe is not null
+        TurboCompatibility.BenchmarkActive = coopProbe is not null || wateringProbe is not null || pickaxeProbe is not null || slingshotProbe is not null || staircaseProbe is not null
             || benchmark is not null || trashProbe is not null || handoffProbe is not null || padProbe is not null || dailyProbe is not null;
         if (benchmark is not null)
         {
@@ -245,6 +251,11 @@ public sealed class ModEntry : Mod
         if (launchStep == LaunchStep.CreateFarm && Game1.activeClickableMenu is TitleMenu title && TitleMenu.subMenu is null)
         {
             launchStep = LaunchStep.PrepareFarm;
+            if (slingshotProbe is { Legacy: true })
+            {
+                slingshotProbe.LoadFixture();
+                return;
+            }
             Game1.whichFarm = 0;
             Game1.player.Name = "QuickTest";
             Game1.player.farmName.Value = "Cavern Test";
@@ -260,6 +271,11 @@ public sealed class ModEntry : Mod
         }
         if (wateringProbe is not null)
             return;
+        if (slingshotProbe is not null)
+        {
+            slingshotProbe.Update(launchStep == LaunchStep.PrepareFarm && CanRunCommands() && !Game1.fadeToBlack);
+            return;
+        }
         if (pickaxeProbe is not null)
         {
             pickaxeProbe.Update(launchStep == LaunchStep.PrepareFarm && CanRunCommands() && !Game1.fadeToBlack);

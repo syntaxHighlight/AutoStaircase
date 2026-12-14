@@ -17,11 +17,11 @@ internal sealed class PullTracker
     private readonly Dictionary<Debris, PickupWait> waitingUpdates = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Debris, PullProgress> pullProgress = [];
     private readonly HashSet<Debris> pullPauseAttempted = [];
-    private readonly HashSet<Debris> walkAfterPullPause = [];
+    private readonly HashSet<Debris> approachDrops = [];
     private readonly List<Debris> unsettled = [];
     private readonly HashSet<Debris> activeDebris = [];
 
-    internal bool ShouldWalkAfterPullPause(Debris debris) => walkAfterPullPause.Contains(debris);
+    internal bool ShouldApproach(Debris debris) => approachDrops.Contains(debris);
 
     internal static bool HasNativePull(Farmer farmer, Debris debris) =>
         debris.chunksMoveTowardPlayer && ReferenceEquals(debris.player.Value, farmer);
@@ -113,7 +113,7 @@ internal sealed class PullTracker
         {
             Debris debris = unsettled[i];
             if (activeDebris.Contains(debris))
-                retryOnFoot |= walkAfterPullPause.Add(debris);
+                retryOnFoot |= approachDrops.Add(debris);
         }
 
         return false;
@@ -121,7 +121,7 @@ internal sealed class PullTracker
 
     // Replanning may split a sweep, change its ID, or bind new drops to the same stand.
     // Only charge updates actually spent waiting for this particular pile.
-    internal bool HasTimedOut(in LootDrop drop, Point standing, int limit)
+    internal DecisionRules.PickupAction ObserveWait(in LootDrop drop, Point standing)
     {
         Debris debris = drop.Debris;
         if (!waitingUpdates.TryGetValue(debris, out PickupWait wait)
@@ -131,7 +131,10 @@ internal sealed class PullTracker
 
         wait = wait with { Updates = wait.Updates + 1 };
         waitingUpdates[debris] = wait;
-        return wait.Updates >= limit;
+        var action = DecisionRules.StalledPickup(wait.Updates, drop.Required || drop.Special, ShouldApproach(debris));
+        if (action == DecisionRules.PickupAction.Approach)
+            approachDrops.Add(debris);
+        return action;
     }
 
     internal void ForgetDrop(Debris drop)
@@ -139,7 +142,7 @@ internal sealed class PullTracker
         pullProgress.Remove(drop);
         waitingUpdates.Remove(drop);
         pullPauseAttempted.Remove(drop);
-        walkAfterPullPause.Remove(drop);
+        approachDrops.Remove(drop);
     }
 
     internal void Reset()
@@ -147,7 +150,7 @@ internal sealed class PullTracker
         waitingUpdates.Clear();
         pullProgress.Clear();
         pullPauseAttempted.Clear();
-        walkAfterPullPause.Clear();
+        approachDrops.Clear();
         unsettled.Clear();
         activeDebris.Clear();
     }

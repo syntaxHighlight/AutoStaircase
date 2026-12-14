@@ -35,8 +35,7 @@ internal sealed record SwingPickaxeIntent(PickaxeActionNode Node) : FloorIntent
 internal sealed record SweepLootIntent(
     GridPoint TargetTile,
     int[] LootIds,
-    bool MoveThroughToExit,
-    GridPoint? ExitTile) : FloorIntent
+    GridPoint? LeadTile) : FloorIntent
 {
     internal override bool IsMiningActivity => true;
 }

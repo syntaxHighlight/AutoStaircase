@@ -49,7 +49,6 @@ internal sealed class MiningController
     private FloorTransition? pendingTransition;
     private MenuTiming? lastShaftTime, lastLadderTime;
     private Item? heldUpItem;
-    private Mining.ShotRelease? lastBlastShot;
     private ConditionalWeakTable<GameLocation, List<Mining.Pending>>? abandonedExplosions;
     private (MiningGoal Goal, MiningItemPolicy Policy, Dictionary<string, int?> Prices,
         Dictionary<(string Id, int Quality), (int Count, double UnitValue)> Stock, double Seconds, int Ticks)? harvestFloorEntry;
@@ -115,8 +114,6 @@ internal sealed class MiningController
             OnPickaxeHit = HandlePickaxeHit,
             OnVolcanoRockBroken = HandleVolcanoRockBroken,
             GetBombsUsed = GetBombsUsedCurrent,
-            GetLastShot = GetLastShotCurrent,
-            SetLastShot = SetLastShotCurrent,
             IsRejectedStand = IsRejectedStand,
             IsRejectedVolcanoAction = IsRejectedVolcanoAction
         };
@@ -169,10 +166,9 @@ internal sealed class MiningController
 
     internal void Stop(Farmer farmer, string? message = null)
     {
-        // Give up ownership before disposing any selections. A handoff must not change
-        // the player's active slot, cursor, menu or equipment.
-        tools.Reset();
+        // Finish owned draws while their selection still identifies the local tool.
         actionRunner.ResetHard();
+        tools.Reset();
         reflexGate.Reset();
 
         if (currentLocation is not null && activeBlasts.Count > 0)
@@ -199,7 +195,6 @@ internal sealed class MiningController
         tools.Reset();
         reflexGate.Reset();
         abandonedExplosions = null;
-        lastBlastShot = null;
         ClearRun();
     }
 
@@ -447,7 +442,7 @@ internal sealed class MiningController
         // Refresh reusable execution context once for this tick (zero per-frame allocations).
         AtomicExecutionContext execCtx = RefreshExecutionContext(mine, farmer, config, policy, blastThreat);
 
-        // Advance locked substates (active pickaxe swing, chest receipt dismissal, volcano watering charge).
+        // Progress the one interaction that owns input before the busy-player gate.
         if (actionRunner.TickLockedSubstate(execCtx, out AtomicActionResult lockedResult))
         {
             HandleActionResult(farmer, mine, lockedResult);
@@ -567,7 +562,7 @@ internal sealed class MiningController
                 ? HeartbeatTicksFor(currentPlan.PrimaryIntent)
                 : ActiveIntentHeartbeatTicks;
             bool throttledTrigger = ticksSinceReplan >= MinReplanIntervalTicks
-                && (needsReplan || ticksSinceReplan >= heartbeatTicks);
+                && (needsReplan || (!actionRunner.WaitingForLurkApproach && ticksSinceReplan >= heartbeatTicks));
 
             if (immediateTrigger || throttledTrigger)
             {
@@ -788,7 +783,7 @@ internal sealed class MiningController
             _ => config.MinesTargetFloor
         };
 
-        Mining.InventoryStock invStock = Mining.ScanInventoryStock(mine, farmer, stockScratch);
+        Mining.InventoryStock invStock = Mining.ScanInventoryStock(mine, farmer, stockScratch, canLoad: !automaticInventory.RequestsBlocked);
         cachedHasBugKiller = invStock.HasBugKiller;
         reusableExecCtx.HasBugKiller = cachedHasBugKiller;
         int totalBombs = invStock.TotalBombs;
@@ -857,7 +852,6 @@ internal sealed class MiningController
             IsRejectedPickaxe: rejectedPickaxes.Contains,
             AttemptedMonsters: attemptedMonsters,
             GetShaftForecast: shaft => GetShaftForecast(shaft, config.PredictShaftDepth),
-            LastShot: lastBlastShot,
             ValuePerSecond: prices.ValuePerSecond,
             PreScannedStock: invStock,
             PreScannedStockMap: stockScratch,
@@ -876,7 +870,7 @@ internal sealed class MiningController
 
         TimelinePlan plan = timelinePlanner.Plan(
             built.Snapshot,
-            prices,
+            prices.ForStaircaseUse(baseStrategicState, descendFirst, built.Snapshot),
             previousPlannedNodeIds,
             TimelinePlanner.DefaultBudgetMilliseconds);
 
@@ -975,12 +969,15 @@ internal sealed class MiningController
     private bool IsPickupSafeCurrent() =>
         IsPickupSafe(reusableExecCtx.Mine, reusableExecCtx.Farmer, reusableExecCtx.Config);
 
-    private void HandleBlastStarted(Mining.Pending explosion, bool isFindExit)
+    private void HandleBlastStarted(Mining.Pending explosion, BlastBinding binding)
     {
         failedBlastPlans = 0;
         bombsUsed++;
-        if (isFindExit)
+        if (binding.IsFindExit)
             exitSearches++;
+        // Reserve only after a successful placement. Replans during the fuse see the same monster.
+        if (binding.Candidate.DownedMummy is { } mummy)
+            attemptedMonsters.Add(mummy);
         activeBlasts.Add(explosion);
     }
 
@@ -1003,8 +1000,6 @@ internal sealed class MiningController
 
     private void HandleVolcanoRockBroken() => exitSearches++;
     private int GetBombsUsedCurrent() => bombsUsed;
-    private Mining.ShotRelease? GetLastShotCurrent() => lastBlastShot;
-    private void SetLastShotCurrent(Mining.ShotRelease shot) => lastBlastShot = shot;
 
     private void BeginFloor(GameLocation mine, Farmer farmer)
     {
@@ -1170,8 +1165,7 @@ internal sealed class MiningController
 
     private void StopForNight(Farmer farmer)
     {
-        actionRunner.CancelWatering();
-        actionRunner.TryDismissActiveReceipt();
+        actionRunner.PrepareForNight();
         bool inventoryOpen = AutomaticInventory.IsOpen;
         if (!inventoryOpen && (!Context.IsPlayerFree || Game1.isWarping || Game1.fadeToBlack
             || farmer.UsingTool || farmer.isEating || farmer.health <= 0))

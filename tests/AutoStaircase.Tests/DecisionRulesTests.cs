@@ -6,6 +6,45 @@ namespace AutoStaircase.Tests;
 public sealed class DecisionRulesTests
 {
     [Theory]
+    [InlineData(false, false, false, 0, false)]
+    [InlineData(true, false, false, 0, true)]
+    [InlineData(false, true, false, 0, true)]
+    [InlineData(true, true, false, 1, false)]
+    [InlineData(true, true, true, 0, false)]
+    public void MummyFinisherRequiresPurposeAndNoPreviousOrPendingBlast(
+        bool required, bool priority, bool attempted, int pending, bool expected)
+    {
+        Assert.Equal(expected, DecisionRules.ShouldFinishMummy(required, priority, attempted, pending));
+    }
+
+    [Fact]
+    public void LostShorelineAllowsRepeatedRescansAndResetsOnReacquisition()
+    {
+        var wait = new DecisionRules.LurkWait();
+        for (int tick = 0; tick < 299; tick++)
+            Assert.True(wait.Continue(hasApproach: false));
+        Assert.True(wait.Waiting);
+        Assert.True(wait.Continue(hasApproach: true));
+        Assert.False(wait.Waiting);
+
+        for (int tick = 0; tick < 299; tick++)
+            Assert.True(wait.Continue(hasApproach: false));
+        Assert.False(wait.Continue(hasApproach: false));
+    }
+
+    [Theory]
+    [InlineData(false, 60)]
+    [InlineData(true, 180)]
+    public void StalledPickupApproachesOnceBeforeGivingUp(bool special, int limit)
+    {
+        Assert.Equal(DecisionRules.PickupAction.Wait, DecisionRules.StalledPickup(23, special, false));
+        Assert.Equal(DecisionRules.PickupAction.Approach, DecisionRules.StalledPickup(24, special, false));
+        Assert.Equal(DecisionRules.PickupAction.Wait, DecisionRules.StalledPickup(25, special, true));
+        Assert.Equal(DecisionRules.PickupAction.Wait, DecisionRules.StalledPickup(limit - 1, special, true));
+        Assert.Equal(DecisionRules.PickupAction.Skip, DecisionRules.StalledPickup(limit, special, true));
+    }
+
+    [Theory]
     [InlineData(false, 121, true)]
     [InlineData(true, 121, false)]
     [InlineData(true, 0, true)]
@@ -44,26 +83,24 @@ public sealed class DecisionRulesTests
     }
 
     [Theory]
-    [InlineData(double.NegativeInfinity, 10.0, 0)]
-    [InlineData(10.0, 10.0, 0.3)]
-    [InlineData(10.0, 10.1, 0.2)]
-    [InlineData(10.0, 10.299, 0.001)]
-    [InlineData(10.0, 10.3, 0)]
-    [InlineData(10.0, 10.5, 0)]
-    public void TheNextShotWaitsForAFullChargeAfterTheLastRelease(double lastShotTime, double now, double remaining)
+    [InlineData(false, 25, 0.99f, 19, false, false)]
+    [InlineData(false, 18, 1, 20, true, false)]
+    [InlineData(false, 18, 1, 20, false, true)]
+    [InlineData(true, 4, 1, 20, false, false)]
+    [InlineData(true, 5, 0, 4, false, false)]
+    [InlineData(true, 5, 0, 5, true, false)]
+    [InlineData(true, 5, 0, 5, false, true)]
+    public void ShotWaitsForNativeDrawAndReleaseConditions(
+        bool legacy, int dragUpdates, float charge, int armDistance, bool canPlaySound, bool expected)
     {
-        Assert.Equal(remaining, DecisionRules.ShotChargeRemaining(lastShotTime, now, chargeSeconds: 0.3), 8);
+        Assert.Equal(expected, VanillaActionTiming.CanReleaseShot(legacy, dragUpdates, charge, armDistance, canPlaySound));
     }
 
-    [Theory]
-    [InlineData(100, 5)]
-    [InlineData(101, 4)]
-    [InlineData(104, 1)]
-    [InlineData(105, 0)]
-    [InlineData(110, 0)]
-    public void LegacyAimingAllowsTheNextShotAfterFiveNativeUpdates(int currentUpdate, int remaining)
+    [Fact]
+    public void EveryDrawIncludesFreshChargeAndAReleaseUpdate()
     {
-        Assert.Equal(remaining, DecisionRules.LegacyShotUpdatesRemaining(lastShotUpdate: 100, currentUpdate));
+        Assert.Equal(19d / 60, VanillaActionTiming.DrawSeconds(false, 0.3f), 8);
+        Assert.Equal(6d / 60, VanillaActionTiming.DrawSeconds(true, 0.3f), 8);
     }
 
     [Theory]

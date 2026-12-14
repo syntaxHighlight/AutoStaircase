@@ -6,6 +6,16 @@ namespace AutoStaircase.Tests;
 public sealed class AimGeometryTests
 {
     [Fact]
+    public void CursorFitsViewportAndPreservesTheShotHeadingInBothModes()
+    {
+        Assert.Equal((799, 200), ShotGeometry.VisibleCursor(400, 200, 1400, 200, false, 0, 0, 800, 600));
+        Assert.Equal((0, 240), ShotGeometry.VisibleCursor(400, 200, 1400, 200, true, 0, 0, 800, 600));
+        Assert.Equal((400, 139), ShotGeometry.VisibleCursor(400, 200, 400, 250, true, 0, 0, 800, 600));
+        Assert.Null(ShotGeometry.VisibleCursor(90, 200, 800, 200, true, 0, 0, 800, 600));
+        Assert.Null(ShotGeometry.VisibleCursor(400, 200, 400, 200, false, 0, 0, 800, 600));
+    }
+
+    [Fact]
     public void MiningAimsAtTheTargetInsteadOfRoundingToAFixedDirection()
     {
         var (x, y) = ShotGeometry.TargetPixel(10 * 64 + 32, 10 * 64 - 8, 24, 15, sample: 0);

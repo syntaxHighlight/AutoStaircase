@@ -14,7 +14,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
     private readonly Dictionary<string, double> smeltedValues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> geodeValues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> geodePrizes = new(StringComparer.Ordinal);
-    private readonly Lazy<double?> coalPrice = new(ReadCoalPrice);
+    private readonly Dictionary<string, double?> shopPrices = new(StringComparer.Ordinal);
     private Dictionary<string, double>? harvestPrices;
 
     public double Get(string qualifiedId)
@@ -38,9 +38,9 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
             return GetGeodeValue(qualifiedItemId);
 
         if (item is not null && !CanCacheByIdAndQuality(item))
-            return SaleValue(item);
+            return AutomaticValue(item);
 
-        return CachedSaleValue(qualifiedItemId, quality, item);
+        return CachedValue(qualifiedItemId, quality, item);
     }
 
     public double Get(Item item) => Get(item.QualifiedItemId, item.Quality, item);
@@ -70,7 +70,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
     private double DefaultValueById(string qualifiedItemId, int quality) =>
         GeodeValue.Supports(qualifiedItemId)
             ? GetGeodeValue(qualifiedItemId)
-            : CachedSaleValue(qualifiedItemId, quality);
+            : CachedValue(qualifiedItemId, quality);
 
     private double GetGeodeValue(string qualifiedItemId)
     {
@@ -79,7 +79,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
         return value;
     }
 
-    private double CachedSaleValue(string qualifiedItemId, int quality, Item? item = null)
+    private double CachedValue(string qualifiedItemId, int quality, Item? item = null)
     {
         var key = (qualifiedItemId, quality);
         if (!itemValues.TryGetValue(key, out double cached))
@@ -87,7 +87,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
             Item sample = item is not null && item.Quality == quality
                 ? item
                 : ItemRegistry.Create(qualifiedItemId, 1, quality);
-            itemValues.Add(key, cached = SaleValue(sample));
+            itemValues.Add(key, cached = AutomaticValue(sample));
         }
         return cached;
     }
@@ -102,7 +102,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
         && Game1.objectData.TryGetValue(obj.ItemId, out ObjectData? data)
         && obj.Price == data.Price;
 
-    private double SaleValue(Item item)
+    private double AutomaticValue(Item item)
     {
         double raw = Math.Max(0, item.sellToStorePrice(farmer.UniqueMultiplayerID));
         string? barId = item.QualifiedItemId switch
@@ -114,6 +114,8 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
             "(O)909" => "(O)910",
             _ => null
         };
+        if ((barId is not null || item.QualifiedItemId == Coal) && BlacksmithPrice(item.QualifiedItemId) is double price)
+            return price;
         if (barId is null)
             return raw;
 
@@ -185,7 +187,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
     private double GeodePrizeValue(string id)
     {
         if (!geodePrizes.TryGetValue(id, out double value))
-            geodePrizes.Add(id, value = config.ItemValues.GetValueOrDefault(id) ?? CachedSaleValue(id, quality: 0));
+            geodePrizes.Add(id, value = config.ItemValues.GetValueOrDefault(id) ?? CachedValue(id, quality: 0));
         return value;
     }
 
@@ -195,7 +197,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
         if (!DataLoader.Machines(Game1.content).TryGetValue(Furnace, out var furnace)
             || furnace.OutputRules is null || furnace.AdditionalConsumedItems is not { Count: 1 }
             || !ModConfig.ItemMatches(furnace.AdditionalConsumedItems[0].ItemId, Coal)
-            || coalPrice.Value is not double fuel)
+            || (config.ItemValues.GetValueOrDefault(Coal) ?? BlacksmithPrice(Coal)) is not double fuel)
             return 0;
 
         foreach (var rule in furnace.OutputRules)
@@ -217,7 +219,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
                     && ModConfig.ItemMatches(trigger.RequiredItemId, oreId) && trigger.RequiredCount > 0
                     && trigger.Condition is null && trigger.RequiredTags is not { Count: > 0 })
                 {
-                    double barValue = (config.ItemValues.GetValueOrDefault(barId) ?? CachedSaleValue(barId, quality: 0))
+                    double barValue = (config.ItemValues.GetValueOrDefault(barId) ?? CachedValue(barId, quality: 0))
                         * Math.Max(1, output.MinStack);
                     return (barValue - fuel * furnace.AdditionalConsumedItems[0].RequiredCount) / trigger.RequiredCount;
                 }
@@ -227,7 +229,14 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
         return 0;
     }
 
-    private static double? ReadCoalPrice()
+    private double? BlacksmithPrice(string id)
+    {
+        if (!shopPrices.TryGetValue(id, out double? price))
+            shopPrices.Add(id, price = ReadBlacksmithPrice(id));
+        return price;
+    }
+
+    private static double? ReadBlacksmithPrice(string id)
     {
         if (!DataLoader.Shops(Game1.content).TryGetValue("Blacksmith", out var shop) || shop.Currency != 0)
             return null;
@@ -235,7 +244,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
         double? cheapest = null;
         foreach (var listing in shop.Items)
         {
-            if (listing.ItemId is null || !ModConfig.ItemMatches(listing.ItemId, Coal) || listing.Price < 0
+            if (listing.ItemId is null || !ModConfig.ItemMatches(listing.ItemId, id) || listing.Price < 0
                 || listing.IsRecipe || listing.TradeItemId is not null || listing.AvailableStock == 0
                 || listing.AvailableStockModifiers is { Count: > 0 } || listing.RandomItemId is { Count: > 0 }
                 || listing.MinStack > 1 || listing.MaxStack > 1 || listing.StackModifiers is { Count: > 0 }
@@ -244,12 +253,12 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
                 continue;
 
             // The same order as ShopBuilder, without building or synchronizing any shop stock.
-            Item coal = ItemRegistry.Create(Coal);
-            float price = (listing.ApplyProfitMargins ?? shop.ApplyProfitMargins ?? coal.appliesProfitMargins())
+            Item item = ItemRegistry.Create(id);
+            float price = (listing.ApplyProfitMargins ?? shop.ApplyProfitMargins ?? item.appliesProfitMargins())
                 ? (int)(listing.Price * Game1.MasterPlayer.difficultyModifier) : listing.Price;
             if (!listing.IgnoreShopPriceModifiers)
-                price = Utility.ApplyQuantityModifiers(price, shop.PriceModifiers, shop.PriceModifierMode, targetItem: coal);
-            price = Utility.ApplyQuantityModifiers(price, listing.PriceModifiers, listing.PriceModifierMode, targetItem: coal);
+                price = Utility.ApplyQuantityModifiers(price, shop.PriceModifiers, shop.PriceModifierMode, targetItem: item);
+            price = Utility.ApplyQuantityModifiers(price, listing.PriceModifiers, listing.PriceModifierMode, targetItem: item);
 
             int gold = (int)price;
             if (gold >= 0 && (cheapest is null || gold < cheapest))

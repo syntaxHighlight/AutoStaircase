@@ -36,6 +36,33 @@ internal static class ShotGeometry
     internal static (int X, int Y) CursorForTarget(float originX, float originY, int targetX, int targetY, bool legacy) =>
         legacy ? ((int)(2 * originX - targetX), (int)(2 * originY - targetY + OriginLift)) : (targetX, targetY);
 
+    // The cursor must be reachable in the current world viewport. Reverse draw
+    // pivots at the standing pixel, 40 pixels below the projectile origin.
+    internal static (int X, int Y)? VisibleCursor(float originX, float originY, int targetX, int targetY,
+        bool legacy, int left, int top, int width, int height)
+    {
+        var (x, y) = CursorForTarget(originX, originY, targetX, targetY, legacy);
+        int px = (int)originX, py = (int)originY + (legacy ? OriginLift : 0);
+        int dx = x - px, dy = y - py;
+        int right = left + width - 1, bottom = top + height - 1;
+        if (px < left || px > right || py < top || py > bottom || (dx == 0 && dy == 0))
+            return null;
+
+        double distance = Math.Sqrt((double)dx * dx + (double)dy * dy);
+        double scale = legacy ? Math.Max(1, 101 / distance) : 1;
+        if (dx != 0)
+            scale = Math.Min(scale, ((dx > 0 ? right : left) - px) / (double)dx);
+        if (dy != 0)
+            scale = Math.Min(scale, ((dy > 0 ? bottom : top) - py) / (double)dy);
+        if (scale <= 0)
+            return null;
+
+        int dragX = (int)Math.Round(dx * scale), dragY = (int)Math.Round(dy * scale);
+        if (legacy && dragX * dragX + dragY * dragY < 100 * 100)
+            return null;
+        return (px + dragX, py + dragY);
+    }
+
     internal static (int X, int Y) Heading(int deltaX, int deltaY)
     {
         int divisor = Math.Abs(deltaX);

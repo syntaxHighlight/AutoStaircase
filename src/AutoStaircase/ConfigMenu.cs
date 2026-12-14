@@ -136,7 +136,8 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Number("exit-attempts", c => c.FindExitAttempts, (c, v) => c.FindExitAttempts = v, ModConfig.MaximumActionCount);
 
         Section("blasting");
-        Number("bombs-per-floor", c => c.BombsPerFloor, (c, v) => c.BombsPerFloor = v, ModConfig.MaximumActionCount);
+        Number("bombs-per-floor", c => c.BombsPerFloor, (c, v) => c.BombsPerFloor = v,
+            ModConfig.MaximumActionCount, tooltip: "bombs-per-floor-tip");
         Number("pending-explosions", c => c.MaxPendingExplosions, (c, v) => c.MaxPendingExplosions = v,
             ModConfig.MaximumPendingExplosions, min: ModConfig.MinimumPendingExplosions, tooltip: "pending-explosions-tip");
         Number("minimum-bomb-health", c => c.MinimumBombHealth, (c, v) => c.MinimumBombHealth = v,

@@ -70,7 +70,9 @@ internal sealed class TrashProbe(IModHelper helper, IMonitor monitor, string mod
             }
             if (step == Step.EnterMine)
             {
-                if (ready && Game1.currentLocation is MineShaft { mineLevel: 1 })
+                // SMAPI does not forward movement keys to an unfocused game.
+                if (ready && Game1.currentLocation is MineShaft { mineLevel: 1 }
+                    && (mode != "pickup" || Game1.game1.IsActive))
                     Prepare(Game1.player);
                 return;
             }

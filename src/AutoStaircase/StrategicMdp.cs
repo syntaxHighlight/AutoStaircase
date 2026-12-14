@@ -36,7 +36,23 @@ internal readonly record struct ShadowPrices(
     double ValuePerSecond,
     double StaircaseShadowCost,
     double ExtraFloorBonus,
-    double FloorEntryThreshold);
+    double FloorEntryThreshold)
+{
+    internal ShadowPrices ForStaircaseUse(StrategicState state, bool descendFirst, FloorSnapshot floor)
+    {
+        if (floor.StaircasePlacements.Count == 0 || descendFirst || state.Goal == MiningGoal.ReachFloor
+            || state.StaircaseCostOverride > 0 || (floor.IsInfested && floor.SkipInfestedWithStaircase))
+            return this;
+
+        // Surplus today still costs a staircase from tomorrow's stock. Price it at least
+        // like five seconds of harvesting, and don't charge another setup fee to look for an exit.
+        return this with
+        {
+            StaircaseShadowCost = Math.Max(StaircaseShadowCost, 5 * ValuePerSecond),
+            FloorEntryThreshold = floor.HasExistingExit ? FloorEntryThreshold : 0
+        };
+    }
+}
 
 internal sealed class StrategicMdp
 {

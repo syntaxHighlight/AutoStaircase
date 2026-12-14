@@ -41,18 +41,27 @@ internal static class Mining
 
     internal sealed record Candidate(Point Stand, Point Center, Point? Retreat, string ItemId,
         Point ShotTarget = default, Slingshot? ShootingTool = null, Mummy? DownedMummy = null, Point? RouteRock = null,
-        int ShotFlightUpdates = 0);
-
-    internal readonly record struct BlastStart(Pending? Explosion, string Failure, int DamageRequiringHealing = 0,
-        bool AwaitingShotCharge = false, Point? Retreat = null)
+        ExplosiveShotPlanner.ShotImpact? Impact = null, Point[]? ShotStones = null)
     {
-        internal static BlastStart Started(Pending explosion, Point? retreat = null) => new(explosion, "", Retreat: retreat);
-        internal static BlastStart Rejected(string reason) => new(null, reason);
-        internal static BlastStart InsufficientHealth(int healingDamage) =>
-            new(null, "Current health does not meet the post-blast reserve.", healingDamage);
+        internal int EstimatedDamage(Farmer farmer)
+        {
+            if (Retreat.HasValue)
+                return 0;
+            int damage = BlastDamage(farmer, ItemId);
+            return Impact is { } impact ? ExplosiveShotPlanner.ConservativeDamageAtTile(
+                BlastGeometry.RetreatCollisionBaseBox(farmer), Stand, impact, ExplosiveAmmoRadius, damage) : damage;
+        }
     }
 
-    internal readonly record struct ShotRelease(int Update, double Time);
+    internal abstract record BlastStart
+    {
+        internal sealed record Started(Pending Explosion) : BlastStart;
+        internal sealed record Drawing(SlingshotFire Draw) : BlastStart;
+        internal sealed record Rejected(string Reason, int DamageRequiringHealing = 0) : BlastStart;
+        internal sealed record Preparing : BlastStart;
+        internal sealed record Replan : BlastStart;
+        internal sealed record Unconfirmed : BlastStart;
+    }
 
     internal enum ActionState { Working, Exploded, Failed }
 
@@ -319,7 +328,7 @@ internal static class Mining
         }
     }
 
-    internal static InventoryStock ScanInventoryStock(GameLocation mine, Farmer farmer, Dictionary<string, int> output)
+    internal static InventoryStock ScanInventoryStock(GameLocation mine, Farmer farmer, Dictionary<string, int> output, bool canLoad = true)
     {
         output.Clear();
         bool canPlace = CanPlaceBomb(mine, farmer);
@@ -335,15 +344,9 @@ internal static class Mining
         int staircases = 0;
         bool hasBugKiller = false;
 
-        Slingshot? bestTool = null;
-        int bestToolRank = int.MaxValue;
-        int bestToolRounds = 0;
-        int totalLoadedRounds = 0;
-
-        // First pass: single scan over farmer.Items for bombs, loose ammo, staircases, Bug Killer, and loaded slingshots.
         var items = farmer.Items;
+        bool hasSlingshot = false;
         int itemCount = items.Count;
-        bool hasUnloadedSlingshot = false;
         for (int i = 0; i < itemCount; i++)
         {
             Item? item = items[i];
@@ -368,7 +371,7 @@ internal static class Mining
                     megaObj ??= obj;
                     megaCount += obj.Stack;
                 }
-                else if (qid == ExplosiveAmmo)
+                else if (canLoad && qid == ExplosiveAmmo)
                 {
                     looseAmmoObj ??= obj;
                     looseAmmoCount += obj.Stack;
@@ -378,24 +381,8 @@ internal static class Mining
                     staircases += obj.Stack;
                 }
             }
-            else if (item is Slingshot tool && IsShotTool(tool))
-            {
-                int rounds = LoadedRounds(tool);
-                totalLoadedRounds += rounds;
-                if (rounds > 0)
-                {
-                    if (0 < bestToolRank || (0 == bestToolRank && (rounds > bestToolRounds || (rounds == bestToolRounds && i == farmer.CurrentToolIndex))))
-                    {
-                        bestTool = tool;
-                        bestToolRank = 0;
-                        bestToolRounds = rounds;
-                    }
-                }
-                else
-                {
-                    hasUnloadedSlingshot = true;
-                }
-            }
+            else if (item is Slingshot)
+                hasSlingshot = true;
             else if (!hasBugKiller && item is MeleeWeapon { maxDamage.Value: > 0 } weapon
                 && weapon.hasEnchantmentOfType<BugKillerEnchantment>())
             {
@@ -403,24 +390,8 @@ internal static class Mining
             }
         }
 
-        // Only check unloaded slingshots if no loaded slingshot was found and loose explosive ammo exists.
-        if (bestTool is null && hasUnloadedSlingshot && looseAmmoObj is not null)
-        {
-            for (int i = 0; i < itemCount; i++)
-            {
-                if (items[i] is not Slingshot tool || !IsShotTool(tool))
-                    continue;
-                if (LoadedRounds(tool) > 0 || !tool.canThisBeAttached(looseAmmoObj))
-                    continue;
-
-                int rank = tool.attachments[0] is null ? 1 : 2;
-                if (rank < bestToolRank || (rank == bestToolRank && i == farmer.CurrentToolIndex))
-                {
-                    bestTool = tool;
-                    bestToolRank = rank;
-                }
-            }
-        }
+        int totalLoadedRounds = 0;
+        Slingshot? bestTool = hasSlingshot ? SelectShotTool(farmer, looseAmmoObj, out totalLoadedRounds) : null;
 
         int totalBombs = 0;
         if (canPlace)
@@ -467,44 +438,8 @@ internal static class Mining
             hasBugKiller);
     }
 
-    internal static void Stock(GameLocation mine, Farmer farmer, Dictionary<string, int> output,
-        out Slingshot? shotTool, out int totalBombs, out int totalAmmo)
-    {
-        InventoryStock inv = ScanInventoryStock(mine, farmer, output);
-        shotTool = inv.ShotTool;
-        totalBombs = inv.TotalBombs;
-        totalAmmo = inv.TotalAmmo;
-    }
-
-    internal static bool HasUsableExplosive(GameLocation mine, Farmer farmer, ModConfig config, int remaining, int planningHealth)
-    {
-        if (remaining <= 0)
-            return false;
-
-        if (CanPlaceBomb(mine, farmer))
-        {
-            for (int i = 0; i < BlastTypes.Length; i++)
-            {
-                string id = BlastTypes[i].Id;
-                if (id != ExplosiveAmmo && FindBomb(farmer, id) is not null)
-                    return true;
-            }
-        }
-
-        return FindAvailableExplosiveSlingshot(farmer, config, planningHealth) is not null;
-    }
-
-    internal static Slingshot? FindAvailableExplosiveSlingshot(Farmer farmer, ModConfig config, int planningHealth)
-    {
-        if (!CanPlanBlastDamage(farmer.health, planningHealth, BlastDamage(farmer, ExplosiveAmmoRadius), config.MinimumBombHealth))
-            return null;
-
-        StardewObject? looseAmmo = FindBomb(farmer, ExplosiveAmmo);
-        return SelectShotTool(farmer, looseAmmo, out _);
-    }
-
     internal static Candidate? PlanMummyBlast(GameLocation mine, Farmer farmer, RouteMap routes, ModConfig config,
-        Mummy mummy, int planningHealth)
+        Mummy mummy, int planningHealth, Slingshot? tool)
     {
         if (!IsDownedMummyAvailable(mine, mummy))
             return null;
@@ -512,8 +447,10 @@ internal static class Mining
         if (PlanMummyPlacedBomb(mine, farmer, routes, config, mummy, planningHealth, out Candidate? needsHealing) is { } placed)
             return placed;
 
-        Candidate? shot = PlanMummyShot(mine, farmer, routes, config, mummy, planningHealth);
-        return shot is not null && DecisionRules.CanAcceptDamage(farmer.health, BlastDamage(farmer, ExplosiveAmmoRadius), config.MinimumBombHealth)
+        if (tool is null)
+            return needsHealing;
+        Candidate? shot = PlanMummyShot(mine, farmer, routes, config, mummy, planningHealth, tool);
+        return shot is not null && DecisionRules.CanAcceptDamage(farmer.health, shot.EstimatedDamage(farmer), config.MinimumBombHealth)
             ? shot : needsHealing ?? shot;
     }
 
@@ -534,9 +471,8 @@ internal static class Mining
                 continue;
 
             int damage = BlastDamage(farmer, radius);
-            bool canTakeDamage = DecisionRules.CanAcceptDamage(farmer.health, damage, config.MinimumBombHealth);
-            bool canPlanDamage = CanPlanBlastDamage(farmer.health, planningHealth, damage, config.MinimumBombHealth);
-            bool preferNoRetreat = canTakeDamage || (config.AllowTankBombs && canPlanDamage);
+            bool preferNoRetreat = damage == 0 || (config.AllowTankBombs
+                && DecisionRules.CanAcceptDamage(farmer.health, damage, config.MinimumBombHealth));
 
             for (int o = 0; o < PlacementOffsets.Length; o++)
             {
@@ -559,7 +495,7 @@ internal static class Mining
                     Point? retreat = preferNoRetreat ? null : FindRetreat(routes, farmer, stand, center, radius);
                     if (preferNoRetreat || retreat is not null)
                         return new Candidate(stand, center, retreat, id, DownedMummy: mummy);
-                    if (canPlanDamage)
+                    if (config.AllowTankBombs && DecisionRules.CanAcceptDamage(planningHealth, damage, config.MinimumBombHealth))
                         needsHealing ??= new Candidate(stand, center, null, id, DownedMummy: mummy);
                 }
             }
@@ -569,11 +505,8 @@ internal static class Mining
     }
 
     private static Candidate? PlanMummyShot(GameLocation mine, Farmer farmer, RouteMap routes, ModConfig config,
-        Mummy mummy, int planningHealth)
+        Mummy mummy, int planningHealth, Slingshot tool)
     {
-        if (FindAvailableExplosiveSlingshot(farmer, config, planningHealth) is not { } tool)
-            return null;
-
         int maxWalk = (mummy.reviveTimer.Value - MummyShotMargin - 1) / MummyWalkMillisecondsPerTile;
         var impacts = new HashSet<Point>();
         var orderedImpacts = new List<Point>();
@@ -594,9 +527,11 @@ internal static class Mining
         foreach (var (stand, aim, impact, distance) in ExplosiveShotPlanner.FindShotOptions(mine, farmer, tool, routes,
             orderedImpacts, SlingshotFire.RangeTiles, maxWalk))
         {
-            var shot = new Candidate(stand, impact.Center, null, ExplosiveAmmo, aim, tool, mummy, ShotFlightUpdates: impact.FlightUpdates);
-            if (impacts.Contains(impact.Center)
-                && (impact.SecondaryCenter is not Point altImpact || impacts.Contains(altImpact))
+            if (!impacts.Contains(impact.Center) || (impact.SecondaryCenter is Point alt && !impacts.Contains(alt)))
+                continue;
+            var shot = new Candidate(stand, impact.Center, null, ExplosiveAmmo, aim, tool, mummy, Impact: impact);
+            int damage = shot.EstimatedDamage(farmer);
+            if ((damage == 0 || (config.AllowTankBombs && DecisionRules.CanAcceptDamage(planningHealth, damage, config.MinimumBombHealth)))
                 && mummy.reviveTimer.Value > MummyShotTime(shot) + distance * MummyWalkMillisecondsPerTile)
                 return shot;
         }
@@ -612,7 +547,8 @@ internal static class Mining
         && candidate.DownedMummy is { } mummy && mummy.reviveTimer.Value > MummyShotMargin && mummy.isInvincible();
 
     private static double MummyShotTime(Candidate shot) =>
-        Math.Max(MummyShotMargin, ExplosiveShotPlanner.ShotSeconds(shot.ShotFlightUpdates) * 1000);
+        Math.Max(MummyShotMargin, (ExplosiveShotPlanner.DrawSeconds(shot.ShootingTool!)
+            + ShotGeometry.FlightSeconds(shot.Impact!.Value.FlightUpdates, ExplosiveShotPlanner.FixedFrameSeconds)) * 1000);
 
     internal static StardewObject? FindBomb(Farmer farmer, string id)
     {
@@ -760,9 +696,6 @@ internal static class Mining
     internal static bool SameApproach(Point first, Point second) =>
         Math.Abs(first.X - second.X) + Math.Abs(first.Y - second.Y) < 2;
 
-    internal static bool CanPlanBlastDamage(int currentHealth, int planningHealth, int damage, int reserve) =>
-        DecisionRules.CanAcceptDamage(damage > 0 ? planningHealth : currentHealth, damage, reserve);
-
     internal static int OverlapHealth(Farmer farmer, IReadOnlyList<Pending> pending)
     {
         int totalDamage = 0;
@@ -815,36 +748,37 @@ internal static class Mining
     }
 
     internal static BlastStart TryStart(ToolControls controls, AutomaticInventory inventory, GameLocation mine, Farmer farmer, Candidate candidate, ModConfig config,
-        Func<Point, int?> retreatDistance, bool findExit, IReadOnlyList<Pending> pending, ShotRelease? lastShot,
+        Func<Point, int?> retreatDistance, bool findExit, IReadOnlyList<Pending> pending, SlingshotFire? draw,
         MiningValue? valuation = null, RouteMap? retreatRoutes = null)
     {
         if (farmer.currentLocation != mine || farmer.TilePoint != candidate.Stand
-            || !farmer.CanMove || farmer.UsingTool || farmer.isEating || Game1.eventUp)
-            return BlastStart.Rejected("The player is no longer ready at the planned standing tile.");
+            || (draw is null ? !farmer.CanMove || farmer.UsingTool : candidate.ItemId != ExplosiveAmmo || !draw.CanContinue)
+            || farmer.isEating || Game1.eventUp)
+            return new BlastStart.Rejected("The player is no longer ready at the planned standing tile.");
         if (pending.Count >= config.MaxPendingExplosions)
-            return BlastStart.Rejected("The concurrent explosive limit has been reached.");
+            return new BlastStart.Rejected("The concurrent explosive limit has been reached.");
 
         int radius = BlastRadius(candidate.ItemId);
         if (findExit && !candidate.RouteRock.HasValue && !CanBlastForExit(mine))
-            return BlastStart.Rejected("Blasts can no longer open an exit on this floor.");
+            return new BlastStart.Rejected("Blasts can no longer open an exit on this floor.");
 
         Point shotCursor = default;
-        int earliestFlightUpdates = 0;
         ExplosiveShotPlanner.ShotImpact? shotImpact = null;
         if (candidate.ItemId == ExplosiveAmmo)
         {
-            if (candidate.ShootingTool is not { } tool || !IsShotTool(tool))
-                return BlastStart.Rejected("The planned slingshot is no longer available.");
+            if (candidate.ShootingTool is not { } tool || !SlingshotFire.Supports(tool))
+                return new BlastStart.Rejected("The planned slingshot is no longer available.");
 
             Vector2 origin = tool.GetShootOrigin(farmer);
-            shotCursor = ExplosiveShotPlanner.ShotAim(origin, candidate.ShotTarget);
-            if (ExplosiveShotPlanner.FindImpact(mine, farmer, tool, origin, shotCursor, SlingshotFire.RangeTiles) is not { } impact
+            if (ExplosiveShotPlanner.VisibleAim(origin, candidate.ShotTarget) is not Point cursor
+                || ExplosiveShotPlanner.FindImpact(mine, farmer, tool, origin, cursor, SlingshotFire.RangeTiles) is not { } impact
+                || impact.Center != candidate.Center || impact.SecondaryCenter != candidate.Impact?.SecondaryCenter
                 || !mine.isTileOnMap(impact.Center.ToVector2()))
-                return BlastStart.Rejected("The shot has no reliable first collision from the actual position.");
+                return new BlastStart.Rejected("The shot has no reliable first collision from the actual position.");
 
+            shotCursor = cursor;
             shotImpact = impact;
-            candidate = candidate with { Center = impact.Center, ShotFlightUpdates = impact.FlightUpdates };
-            earliestFlightUpdates = impact.EarliestFlightUpdates;
+            candidate = candidate with { Impact = impact };
         }
 
         int fullDamage = BlastDamage(farmer, radius);
@@ -852,8 +786,10 @@ internal static class Mining
             ? ExplosiveShotPlanner.ConservativeDamage(farmer.GetBoundingBox(), imp, radius, fullDamage)
             : candidate.Retreat is null ? fullDamage : 0;
 
+        if (shotImpact.HasValue && selfDamage > 0 && !config.AllowTankBombs)
+            return new BlastStart.Rejected("The shot would hit the player.");
         if (pending.Count > 0 && !CanStartWithPending(farmer, candidate, config, pending, selfDamage))
-            return BlastStart.Rejected("This blast cannot safely start while another explosion is pending.");
+            return new BlastStart.Rejected("This blast cannot safely start while another explosion is pending.");
 
         Point[] covered = [];
         if (candidate.DownedMummy is { } mummy)
@@ -863,20 +799,31 @@ internal static class Mining
                 || !mummy.TakesDamageFromHitbox(BlastGeometry.BlastDamageArea(candidate.Center, radius))
                 || (shotImpact?.SecondaryCenter is Point altCenter
                     && !mummy.TakesDamageFromHitbox(BlastGeometry.BlastDamageArea(altCenter, radius))))
-                return BlastStart.Rejected("The downed mummy is no longer a valid blast target.");
+                return new BlastStart.Rejected("The downed mummy is no longer a valid blast target.");
         }
         else
         {
             Dictionary<Point, double> stones = ScanStoneValues(mine, farmer, config, findExit: true, pickaxeOnly: false, valuation: valuation);
             for (int i = 0; i < pending.Count; i++)
                 pending[i].ReserveCoveredStones(stones);
+            // A teammate can remove the valuable part of a cluster while the
+            // wall and a few ordinary stones remain. Reprice the changed plan.
+            if (candidate.ShotStones is { } planned)
+            {
+                foreach (Point tile in planned)
+                {
+                    if (!stones.ContainsKey(tile))
+                        return new BlastStart.Replan();
+                }
+            }
+
             Point[] offsets = BlastGeometry.BlastOffsets(radius);
             int mapHeight = mine.Map.GetLayer("Back").LayerHeight;
             covered = shotImpact is { SecondaryCenter: not null } dualImpact
                 ? ExplosiveShotPlanner.ConservativeCoveredStones(dualImpact, radius, offsets, mapHeight, stones, out _)
                 : BlastGeometry.CoveredStones(candidate.Center, radius, offsets, mapHeight, stones);
             if (covered.Length == 0)
-                return BlastStart.Rejected("The blast area no longer covers any breakable stones.");
+                return new BlastStart.Rejected("The blast area no longer covers any breakable stones.");
 
             if (candidate.RouteRock is Point routeRock)
             {
@@ -890,7 +837,7 @@ internal static class Mining
                     }
                 }
                 if (!hitsRock)
-                    return BlastStart.Rejected("The blast area no longer covers the blocking rock.");
+                    return new BlastStart.Rejected("The blast area no longer covers the blocking rock.");
             }
         }
 
@@ -905,34 +852,47 @@ internal static class Mining
                     ? FindRetreat(retreatRoutes, farmer, candidate.Stand, candidate.Center, radius)
                     : FindRetreatFromDistances(farmer, candidate.Stand, candidate.Center, radius, maxSteps, retreatDistance);
                 if (effectiveRetreat is null)
-                    return BlastStart.Rejected("The planned retreat tile is no longer reachable before detonation.");
+                    return new BlastStart.Rejected("The planned retreat tile is no longer reachable before detonation.");
             }
         }
 
         int damageToTank = effectiveRetreat is null ? selfDamage : 0;
-        BlastStart? healthFailure = damageToTank > 0
+        BlastStart.Rejected? healthFailure = damageToTank > 0
             && !DecisionRules.CanAcceptDamage(farmer.health, damageToTank, config.MinimumBombHealth)
-            ? BlastStart.InsufficientHealth(pending.Count == 0 ? damageToTank : 0)
+            ? new BlastStart.Rejected("Current health does not meet the post-blast reserve.", pending.Count == 0 ? damageToTank : 0)
             : null;
-        if (candidate.ItemId == ExplosiveAmmo)
-            return TryFire(controls, inventory, mine, farmer, candidate, shotCursor, radius, covered, healthFailure,
-                earliestFlightUpdates, shotImpact?.SecondaryCenter);
+        if (shotImpact is { } verified)
+        {
+            if (healthFailure is not null)
+                return healthFailure;
+            if (draw is null)
+                return BeginDraw(controls, inventory, farmer, candidate.ShootingTool!, shotCursor);
+            if (!draw.Matches(candidate.ShootingTool!, shotCursor))
+                return new BlastStart.Rejected("The selected tool or aim changed during the draw.");
+
+            Projectile? shot = draw.Release();
+            return shot is null ? new BlastStart.Unconfirmed()
+                : new BlastStart.Started(new Pending(mine, candidate.Center, radius, covered, shot,
+                    requireStoneBreak: candidate.DownedMummy is null, flightUpdates: verified.FlightUpdates,
+                    earliestFlightUpdates: verified.EarliestFlightUpdates, secondaryCenter: verified.SecondaryCenter,
+                    isMummyBlast: candidate.DownedMummy is not null, isObstacleBlast: candidate.RouteRock.HasValue));
+        }
 
         if (FindSlot(farmer, item => item?.QualifiedItemId == candidate.ItemId) is not int slot
             || farmer.Items[slot] is not StardewObject bomb)
-            return BlastStart.Rejected("The planned bomb is no longer in the inventory.");
+            return new BlastStart.Rejected("The planned bomb is no longer in the inventory.");
 
         Point pixel = candidate.Center * new Point(TileSize);
         if (!Utility.playerCanPlaceItemHere(mine, bomb, pixel.X, pixel.Y, farmer))
-            return BlastStart.Rejected("The game would not allow placement at the planned tile.");
+            return new BlastStart.Rejected("The game would not allow placement at the planned tile.");
         if (healthFailure is { } blocked)
             return blocked;
 
         if (!controls.TryHold(farmer, bomb) || !ReferenceEquals(farmer.ActiveObject, bomb))
-            return BlastStart.Rejected("The bomb is not in hand.");
+            return new BlastStart.Rejected("The bomb is not in hand.");
 
         if (!bomb.placementAction(mine, pixel.X, pixel.Y, farmer))
-            return BlastStart.Rejected("The game's bomb placement action did not place the bomb.");
+            return new BlastStart.Rejected("The game's bomb placement action did not place the bomb.");
 
         // The normal placement helper reports a handled input even if placementAction failed.
         farmer.reduceActiveItemByOne();
@@ -950,39 +910,33 @@ internal static class Mining
             }
         }
 
-        return BlastStart.Started(new Pending(mine, candidate.Center, radius, covered, fuse: fuse,
+        return new BlastStart.Started(new Pending(mine, candidate.Center, radius, covered, fuse: fuse,
             requireStoneBreak: candidate.DownedMummy is null, requiresRetreat: effectiveRetreat is not null,
-            isMummyBlast: candidate.DownedMummy is not null, isObstacleBlast: candidate.RouteRock.HasValue), effectiveRetreat);
+            isMummyBlast: candidate.DownedMummy is not null, isObstacleBlast: candidate.RouteRock.HasValue));
     }
 
-    private static BlastStart TryFire(ToolControls controls, AutomaticInventory inventory, GameLocation mine, Farmer farmer, Candidate candidate, Point cursor,
-        int radius, Point[] covered, BlastStart? healthFailure, int earliestFlightUpdates, Point? secondaryCenter)
+    private static BlastStart BeginDraw(ToolControls controls, AutomaticInventory inventory, Farmer farmer,
+        Slingshot tool, Point cursor)
     {
-        Slingshot tool = candidate.ShootingTool!;
         if (FindSlot(farmer, item => ReferenceEquals(item, tool)) is not int slot)
-            return BlastStart.Rejected("The planned slingshot is no longer available.");
-
-        if (healthFailure is { } blocked)
-            return blocked;
+            return new BlastStart.Rejected("The planned slingshot is no longer available.");
 
         if (LoadedRounds(tool) == 0)
         {
-            if (FindBomb(farmer, ExplosiveAmmo) is not { } ammo || !tool.canThisBeAttached(ammo)
-                || !inventory.RequestLoad(farmer, tool, ammo))
-                return BlastStart.Rejected("Cannot queue explosive ammo loading.");
-            return new BlastStart(null, "", AwaitingShotCharge: true);
+            if (inventory.RequestsBlocked)
+                return new BlastStart.Replan();
+            if (FindBomb(farmer, ExplosiveAmmo) is not { } ammo || !inventory.RequestLoad(farmer, tool, ammo))
+                return new BlastStart.Rejected("Cannot queue explosive ammo loading.");
+            return new BlastStart.Preparing();
         }
 
-        using var selection = controls.TrySelect(farmer, slot, tool);
+        var selection = controls.TrySelect(farmer, slot, tool);
         if (selection is null)
-            return BlastStart.Rejected("The slingshot is no longer available for this action.");
+            return controls.ChangedSelectionThisTick ? new BlastStart.Preparing()
+                : new BlastStart.Rejected("The slingshot is no longer available for this action.");
 
-        Projectile? shot = SlingshotFire.TryFire(mine, selection, cursor, candidate.ShotTarget.ToVector2());
-        return shot is null ? BlastStart.Rejected("The slingshot action did not launch a projectile.")
-            : BlastStart.Started(new Pending(mine, candidate.Center, radius, covered, shot,
-                requireStoneBreak: candidate.DownedMummy is null, flightUpdates: candidate.ShotFlightUpdates,
-                earliestFlightUpdates: earliestFlightUpdates, secondaryCenter: secondaryCenter,
-                isMummyBlast: candidate.DownedMummy is not null, isObstacleBlast: candidate.RouteRock.HasValue));
+        return SlingshotFire.Begin(selection, cursor) is { } draw
+            ? new BlastStart.Drawing(draw) : new BlastStart.Rejected("Native draw did not start.");
     }
 
     internal static Candidate? RefreshShotTool(Farmer farmer, Candidate candidate)
@@ -991,7 +945,7 @@ internal static class Mining
             return candidate;
 
         StardewObject? looseAmmo = FindBomb(farmer, ExplosiveAmmo);
-        if (candidate.ShootingTool is { } tool && IsShotTool(tool)
+        if (candidate.ShootingTool is { } tool && SlingshotFire.Supports(tool)
             && (LoadedRounds(tool) > 0 || (looseAmmo is not null && tool.canThisBeAttached(looseAmmo)))
             && FindSlot(farmer, item => ReferenceEquals(item, tool)) is not null)
             return candidate;
@@ -1000,7 +954,7 @@ internal static class Mining
         return replacement is null ? null : candidate with { ShootingTool = replacement };
     }
 
-    internal static Slingshot? SelectShotTool(Farmer farmer, StardewObject? looseAmmo, out int loadedRounds)
+    private static Slingshot? SelectShotTool(Farmer farmer, StardewObject? looseAmmo, out int loadedRounds)
     {
         loadedRounds = 0;
         Slingshot? best = null;
@@ -1008,7 +962,7 @@ internal static class Mining
         int bestRounds = 0;
         for (int slot = 0; slot < farmer.Items.Count; slot++)
         {
-            if (farmer.Items[slot] is not Slingshot tool || !IsShotTool(tool))
+            if (farmer.Items[slot] is not Slingshot tool || !SlingshotFire.Supports(tool))
                 continue;
 
             StardewObject? ammo = tool.attachments[0];
@@ -1029,7 +983,12 @@ internal static class Mining
         return best;
     }
 
-    private static bool IsShotTool(Slingshot tool) => SlingshotFire.Available && !tool.CanAutoFire() && tool.attachments.Count == 1;
+    internal static double ShotActionSeconds(Farmer farmer, Slingshot tool, ModConfig config)
+    {
+        double loading = LoadedRounds(tool) > 0 ? 0 : MenuBatch.Cost(tool.attachments[0] is null ? 2 : 3,
+            false, !StardewModdingAPI.Context.IsMultiplayer, config.TimePreference, rightClicks: 1);
+        return loading + ToolControls.SelectionSeconds(farmer, tool) + ExplosiveShotPlanner.DrawSeconds(tool);
+    }
 
     private static int LoadedRounds(Slingshot tool) => tool.attachments[0] is { QualifiedItemId: ExplosiveAmmo, Stack: > 0 } ammo
         ? ammo.Stack : 0;

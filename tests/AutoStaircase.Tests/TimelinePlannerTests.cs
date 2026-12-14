@@ -37,6 +37,36 @@ public sealed class TimelinePlannerTests
     }
 
     [Fact]
+    public void HarvestingWithSurplusStairsWalksToNearbyExitAndMinesProfitableOre()
+    {
+        var state = new StrategicState(DungeonKind.SkullCavern, MiningGoal.MaxValue, 0, 1200, 2500, 30, 100, 500, 0, 0, 0, 0);
+        var surplus = StandardPrices with { StaircaseShadowCost = 0 };
+        var stairs = new[] { new StaircasePlacementNode(new GridPoint(0, 1), default) };
+        var nearby = new GridPoint(5, 0);
+        var floor = new FloorSnapshot
+        {
+            HasExistingExit = true,
+            Exits = [new ExitNode(1, nearby, nearby, false, false, 1, true, 0)],
+            StaircasePlacements = stairs,
+            MoveTilesPerSecond = 5
+        };
+        var planner = new TimelinePlanner();
+        Assert.IsType<PlaceStaircaseIntent>(planner.Plan(floor, surplus).PrimaryIntent);
+        Assert.IsType<TakeExitIntent>(planner.Plan(floor, surplus.ForStaircaseUse(state, false, floor)).PrimaryIntent);
+        Assert.Equal(surplus, surplus.ForStaircaseUse(state, true, floor));
+        Assert.Equal(surplus, surplus.ForStaircaseUse(state with { Goal = MiningGoal.ReachFloor }, false, floor));
+
+        var ore = new FloorSnapshot
+        {
+            StaircasePlacements = stairs,
+            StoneValues = [200],
+            Pickaxes = [new PickaxeActionNode(2, new GridPoint(1, 0), default, 1, 0.2, 200, 0, 0, false, 0, false, false)]
+        };
+        Assert.IsType<PlaceStaircaseIntent>(planner.Plan(ore, surplus).PrimaryIntent);
+        Assert.IsType<SwingPickaxeIntent>(planner.Plan(ore, surplus.ForStaircaseUse(state, false, ore)).PrimaryIntent);
+    }
+
+    [Fact]
     public void StaircaseAddsOnePlacementUpdatePlusSelectionBeforeSharedDescent()
     {
         var adjacent = new GridPoint(1, 0);
@@ -156,12 +186,27 @@ public sealed class TimelinePlannerTests
         var sweep = Assert.IsType<SweepLootIntent>(plan.PrimaryIntent);
         Assert.Equal(origin, sweep.TargetTile);
         Assert.Equal(expectedCount, sweep.LootIds.Length);
-        Assert.Equal(expectedCount == 2, sweep.MoveThroughToExit);
+        Assert.Equal(expectedCount == 2 ? exit : new GridPoint(secondX, 0), sweep.LeadTile);
         if (expectedCount == 1)
-        {
             Assert.Equal(1, sweep.LootIds[0]);
-            Assert.Null(sweep.ExitTile);
-        }
+    }
+
+    [Fact]
+    public void PickupLeadsTowardNextMiningStandWithoutTargetingTheRock()
+    {
+        var stand = new GridPoint(4, 0);
+        var exit = new GridPoint(8, 0);
+        var plan = new TimelinePlanner().Plan(new FloorSnapshot
+        {
+            PickupTilesResolved = true,
+            Loot = [new LootClusterNode(1, default, 900, true, true, true, 0.3, true, true)],
+            StoneValues = [1000],
+            Pickaxes = [new PickaxeActionNode(2, new GridPoint(4, 1), stand, 1, 0.2, 1000, 0, 0, false, 0, false, false)],
+            HasExistingExit = true,
+            Exits = [new ExitNode(3, exit, exit, false, false, 1, true, 0)]
+        }, StandardPrices, budgetMilliseconds: 20);
+
+        Assert.Equal(stand, Assert.IsType<SweepLootIntent>(plan.PrimaryIntent).LeadTile);
     }
 
     [Fact]
@@ -1270,8 +1315,7 @@ public sealed class TimelinePlannerTests
 
         TimelinePlan skullPlan = planner.Plan(skullSnapshot, StandardPrices);
         var skullSweep = Assert.IsType<SweepLootIntent>(skullPlan.PrimaryIntent);
-        Assert.True(skullSweep.MoveThroughToExit);
-        Assert.Equal(passableExitStand, skullSweep.ExitTile);
+        Assert.Equal(passableExitStand, skullSweep.LeadTile);
 
         var blockedWarpTile = new GridPoint(8, 0);
         var passableWarpStand = new GridPoint(7, 0);
@@ -1299,8 +1343,7 @@ public sealed class TimelinePlannerTests
 
         TimelinePlan volcanoPlan = planner.Plan(volcanoSnapshot, StandardPrices);
         var volcanoSweep = Assert.IsType<SweepLootIntent>(volcanoPlan.PrimaryIntent);
-        Assert.True(volcanoSweep.MoveThroughToExit);
-        Assert.Equal(passableWarpStand, volcanoSweep.ExitTile);
+        Assert.Equal(passableWarpStand, volcanoSweep.LeadTile);
     }
 
     [Fact]
@@ -1422,12 +1465,12 @@ public sealed class TimelinePlannerTests
     }
 
     [Fact]
-    public void DownedMummyAndObstacleBlastsAreSelectedOnFloorWithExistingExit()
+    public void PriorityMummyAndMandatoryObstacleBlastsAreSelectedOnFloorWithExistingExit()
     {
         var planner = new TimelinePlanner();
         var exitAtFeet = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, false, 1.0, true, 0) };
 
-        // 1. Downed mummy finisher blast with explicit BonusValue + IsMandatory (no GuaranteedExit hack).
+        // An optional priority finisher must pay for itself.
         var mummyBlast = new BlastActionNode(
             Id: 701,
             Center: new GridPoint(2, 0),
@@ -1447,7 +1490,7 @@ public sealed class TimelinePlannerTests
             GuaranteedExit: false,
             CanOverlapFuse: true,
             BonusValue: 3500.0,
-            IsMandatory: true);
+            IsMandatory: false);
 
         var mummySnapshot = new FloorSnapshot
         {
@@ -1465,8 +1508,17 @@ public sealed class TimelinePlannerTests
         Assert.Equal(701, mummyIntent.Blast.Id);
         Assert.True(mummyPlan.ExpectedScore > mummyPlan.BaselineExitScore);
 
-        // 2. Chest/main-path obstacle blast with explicit BonusValue + IsMandatory on floor with existing exit.
-        var obstacleBlast = mummyBlast with { Id = 702, BonusValue = 5000.0 };
+        var infested = new FloorSnapshot
+        {
+            IsInfested = true,
+            MustClearMonsters = true,
+            Stock = mummySnapshot.Stock,
+            Blasts = [mummyBlast with { BonusValue = 0, IsMandatory = true }],
+            DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
+        };
+        Assert.IsType<PlaceBombIntent>(planner.Plan(infested, StandardPrices).PrimaryIntent);
+
+        var obstacleBlast = mummyBlast with { Id = 702, BonusValue = 5000.0, IsMandatory = true };
         var obstacleSnapshot = new FloorSnapshot
         {
             PlayerTile = new GridPoint(0, 0),

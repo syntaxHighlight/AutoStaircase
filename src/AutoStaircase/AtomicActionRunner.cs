@@ -213,13 +213,11 @@ internal sealed class AtomicExecutionContext
     public BlastThreatSummary BlastThreat { get; set; }
     public HashSet<Debris> ChestRewards { get; init; } = null!;
     public Func<bool> IsPickupSafe { get; init; } = null!;
-    public Action<Mining.Pending, bool> OnBlastStarted { get; init; } = null!;
+    public Action<Mining.Pending, BlastBinding> OnBlastStarted { get; init; } = null!;
     public Action<FloorTransition> OnTransitionStarted { get; init; } = null!;
     public Action<PickaxePurpose> OnPickaxeHit { get; init; } = null!;
     public Action OnVolcanoRockBroken { get; init; } = null!;
     public Func<int> GetBombsUsed { get; init; } = null!;
-    public Func<Mining.ShotRelease?> GetLastShot { get; init; } = null!;
-    public Action<Mining.ShotRelease> SetLastShot { get; init; } = null!;
     public Func<Point, bool> IsRejectedStand { get; init; } = static _ => false;
     public Func<(VolcanoTraversal.ActionKind, Point, Point), bool> IsRejectedVolcanoAction { get; init; } = static _ => false;
     public bool SingleDescent { get; set; }
@@ -230,31 +228,37 @@ internal sealed class AtomicActionRunner
 {
     private const int MapChangeTimeout = 180;
     private const int ClearMonsterIdleLimit = 24;
-    private const int PickupTimeout = 180;
     private const int TreasureTimeout = 480;
     private const int StardropTreasureTimeout = 1020;
     private const int MaxSwingsPerPickaxeIntent = 12;
 
     private struct PickaxeState
     {
-        public ToolSwing? ActiveSwing;
         public float ObstacleBeforeHit;
         public int ObstacleFallUpdates;
         public int SwingsInIntent;
     }
 
-    private struct ChestState
+    // At most one interaction owns input across updates. Capture its original
+    // binding here, so a planner snapshot can't redirect an in-progress action.
+    private abstract record LockedAction;
+    private sealed record Swing(ToolSwing Tool) : LockedAction;
+    private sealed record Drawing(SlingshotFire Draw, BlastBinding Binding) : LockedAction;
+    private sealed record Receiving(TreasureReceipt Receipt, TreasureChest Reward, MenuTiming Predicted) : LockedAction
     {
-        public TreasureReceipt? ActiveReceipt;
+        public readonly long Started = Stopwatch.GetTimestamp();
         public int WaitUpdates;
-        public long Started;
         public double GameSeconds;
+    }
+
+    private sealed record MapChange(VolcanoTraversal.Action Action) : LockedAction
+    {
+        public VolcanoTraversal.WateringCharge? Charge;
+        public int WaitUpdates;
     }
 
     private struct VolcanoState
     {
-        public VolcanoTraversal.WateringCharge? ActiveWaterCharge;
-        public bool AwaitingMapChange;
         public int WaitUpdates;
         public FloorTransition.Volcano? ArmedWarp;
     }
@@ -271,6 +275,8 @@ internal sealed class AtomicActionRunner
         public FloorCombat? Tracker;
         public Point Approach;
         public int RescanTicks;
+        public Point? BlockedStand;
+        public int RetryStandAt;
     }
 
     private readonly IMonitor monitor;
@@ -281,7 +287,7 @@ internal sealed class AtomicActionRunner
     // Intent-scoped sub-states for multi-tick atomic interactions
     private ToolSwing? settlingSwing;
     private PickaxeState pickaxeState;
-    private ChestState chestState;
+    private LockedAction? locked;
     private VolcanoState volcanoState;
     private PlacedLadderState placedLadderState;
     private CombatState combatState;
@@ -306,6 +312,7 @@ internal sealed class AtomicActionRunner
     private MenuTiming? measuredReceipt;
     internal bool HasSettlingSwing => settlingSwing is not null;
     internal bool IsTransitionLocked => placedLadderState.Awaiting || volcanoState.ArmedWarp is not null;
+    internal bool WaitingForLurkApproach => combatState.Tracker?.LurkWait?.Waiting == true;
     internal Monster? FocusMonster
     {
         get
@@ -364,18 +371,9 @@ internal sealed class AtomicActionRunner
     internal void ResetHard()
     {
         measuredReceipt = null;
-        volcanoState.ActiveWaterCharge?.Cancel();
-        pickaxeState.ActiveSwing?.Reset();
+        ReleaseAll();
         settlingSwing?.Reset();
         settlingSwing = null;
-        pickaxeState = default;
-        chestState = default;
-        volcanoState = default;
-        placedLadderState = default;
-        combatState = default;
-        settlingLoot = false;
-        activeIntent = null;
-        bindings = null;
     }
 
     internal void ReleaseSettlingSwing()
@@ -384,62 +382,43 @@ internal sealed class AtomicActionRunner
             settlingSwing = null;
     }
 
-    internal void CancelWatering()
+    internal void PrepareForNight()
     {
-        volcanoState.ActiveWaterCharge?.Cancel();
-        volcanoState.ActiveWaterCharge = null;
+        if (locked is Receiving receiving)
+            Treasure.TryDismissReceipt(receiving.Receipt);
+        else if (locked is MapChange or Drawing)
+            ReleaseLocked();
     }
 
-    internal void TryDismissActiveReceipt()
-    {
-        if (chestState.ActiveReceipt is { } receipt)
-            Treasure.TryDismissReceipt(receipt);
-    }
-
-    /// <summary>
-    /// Advances states that must progress even while player input is locked (active swings, watering charge,
-    /// chest receipt dismissal). Returns true if the tick was consumed by a locked substate.
-    /// </summary>
     internal bool TickLockedSubstate(AtomicExecutionContext ctx, out AtomicActionResult result)
     {
         result = AtomicActionResult.RunningResult;
-        if (activeIntent is null || bindings is null)
-            return false;
-
-        // 1. Active pickaxe / axe swing
-        if (pickaxeState.ActiveSwing is not null)
+        switch (locked)
         {
-            if (ctx.Config.CancelPickaxeRecovery)
-                pickaxeState.ActiveSwing.TryCancelRecovery(ctx.Tools);
-            if (!pickaxeState.ActiveSwing.ReleaseIfComplete())
-                return true;
-
-            ToolSwing finished = pickaxeState.ActiveSwing;
-            pickaxeState.ActiveSwing = null;
-            result = OnSwingCompleted(ctx, finished);
-            return true;
+            case null:
+                return false;
+            case Swing swing:
+                if (ctx.Config.CancelPickaxeRecovery)
+                    swing.Tool.TryCancelRecovery(ctx.Tools);
+                if (!swing.Tool.ReleaseIfComplete())
+                    return true;
+                locked = null;
+                result = OnSwingCompleted(ctx, swing.Tool);
+                break;
+            case Receiving chest:
+                result = AdvanceTreasureReceipt(ctx, chest);
+                break;
+            case MapChange change:
+                result = ctx.Mine is VolcanoDungeon volcano
+                    ? AdvanceVolcanoLocked(ctx, volcano, change) : AtomicActionResult.Failed();
+                break;
+            case Drawing shot:
+                result = AdvanceDraw(ctx, shot);
+                break;
         }
-
-        // 2. Active treasure chest receipt dismissal
-        if (chestState.ActiveReceipt is not null && activeIntent is OpenChestIntent openChest
-            && bindings.Chests.TryGetValue(openChest.Chest.Id, out TreasureChest reward))
-        {
-            result = AdvanceTreasureReceipt(ctx, reward, openChest.Chest.ReceiptTime);
-            return true;
-        }
-
-        // 3. Active Volcano watering charge or map-change wait
-        if ((volcanoState.ActiveWaterCharge is not null || volcanoState.AwaitingMapChange)
-            && activeIntent is VolcanoActionIntent volcanoIntent
-            && bindings.VolcanoActions.TryGetValue(volcanoIntent.Action.Id, out VolcanoBinding? vb)
-            && vb.TraversalAction is { } traversal
-            && ctx.Mine is VolcanoDungeon volcano)
-        {
-            result = AdvanceVolcanoLocked(ctx, volcano, traversal);
-            return true;
-        }
-
-        return false;
+        if (result.Status != IntentStatus.Running)
+            ReleaseLocked();
+        return true;
     }
 
     internal AtomicActionResult Tick(AtomicExecutionContext ctx)
@@ -642,37 +621,70 @@ internal sealed class AtomicActionRunner
         if (TryEvadeImminentHazard(ctx, evadeBlasts: false))
             return AtomicActionResult.RunningResult;
 
+        return StartBlast(ctx, ReferenceEquals(cand, binding.Candidate) ? binding : binding with { Candidate = cand });
+    }
+
+    private AtomicActionResult AdvanceDraw(AtomicExecutionContext ctx, Drawing shot)
+    {
+        ctx.Motion.Stop();
+        if (!shot.Draw.AmmoUnchanged)
+            return AtomicActionResult.Handoff("status.blast-unconfirmed");
+        if (shot.Draw.TimedOut)
+            return AtomicActionResult.Failed();
+        if (!shot.Draw.CanContinue || ctx.BlastThreat.FarmerInUntankableBlast
+            || ctx.Farmer.TilePoint != shot.Binding.Candidate.Stand)
+            return AtomicActionResult.SucceededResult;
+        if (!shot.Draw.Ready)
+            return AtomicActionResult.RunningResult;
+
+        // Revalidate from the current position, including changes made by other
+        // players during the draw. The same checks apply to begin and release.
+        return StartBlast(ctx, shot.Binding, shot.Draw);
+    }
+
+    private AtomicActionResult StartBlast(AtomicExecutionContext ctx, BlastBinding binding, SlingshotFire? draw = null)
+    {
         if (ctx.GetBombsUsed() >= ctx.Config.BombsPerFloor)
             return AtomicActionResult.Failed();
 
+        Mining.Candidate cand = binding.Candidate;
         RouteMap routes = ctx.Motion.GetRouteMap(ctx.Mine, ctx.Farmer);
         Mining.BlastStart start = Mining.TryStart(
             ctx.Tools, ctx.AutomaticInventory, ctx.Mine, ctx.Farmer, cand, ctx.Config,
-            routes.Distance, binding.IsFindExit, ctx.ActiveBlasts, ctx.GetLastShot(),
+            routes.Distance, binding.IsFindExit, ctx.ActiveBlasts, draw,
             valuation: ctx.Valuation, retreatRoutes: routes);
 
-        if (start.AwaitingShotCharge || ctx.Tools.ChangedSelectionThisTick)
-            return AtomicActionResult.RunningResult;
-
-        if (start.DamageRequiringHealing > 0 && ctx.Config.HealBeforeRiskyActions
-            && ctx.Reflex.TryPrepareForRisk(ctx.Farmer, ctx.Config, start.DamageRequiringHealing, ctx.Config.MinimumBombHealth))
+        switch (start)
         {
-            ctx.Motion.Stop();
-            return AtomicActionResult.RunningResult;
+            case Mining.BlastStart.Drawing next:
+                locked = new Drawing(next.Draw, binding);
+                ctx.Motion.Stop();
+                return AtomicActionResult.RunningResult;
+            case Mining.BlastStart.Preparing:
+                ctx.Motion.Stop();
+                return AtomicActionResult.RunningResult;
+            case Mining.BlastStart.Replan:
+                return AtomicActionResult.SucceededResult;
+            case Mining.BlastStart.Started confirmed:
+                ctx.OnBlastStarted(confirmed.Explosion, binding);
+                ctx.Motion.InvalidateCache();
+                return AtomicActionResult.SucceededResult;
+            case Mining.BlastStart.Rejected rejected:
+                monitor.Log($"Blast rejected for {cand.ItemId} at {cand.Stand}->{cand.Center}: {rejected.Reason}", LogLevel.Trace);
+                if (draw is not null)
+                    return AtomicActionResult.SucceededResult;
+                if (ctx.Tools.ChangedSelectionThisTick)
+                    return AtomicActionResult.RunningResult;
+                if (rejected.DamageRequiringHealing > 0 && ctx.Config.HealBeforeRiskyActions
+                    && ctx.Reflex.TryPrepareForRisk(ctx.Farmer, ctx.Config, rejected.DamageRequiringHealing, ctx.Config.MinimumBombHealth))
+                {
+                    ctx.Motion.Stop();
+                    return AtomicActionResult.RunningResult;
+                }
+                return AtomicActionResult.Failed(failedTile: cand.Stand);
+            default:
+                return AtomicActionResult.Handoff("status.blast-unconfirmed");
         }
-
-        if (start.Explosion is not { } explosion)
-        {
-            monitor.Log($"Blast start rejected for {cand.ItemId} at {cand.Stand}->{cand.Center}: {start.Failure}", LogLevel.Trace);
-            return AtomicActionResult.Failed(failedTile: cand.Stand);
-        }
-
-        if (!explosion.IsPlacedBomb)
-            ctx.SetLastShot(new Mining.ShotRelease(Game1.ticks, Game1.currentGameTime.TotalGameTime.TotalSeconds));
-
-        ctx.OnBlastStarted(explosion, binding.IsFindExit);
-        ctx.Motion.InvalidateCache();
-        return AtomicActionResult.SucceededResult;
     }
 
     private AtomicActionResult ExecutePreposition(AtomicExecutionContext ctx, PrepositionForBlastIntent prep)
@@ -800,35 +812,38 @@ internal sealed class AtomicActionRunner
         Point targetTile = new(sweep.TargetTile.X, sweep.TargetTile.Y);
         bool allInMagnetRange = true;
         bool allSafelyPulling = true;
-        bool anyNeedWalkAfterPause = false;
+        bool allAttached = true;
+        bool anyNeedApproach = false;
         int innerRadius = Math.Max(32, radius - 24);
         for (int i = 0; i < sweepDropBuf.Count; i++)
         {
             LootDrop drop = sweepDropBuf[i];
             if (!drop.InMagnetRange)
                 allInMagnetRange = false;
-            if (!drop.Debris.isEssentialItem()
-                && !PullTracker.HasNativePull(ctx.Farmer, drop.Debris)
-                && !PullTracker.IsInRange(drop.Geometry.Center, standing, innerRadius))
-                allSafelyPulling = false;
-            if (ctx.Loot.ShouldWalkAfterPullPause(drop.Debris))
-                anyNeedWalkAfterPause = true;
+            if (!PullTracker.HasNativePull(ctx.Farmer, drop.Debris))
+            {
+                allAttached = false;
+                if (!drop.Debris.isEssentialItem() && !PullTracker.IsInRange(drop.Geometry.Center, standing, innerRadius))
+                    allSafelyPulling = false;
+            }
+            if (ctx.Loot.ShouldApproach(drop.Debris))
+                anyNeedApproach = true;
         }
 
-        // If all drops are already in magnet range and pulling smoothly, settle (or lead toward exit only
-        // when comfortably inside magnet margin / natively pulling, to avoid boundary ping-pong twitching).
-        if (allInMagnetRange && !anyNeedWalkAfterPause)
+        // Fresh drops can bounce before attaching. Spend the inner margin walking, then
+        // hold at the edge until native pull starts so we don't oscillate across the boundary.
+        if (allInMagnetRange && !anyNeedApproach)
         {
             if (TryEvadeImminentHazard(ctx))
                 return AtomicActionResult.RunningResult;
 
-            if (!settlingLoot && allSafelyPulling && sweep.MoveThroughToExit && sweep.ExitTile is GridPoint exitGrid)
+            if ((!settlingLoot || allAttached) && allSafelyPulling && sweep.LeadTile is GridPoint lead)
             {
-                Point exitTile = new(exitGrid.X, exitGrid.Y);
-                if (ctx.Farmer.TilePoint != exitTile)
+                Point nextStand = new(lead.X, lead.Y);
+                if (ctx.Farmer.TilePoint != nextStand)
                 {
                     DwaContext leadDwa = BuildDwaContext(ctx, includeLootHints: false);
-                    MotionStatus leadMove = ctx.Motion.MoveTowards(ctx.Mine, ctx.Farmer, exitTile, in leadDwa,
+                    MotionStatus leadMove = ctx.Motion.MoveTowards(ctx.Mine, ctx.Farmer, nextStand, in leadDwa,
                         ctx.Config.DiagonalMovement, exactCenter: false);
                     if (leadMove is MotionStatus.Moving or MotionStatus.Evading)
                         return AtomicActionResult.RunningResult;
@@ -875,7 +890,7 @@ internal sealed class AtomicActionRunner
     }
 
     private AtomicActionResult WaitForPickup(AtomicExecutionContext ctx) =>
-        ctx.Loot.SkipTimedOut(sweepDropBuf, ctx.Farmer.StandingPixel, PickupTimeout)
+        ctx.Loot.ShouldReplanPickup(sweepDropBuf, ctx.Farmer.StandingPixel)
             ? AtomicActionResult.SucceededResult
             : AtomicActionResult.RunningResult;
 
@@ -919,7 +934,7 @@ internal sealed class AtomicActionRunner
         ToolSwing? swing = ToolSwing.Start(ctx.Tools, ctx.Mine, ctx.Farmer, rock);
         if (swing is not null)
         {
-            pickaxeState.ActiveSwing = swing;
+            locked = new Swing(swing);
             ctx.Motion.Stop();
             return AtomicActionResult.RunningResult;
         }
@@ -938,7 +953,7 @@ internal sealed class AtomicActionRunner
             swing = ToolSwing.Start(ctx.Tools, ctx.Mine, ctx.Farmer, rock);
             if (swing is not null)
             {
-                pickaxeState.ActiveSwing = swing;
+                locked = new Swing(swing);
                 ctx.Motion.Stop();
                 return AtomicActionResult.RunningResult;
             }
@@ -995,7 +1010,7 @@ internal sealed class AtomicActionRunner
                 () => path.Obstacle.IsPresent(shaft)) is not { } swing)
             return AtomicActionResult.Failed(failedPickaxe: (path.Tile, path.Stand));
 
-        pickaxeState.ActiveSwing = swing;
+        locked = new Swing(swing);
         ctx.Motion.Stop();
         return AtomicActionResult.RunningResult;
     }
@@ -1095,9 +1110,9 @@ internal sealed class AtomicActionRunner
         }
 
         TreasureOpenResult outcome = Treasure.TryOpen(ctx.Mine, ctx.Farmer, reward, out TreasureReceipt? receipt);
-        if (outcome == TreasureOpenResult.Started)
+        if (outcome == TreasureOpenResult.Started && receipt is not null)
         {
-            chestState = new ChestState { ActiveReceipt = receipt, Started = Stopwatch.GetTimestamp() };
+            locked = new Receiving(receipt, reward, chestIntent.Chest.ReceiptTime);
             ctx.Motion.Stop();
             return AtomicActionResult.RunningResult;
         }
@@ -1112,12 +1127,12 @@ internal sealed class AtomicActionRunner
             : "status.treasure-open-failed");
     }
 
-    private AtomicActionResult AdvanceTreasureReceipt(AtomicExecutionContext ctx, TreasureChest reward, MenuTiming predicted)
+    private AtomicActionResult AdvanceTreasureReceipt(AtomicExecutionContext ctx, Receiving chestState)
     {
         if (Game1.activeClickableMenu is ItemGrabMenu)
             return AtomicActionResult.Handoff("status.treasure-menu-open");
 
-        TreasureReceipt receipt = chestState.ActiveReceipt!;
+        var (receipt, reward, predicted) = chestState;
         if (Game1.shouldTimePass())
             chestState.GameSeconds += Game1.currentGameTime.ElapsedGameTime.TotalSeconds;
         if (!reward.Chest.Items.HasAny())
@@ -1143,7 +1158,6 @@ internal sealed class AtomicActionRunner
                     measuredReceipt = new MenuTiming(chestState.GameSeconds, real);
                     monitor.Log($"Chest receipt: updates={chestState.WaitUpdates + 1}, expected game/real={predicted.Game:F3}/{predicted.Real:F3}s, actual={chestState.GameSeconds:F3}/{real:F3}s.", LogLevel.Trace);
                 }
-                chestState.ActiveReceipt = null;
                 ctx.Motion.InvalidateCache();
                 return AtomicActionResult.SucceededResult;
             }
@@ -1235,14 +1249,13 @@ internal sealed class AtomicActionRunner
                 if (ctx.Farmer.Stamina <= 2
                     || ToolSwing.Start(ctx.Tools, volcano, ctx.Farmer, action.Tile) is not { } swing)
                     return AtomicActionResult.Failed(failedVolcanoAction: (action.Kind, action.Stand, action.Tile));
-                pickaxeState.ActiveSwing = swing;
+                locked = new Swing(swing);
                 ctx.Motion.Stop();
                 return AtomicActionResult.RunningResult;
 
             case VolcanoTraversal.ActionKind.GateSwitch:
                 // Wait for the native tile-touch update, including remote map changes.
-                volcanoState.AwaitingMapChange = true;
-                volcanoState.WaitUpdates = 0;
+                locked = new MapChange(action);
                 ctx.Motion.Stop();
                 return AtomicActionResult.RunningResult;
 
@@ -1250,9 +1263,7 @@ internal sealed class AtomicActionRunner
             case VolcanoTraversal.ActionKind.RefillWater:
                 if (!VolcanoTraversal.TryWater(volcano, ctx.Farmer, ctx.Tools, action, out VolcanoTraversal.WateringCharge? charge))
                     return AtomicActionResult.Failed(failedVolcanoAction: (action.Kind, action.Stand, action.Tile));
-                volcanoState.ActiveWaterCharge = charge;
-                volcanoState.AwaitingMapChange = true;
-                volcanoState.WaitUpdates = 0;
+                locked = new MapChange(action) { Charge = charge };
                 ctx.Motion.Stop();
                 return AtomicActionResult.RunningResult;
         }
@@ -1273,32 +1284,25 @@ internal sealed class AtomicActionRunner
         return true;
     }
 
-    private AtomicActionResult AdvanceVolcanoLocked(AtomicExecutionContext ctx, VolcanoDungeon volcano, VolcanoTraversal.Action action)
+    private static AtomicActionResult AdvanceVolcanoLocked(AtomicExecutionContext ctx, VolcanoDungeon volcano, MapChange change)
     {
+        VolcanoTraversal.Action action = change.Action;
         if (VolcanoTraversal.IsComplete(volcano, ctx.Farmer, action))
         {
-            volcanoState.ActiveWaterCharge?.Cancel();
-            volcanoState.ActiveWaterCharge = null;
-            volcanoState.AwaitingMapChange = false;
-            volcanoState.WaitUpdates = 0;
             ctx.Motion.InvalidateCache();
             return AtomicActionResult.SucceededResult;
         }
 
-        if (volcanoState.ActiveWaterCharge is { } charge)
+        if (change.Charge is { } charge)
         {
             if (charge.Hold())
                 return AtomicActionResult.RunningResult;
-            volcanoState.ActiveWaterCharge = null;
+            change.Charge = null;
         }
 
-        if (++volcanoState.WaitUpdates >= MapChangeTimeout)
-        {
-            volcanoState.AwaitingMapChange = false;
-            return AtomicActionResult.Failed(failedVolcanoAction: (action.Kind, action.Stand, action.Tile));
-        }
-
-        return AtomicActionResult.RunningResult;
+        return ++change.WaitUpdates >= MapChangeTimeout
+            ? AtomicActionResult.Failed(failedVolcanoAction: (action.Kind, action.Stand, action.Tile))
+            : AtomicActionResult.RunningResult;
     }
 
     private AtomicActionResult ExecuteVolcanoForage(AtomicExecutionContext ctx, VolcanoDungeon volcano, Point forageTile, Point stand)
@@ -1493,7 +1497,8 @@ internal sealed class AtomicActionRunner
             Point? updated;
             if (ctx.Mine is VolcanoDungeon volcano && monster is LavaLurk lurk)
             {
-                var lurkApp = FloorCombat.FindLavaLurkApproach(volcano, ctx.Farmer, lurk, routes, ctx.Config);
+                var lurkApp = FloorCombat.FindLavaLurkApproach(volcano, ctx.Farmer, lurk, routes,
+                    Game1.ticks < combatState.RetryStandAt ? combatState.BlockedStand : null);
                 if (lurkApp is { Attack: null, MeleeGoals: { Count: > 0 } goals })
                 {
                     goals.RemoveWhere(tile => ctx.IsRejectedStand(tile));
@@ -1510,29 +1515,37 @@ internal sealed class AtomicActionRunner
             }
             else
             {
-                updated = binding.Priority
-                    ? FloorCombat.FindPursuitApproach(ctx.Mine, ctx.Farmer, monster, routes, ctx.Config)
-                    : FloorCombat.FindApproach(ctx.Mine, ctx.Farmer, monster, routes);
+                updated = FloorCombat.FindApproach(ctx.Mine, ctx.Farmer, monster, routes, binding.Priority);
             }
 
+            combatState.Tracker.HasApproach = updated.HasValue;
             if (updated is Point nextStand)
                 combatState.Approach = nextStand;
-            else
+            else if (monster is not LavaLurk)
                 return AtomicActionResult.Failed(failedMonster: monster);
         }
 
+        bool hasApproach = combatState.Tracker.HasApproach;
+        if (combatState.Tracker.LurkWait?.Continue(hasApproach) == false)
+            return AtomicActionResult.Failed(failedMonster: monster);
+
         DwaContext dwa = BuildDwaContext(ctx, includeLootHints: false);
-        if (ctx.Farmer.TilePoint != combatState.Approach)
+        bool centerLure = monster is Duggy { IsInvisible: true };
+        if (hasApproach && (ctx.Farmer.TilePoint != combatState.Approach
+            || (centerLure && !Navigation.IsCentered(ctx.Farmer.StandingPixel, combatState.Approach))))
         {
             MotionStatus move = ctx.Motion.MoveTowards(ctx.Mine, ctx.Farmer, combatState.Approach, in dwa,
-                ctx.Config.DiagonalMovement, exactCenter: false);
+                ctx.Config.DiagonalMovement, exactCenter: centerLure);
             if (move is MotionStatus.Blocked or MotionStatus.TimedOut)
             {
-                // For Lava Lurk, a single temporary movement timeout (e.g. while dodging fireballs)
-                // only blacklists the stand tile rather than permanently abandoning the monster.
-                return monster is LavaLurk
-                    ? AtomicActionResult.Failed(failedTile: combatState.Approach)
-                    : AtomicActionResult.Failed(failedTile: combatState.Approach, failedMonster: monster);
+                if (monster is not LavaLurk)
+                    return AtomicActionResult.Failed(failedTile: combatState.Approach, failedMonster: monster);
+
+                // Keep the engagement timer while looking for a different shore after a dodge.
+                combatState.BlockedStand = combatState.Approach;
+                combatState.RetryStandAt = Game1.ticks + 120;
+                combatState.RescanTicks = 0;
+                ctx.Motion.InvalidateCache();
             }
         }
         else if (LocalDwa.IsPositionThreatened(ctx.Farmer, in dwa))
@@ -1547,18 +1560,28 @@ internal sealed class AtomicActionRunner
         return AtomicActionResult.RunningResult;
     }
 
+    private void ReleaseLocked()
+    {
+        LockedAction? previous = locked;
+        locked = null;
+        switch (previous)
+        {
+            case Drawing shot:
+                shot.Draw.Dispose();
+                break;
+            case MapChange change:
+                change.Charge?.Cancel();
+                break;
+            case Swing swing when !swing.Tool.ReleaseIfComplete():
+                settlingSwing = swing.Tool;
+                break;
+        }
+    }
+
     private void ReleaseActiveSubstates()
     {
-        volcanoState.ActiveWaterCharge?.Cancel();
-
-        if (pickaxeState.ActiveSwing is not null)
-        {
-            if (!pickaxeState.ActiveSwing.ReleaseIfComplete())
-                settlingSwing = pickaxeState.ActiveSwing;
-        }
-
+        ReleaseLocked();
         pickaxeState = default;
-        chestState = default;
         volcanoState = default;
         placedLadderState = default;
         combatState = default;
@@ -1578,8 +1601,7 @@ internal sealed class AtomicActionRunner
         (PrepositionForBlastIntent a, PrepositionForBlastIntent b) => a.EdgeTile == b.EdgeTile,
         (WaitForActiveBlastsIntent, WaitForActiveBlastsIntent) => true,
         (SweepLootIntent a, SweepLootIntent b) => a.TargetTile == b.TargetTile
-            && a.MoveThroughToExit == b.MoveThroughToExit
-            && a.ExitTile == b.ExitTile
+            && a.LeadTile == b.LeadTile
             && a.LootIds.AsSpan().SequenceEqual(b.LootIds),
         _ => false
     };

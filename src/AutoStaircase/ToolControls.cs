@@ -80,20 +80,25 @@ internal sealed class ToolControls(IInputHelper input)
     private int? changedAt;
     internal bool ChangedSelectionThisTick => changedAt == Game1.ticks;
 
+    // Shared by selection and an owned draw. A draw locks movement and sets
+    // UsingTool itself, so those two start-only checks stay in TryHold.
+    internal static bool AllowsToolInput(Farmer farmer) =>
+        farmer == Game1.player && !Stairs.IsInputLocked(farmer) && Game1.shouldTimePass()
+        && Game1.activeClickableMenu is null && !Game1.dialogueUp && !Game1.isWarping
+        && !Game1.fadeToBlack && Game1.locationRequest is null && !farmer.canOnlyWalk
+        && !farmer.isEating && farmer.health > 0 && !farmer.isRidingHorse()
+        && !farmer.bathingClothes.Value && !farmer.onBridge.Value && Game1.currentMinigame is null
+        && !Game1.messagePause && Game1.pauseTime <= 0f && farmer.TemporaryItem is null
+        && farmer.toolOverrideFunction is null && farmer.noMovementPause <= 0;
+
     // UpdateControlInput processes the numbered slots after use/action. Wait for the
     // next input update and resolve the item again, even when it was already on row one.
     internal bool TryHold(Farmer farmer, Item item)
     {
         ReleaseFinished(farmer);
         if (selection is not null || meal is not null || ChangedSelectionThisTick
-            || farmer != Game1.player || !Context.CanPlayerMove || Stairs.IsInputLocked(farmer)
-            || !Game1.shouldTimePass() || Game1.activeClickableMenu is not null || Game1.dialogueUp
-            || Game1.isWarping || Game1.fadeToBlack || Game1.locationRequest is not null
-            || farmer.canOnlyWalk || farmer.UsingTool || farmer.isEating || farmer.health <= 0
-            || farmer.isRidingHorse() || farmer.bathingClothes.Value || farmer.onBridge.Value
-            || Game1.currentMinigame is not null || Game1.messagePause || Game1.pauseTime > 0f
-            || farmer.FarmerSprite.PauseForSingleAnimation || farmer.TemporaryItem is not null
-            || farmer.toolOverrideFunction is not null || farmer.noMovementPause > 0)
+            || !Context.CanPlayerMove || farmer.UsingTool || farmer.FarmerSprite.PauseForSingleAnimation
+            || !AllowsToolInput(farmer))
             return false;
 
         int slot = farmer.Items.IndexOf(item);

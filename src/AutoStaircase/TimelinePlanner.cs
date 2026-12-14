@@ -751,12 +751,10 @@ internal sealed class TimelinePlanner
                     ids[i] = nodes[seq[i]].NodeId;
 
                 LootClusterNode loot = snapshot.Loot[first.SourceIndex];
-                bool moveThroughToExit = lootRun == len && endExit.IsExitNode && endExit.ExitTile.HasValue;
-                return new SweepLootIntent(
-                    loot.Tile,
-                    ids,
-                    moveThroughToExit,
-                    moveThroughToExit ? endExit.ExitTile : null);
+                // Walk toward the next stand while collecting, without starting its action.
+                GridPoint? lead = lootRun < len ? nodes[seq[lootRun]].Stand
+                    : endExit.IsExitNode ? endExit.ExitTile : null;
+                return new SweepLootIntent(loot.Tile, ids, lead);
             }
 
             case PlanNodeKind.Volcano:

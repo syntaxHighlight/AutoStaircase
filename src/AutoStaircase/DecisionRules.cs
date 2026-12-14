@@ -5,6 +5,28 @@ namespace AutoStaircase;
 
 internal static class DecisionRules
 {
+    internal enum PickupAction { Wait, Approach, Skip }
+
+    internal static PickupAction StalledPickup(int updates, bool special, bool alreadyApproaching) =>
+        updates >= (special ? 180 : 60) ? PickupAction.Skip :
+        updates >= 24 && !alreadyApproaching ? PickupAction.Approach : PickupAction.Wait;
+
+    internal sealed class LurkWait
+    {
+        private int missingUpdates;
+        internal bool Waiting => missingUpdates > 0;
+
+        // Allow five seconds of consecutive lost shoreline, independent of the eight-update rescan.
+        internal bool Continue(bool hasApproach)
+        {
+            missingUpdates = hasApproach ? 0 : missingUpdates + 1;
+            return missingUpdates < 300;
+        }
+    }
+
+    internal static bool ShouldFinishMummy(bool required, bool priority, bool attempted, int pendingBlasts) =>
+        (required || priority) && !attempted && pendingBlasts == 0;
+
     internal static bool FoodAllowedByOrder(bool noFoodOrder, int? mineArea) =>
         !noFoodOrder || mineArea != 121;
 
@@ -15,13 +37,6 @@ internal static class DecisionRules
 
     internal static bool CanScheduleBlast(int pending, int pendingLimit, int usedOnFloor, int floorLimit) =>
         pending < pendingLimit && usedOnFloor < floorLimit;
-
-    internal static double ShotChargeRemaining(double lastShotTime, double now, double chargeSeconds) =>
-        Math.Max(0, lastShotTime + chargeSeconds - now);
-
-    // The original reverse-aim release requires mouseDragAmount > 4.
-    internal static int LegacyShotUpdatesRemaining(int lastShotUpdate, int currentUpdate) =>
-        (int)Math.Max(0, (long)lastShotUpdate + 5 - currentUpdate);
 
     internal static int ShaftFallLevels(int cavernDepth, int roll, bool longFall)
         => CapShaftFall(cavernDepth, longFall ? roll * 2 - 1 : roll);

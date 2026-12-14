@@ -178,12 +178,13 @@ public sealed class ModConfig
         ["(O)881"] = null
     };
 
-    // Stardew Valley 1.6.15 Data/Shops: Dwarf bombs.
+    // Stardew Valley 1.6.15 Data/Shops: Dwarf bombs and Adventurer's Guild ammo.
     private static readonly Dictionary<string, int> DefaultBombCosts = new()
     {
         ["(O)286"] = 450,
         ["(O)287"] = 1000,
-        ["(O)288"] = 1600
+        ["(O)288"] = 1600,
+        [Mining.ExplosiveAmmo] = 300
     };
 
     internal static IEnumerable<string> BombIds => DefaultBombCosts.Keys;
@@ -270,7 +271,6 @@ public sealed class ModConfig
             || DebuffRemedyItemIds is null || PriorityMonsterNames is null)
             throw new InvalidDataException(translation.Get("validation.missing-values"));
 
-        BombCosts.Remove(Mining.ExplosiveAmmo);
         if (WeaponIds.Any(IsSlingshot))
             WeaponIds = WeaponIds.Where(id => !IsSlingshot(id)).ToArray();
 

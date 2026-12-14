@@ -9,6 +9,14 @@ internal static class VanillaActionTiming
     internal static double InitialPickaxeSeconds(bool swift, bool cancelRecovery) =>
         (swift ? (cancelRecovery ? 10 : 21) : (cancelRecovery ? 14 : 32)) / 60d;
 
+    // Each draw starts at zero. The release consumes one more input update.
+    internal const int LegacyDrawUpdates = 5;
+    internal static double DrawSeconds(bool legacy, float requiredCharge) =>
+        ((legacy ? LegacyDrawUpdates : System.Math.Ceiling(requiredCharge * 60f)) + 1) / 60d;
+
+    internal static bool CanReleaseShot(bool legacy, int dragUpdates, float charge, int armDistance, bool canPlaySound) =>
+        !canPlaySound && armDistance > 4 && (legacy ? dragUpdates >= LegacyDrawUpdates : charge >= 1);
+
     // Mine reward chest, 1.6.15: 233 updates until control returns. The opening
     // and handoff consume 29 running updates in solo play. Do not assume a host pause.
     internal static MenuTiming InitialChestReceipt(bool multiplayer) =>

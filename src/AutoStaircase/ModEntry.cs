@@ -58,6 +58,7 @@ public sealed class ModEntry : Mod
     {
         config = helper.ReadConfig<ModConfig>();
         config.Validate(helper.Translation);
+        SlingshotFire.Install(ModManifest.UniqueID, Monitor);
         runs = new PerScreen<MiningController>(() => new MiningController(helper, Monitor));
 
         helper.Events.GameLoop.GameLaunched += OnGameLaunched;
