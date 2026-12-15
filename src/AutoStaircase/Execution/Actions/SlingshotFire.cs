@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 using StardewModdingAPI;
@@ -26,6 +27,7 @@ internal sealed class SlingshotFire : IDisposable
     private readonly bool legacy;
     private readonly Point cursor;
     private readonly int startedAt;
+    private readonly long startedTimestamp;
     private bool sampled;
 
     private SlingshotFire(ToolControls.Selection selection, Point cursor, SObject ammo)
@@ -39,6 +41,7 @@ internal sealed class SlingshotFire : IDisposable
         legacy = Game1.options.useLegacySlingshotFiring;
         this.cursor = cursor;
         startedAt = Game1.ticks;
+        startedTimestamp = Stopwatch.GetTimestamp();
     }
 
     internal static void Install(string modId, IMonitor monitor)
@@ -113,7 +116,8 @@ internal sealed class SlingshotFire : IDisposable
 
     internal Point Cursor => cursor;
 
-    internal bool TimedOut => Game1.ticks - startedAt >= DrawTimeoutUpdates;
+    internal bool TimedOut => Game1.ticks - startedAt >= DrawTimeoutUpdates
+        && (Stopwatch.GetTimestamp() - startedTimestamp) >= 2L * Stopwatch.Frequency;
 
     internal bool AmmoUnchanged => tool.attachments.Count == 1 && ReferenceEquals(tool.attachments[0], ammo)
         && ammo.Stack == rounds && ammo.QualifiedItemId == Mining.ExplosiveAmmo;

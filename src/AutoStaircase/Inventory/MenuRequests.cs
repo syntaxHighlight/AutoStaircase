@@ -21,7 +21,7 @@ internal sealed partial class AutomaticInventory
             && item.Quality == Quality && item.QualifiedItemId == Id;
     }
 
-    internal bool RequestDiscard(Farmer farmer, SObject item, Func<bool> canDiscard)
+    internal bool RequestDiscard(Farmer farmer, Item item, Func<bool> canDiscard)
     {
         int slot = FindSlot(farmer, item);
         if (slot < 0 || !canDiscard() || !Begin(farmer, slot))

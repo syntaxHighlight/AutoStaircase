@@ -114,7 +114,8 @@ internal readonly record struct SnapshotInput(
     MenuTiming ShaftDelay = default,
     bool AllowRecovery = false,
     double ExplosiveCostMultiplier = 1.0,
-    bool RecentBlastSettling = false);
+    bool RecentBlastSettling = false,
+    InventoryHoldings? Holdings = null);
 
 internal readonly record struct BuiltSnapshot(
     FloorSnapshot Snapshot,
@@ -669,15 +670,14 @@ internal sealed partial class SnapshotBuilder
             if (stand is not Point approach)
                 continue;
 
-            Item? firstItem = Treasure.FirstItem(reward.Chest);
-            bool canAccept = dropsContents || firstItem is null || CanFitItem(farmer, firstItem);
-            bool canMakeRoom = !canAccept && firstItem is not null
-                && InventoryCleanup.CanFreeSlot(farmer, config, input.Policy, input.Valuation, firstItem);
+            bool canAccept = dropsContents || farmer.freeSpotsInInventory() > 0;
+            bool canMakeRoom = !canAccept
+                && InventoryCleanup.CanFreeSlotForChest(farmer, config, input.Policy, input.Valuation, input.Holdings);
 
             int id = AllocateId((4 << 24) | ((reward.Tile.X & 0xFFF) << 12) | (reward.Tile.Y & 0xFFF));
             chestNodes.Add(new ChestNode(id, ToGrid(reward.Tile), ToGrid(approach),
                 RequiresManualHandoff: false, canAccept, canMakeRoom,
-                ReceiptTime: dropsContents || firstItem?.QualifiedItemId == "(O)434" ? default : input.ChestReceiptTime));
+                ReceiptTime: dropsContents ? default : input.ChestReceiptTime));
             bindings.Chests[id] = reward;
         }
 

@@ -33,6 +33,7 @@ internal sealed partial class MiningController
     private readonly ReflexGate reflexGate;
     private readonly Loot loot = new();
     private readonly AutomaticInventory automaticInventory = new();
+    private readonly InventoryHoldings holdings = new();
     private readonly HarvestRate harvestRate = new();
     private readonly StrategicMdp strategicMdp = new();
     private readonly SnapshotBuilder snapshotBuilder = new();
@@ -106,6 +107,7 @@ internal sealed partial class MiningController
             Tools = tools,
             Loot = loot,
             AutomaticInventory = automaticInventory,
+            Holdings = holdings,
             ActiveBlasts = activeBlasts,
             ChestRewards = chestRewards,
             IsPickupSafe = IsPickupSafeCurrent,
@@ -158,6 +160,7 @@ internal sealed partial class MiningController
         harvestRate.Reset();
         harvestFloorEntry = null;
         observedHarvestFloors = 0;
+        holdings.Capture(farmer);
         BeginFloor(mine, farmer);
 
         if (single && MineExpedition.IsSkullCavern(mine) && !Stairs.Has(farmer))
@@ -703,7 +706,8 @@ internal sealed partial class MiningController
                 && TrashRecovery.Enabled(Context.IsMultiplayer, config.AllowMultiplayerTrashRecovery)
                 && IsPickupSafe(mine, farmer, config),
             ExplosiveCostMultiplier: explosiveCostMultiplier,
-            RecentBlastSettling: blastLootGrace > 0);
+            RecentBlastSettling: blastLootGrace > 0,
+            Holdings: holdings);
 
         bool profilePhases = string.Equals(Environment.GetEnvironmentVariable("AUTOSTAIRCASE_PROFILE_PHASES"), "1", StringComparison.Ordinal);
         long t0 = profilePhases ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -906,6 +910,7 @@ internal sealed partial class MiningController
         single = false;
         automaticInventory.Relinquish();
         loot.Reset();
+        holdings.Reset();
         motion.Stop();
         motion.InvalidateCache();
         actionRunner.ReleaseAll();

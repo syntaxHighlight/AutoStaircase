@@ -2,68 +2,66 @@ using Xunit;
 
 namespace AutoStaircase.Tests;
 
-public class SlotValueTests
+public sealed class SlotValueTests
 {
-    [Theory]
-    [InlineData(4, 4, 0, 0, false)]
-    [InlineData(4, 3, 1, 1, true)]
-    [InlineData(4, 0, 4, 4, true)]
-    [InlineData(4, 0, 2, 2, false)]
-    [InlineData(4, 0, 5, 4, false)]
-    [InlineData(4, 0, 4, 3, false)]
-    public void RejectsUnexplainedInventoryChangesBetweenClicks(int quantity, int remaining,
-        int gain, int received, bool confirmed)
+    [Fact]
+    public void FirstEverNonStackableItemIsProtectedWhileOwnedOrDuplicateIsEligible()
     {
-        Assert.Equal(confirmed, SlotValue.MatchesChunkPickup(quantity, remaining, gain, received));
+        double firstUnique = SlotValue.RetentionMultiplier(
+            worldOwned: 0, isNonStackable: true, isExplicitDiscard: false, hasDuplicateStackInBackpack: false);
+        double ownedAtHome = SlotValue.RetentionMultiplier(
+            worldOwned: 1, isNonStackable: true, isExplicitDiscard: false, hasDuplicateStackInBackpack: false);
+        double duplicateInBag = SlotValue.RetentionMultiplier(
+            worldOwned: 0, isNonStackable: true, isExplicitDiscard: false, hasDuplicateStackInBackpack: true);
+
+        Assert.True(double.IsPositiveInfinity(firstUnique));
+        Assert.Equal(1.0, ownedAtHome, 6);
+        Assert.Equal(1.0, duplicateInBag, 6);
     }
 
     [Fact]
-    public void NoDiscardWhenProtectedOrEnoughSpaceAcrossStacks()
+    public void StackableRetentionDecaysWithWorldStockAndPrioritizesOverflowStack()
     {
-        SlotValue bag = new(4);
-        Assert.Null(bag.Choose(500, true, 0, 0, 0, 0, 0));
-        bag.AddDiscard(4, 1, 10, 0);
-        bag.AddSpace(1);
-        Assert.NotNull(bag.Choose(500, false, 0, 0, 0, 0, 0));
-        bag.AddSpace(3);
-        Assert.Null(bag.Choose(500, true, 0, 0, 0, 0, 0));
-    }
+        double scarce = SlotValue.RetentionMultiplier(
+            worldOwned: 10, isNonStackable: false, isExplicitDiscard: false, hasDuplicateStackInBackpack: false);
+        double moderate = SlotValue.RetentionMultiplier(
+            worldOwned: 100, isNonStackable: false, isExplicitDiscard: false, hasDuplicateStackInBackpack: false);
+        double abundant = SlotValue.RetentionMultiplier(
+            worldOwned: 1000, isNonStackable: false, isExplicitDiscard: false, hasDuplicateStackInBackpack: false);
+        double overflow = SlotValue.RetentionMultiplier(
+            worldOwned: 100, isNonStackable: false, isExplicitDiscard: false, hasDuplicateStackInBackpack: true);
 
-    [Theory]
-    [InlineData(0, 0, 2, 90)]
-    [InlineData(60, 40, 3, 40)]
-    public void ChoosesLowestWholeStackLossAfterVanillaRefund(int qualityRefund, int standardRefund, int winner, double loss)
-    {
-        SlotValue bag = new(1);
-        bag.AddDiscard(0, 100, 2, 0);
-        bag.AddDiscard(2, 2, 45, standardRefund);
-        bag.AddDiscard(3, 1, 100, qualityRefund);
-        var result = bag.Choose(250, false, 0, 0, 0, 0, 0)!.Value;
-        Assert.Equal(winner, result.Slot);
-        Assert.Equal(loss, result.Cost);
-    }
-
-    [Theory]
-    [InlineData(49, true)]
-    [InlineData(50, false)]
-    [InlineData(51, false)]
-    public void OrdinaryItemRequiresStrictlyPositiveSurplus(double extraCost, bool accepted)
-    {
-        SlotValue bag = new(1);
-        bag.AddDiscard(3, 10, 25, 50);
-        Assert.Equal(accepted, bag.Choose(250, false, extraCost, 0, 0, 0, 0).HasValue);
-        Assert.NotNull(bag.Choose(0, true, extraCost, 0, 0, 0, 0));
+        Assert.True(scarce > moderate && moderate > abundant);
+        Assert.Equal(moderate * 0.5, overflow, 6);
     }
 
     [Fact]
-    public void FutureDemandChargesOnlyTheMarginalSlot()
+    public void ExplicitDiscardAlwaysBeatsTierOneAndReclamationReducesNetLoss()
     {
-        SlotValue bag = new(1);
-        bag.AddDiscard(3, 2, 100, 0);
-        Assert.NotNull(bag.Choose(250, false, 10, 0, 10, 1, 100));
-        Assert.NotNull(bag.Choose(250, false, 10, 120, 10, 0, 0));
-        Assert.Null(bag.Choose(250, false, 10, 120, 10, 1, 100));
-        bag.AddDiscard(4, 3, 100, 0);
-        Assert.NotNull(bag.Choose(250, false, 10, 120, 10, 1, 100));
+        var slots = new SlotValue(incomingQuantity: 1);
+        // Tier 1 ordinary cloth: 470g value, 282g iridium trash refund -> 188g net loss.
+        slots.AddDiscard(slot: 5, quantity: 1, unitValue: 470, vanillaStackRefund: 282, tier: 1, retentionMultiplier: 1.0);
+        // Tier 0 explicit discard: even if raw value is higher, explicit discard always takes priority.
+        slots.AddDiscard(slot: 8, quantity: 10, unitValue: 50, vanillaStackRefund: 300, tier: 0, retentionMultiplier: 1.0);
+
+        var choice = slots.Choose(incomingValue: 1000, priority: false, menuCost: 20, remainingSeconds: 300,
+            valuePerSecond: 100, futureTypes: 0, futureValue: 0);
+        Assert.NotNull(choice);
+        Assert.Equal(8, choice!.Value.Slot);
+
+        // Without Tier 0, Tier 1 picks the lowest net-loss slot (cloth with 60% reclamation = 188g net loss < 250g stone).
+        var tierOneOnly = new SlotValue(incomingQuantity: 1);
+        tierOneOnly.AddDiscard(slot: 5, quantity: 1, unitValue: 470, vanillaStackRefund: 282, tier: 1, retentionMultiplier: 1.0);
+        tierOneOnly.AddDiscard(slot: 9, quantity: 100, unitValue: 5, vanillaStackRefund: 250, tier: 1, retentionMultiplier: 1.0);
+
+        // Cheap 100g incoming drop should NOT replace 188g net-loss cloth.
+        Assert.Null(tierOneOnly.Choose(incomingValue: 100, priority: false, menuCost: 20, remainingSeconds: 300,
+            valuePerSecond: 100, futureTypes: 0, futureValue: 0));
+
+        // Valuable 1000g incoming drop SHOULD replace slot 5 (188g net loss).
+        var chosen = tierOneOnly.Choose(incomingValue: 1000, priority: false, menuCost: 20, remainingSeconds: 300,
+            valuePerSecond: 100, futureTypes: 0, futureValue: 0);
+        Assert.NotNull(chosen);
+        Assert.Equal(5, chosen!.Value.Slot);
     }
 }

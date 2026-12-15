@@ -207,6 +207,7 @@ internal sealed class AtomicExecutionContext
     public ToolControls Tools { get; init; } = null!;
     public Loot Loot { get; init; } = null!;
     public AutomaticInventory AutomaticInventory { get; init; } = null!;
+    public InventoryHoldings? Holdings { get; init; }
     public MiningValue Valuation { get; set; } = null!;
     public MiningItemPolicy Policy { get; set; } = null!;
     public List<Mining.Pending> ActiveBlasts { get; init; } = null!;
@@ -985,6 +986,14 @@ internal sealed partial class AtomicActionRunner
                 return AtomicActionResult.Failed(failedTile: stand);
         }
 
+        // Free 1 inventory slot before opening a Skull Cavern chest when all slots are full (no peeking inside).
+        if (ctx.Mine is not VolcanoDungeon && ctx.Farmer.freeSpotsInInventory() <= 0)
+        {
+            if (InventoryCleanup.TryFreeSlotForChest(ctx, () => reward.Chest.Items.HasAny()))
+                return AtomicActionResult.RunningResult;
+            return AtomicActionResult.Handoff("status.treasure-inventory-full");
+        }
+
         TreasureOpenResult outcome = Treasure.TryOpen(ctx.Mine, ctx.Farmer, reward, out TreasureReceipt? receipt);
         if (outcome == TreasureOpenResult.Started && receipt is not null)
         {
@@ -994,8 +1003,7 @@ internal sealed partial class AtomicActionRunner
         }
 
         if (outcome == TreasureOpenResult.InventoryFull
-            && Treasure.FirstItem(reward.Chest) is { } blockedItem
-            && InventoryCleanup.TryFreeSlot(ctx, blockedItem, () => ReferenceEquals(Treasure.FirstItem(reward.Chest), blockedItem)))
+            && InventoryCleanup.TryFreeSlotForChest(ctx, () => reward.Chest.Items.HasAny()))
             return AtomicActionResult.RunningResult;
 
         return AtomicActionResult.Handoff(outcome == TreasureOpenResult.InventoryFull
