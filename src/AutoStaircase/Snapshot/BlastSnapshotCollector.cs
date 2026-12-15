@@ -71,13 +71,8 @@ internal sealed partial class SnapshotBuilder
                 ? new Point((int)Math.Round(sumX / expectedValue), (int)Math.Round(sumY / expectedValue))
                 : pending.Center;
 
-            if (expectedValue > 0)
-            {
-                if (pickupStand(lootCenter) is Point pickup)
-                    lootCenter = pickup;
-                else
-                    expectedValue = 0;
-            }
+            if (expectedValue > 0 && pickupStand(lootCenter) is Point pickup)
+                lootCenter = pickup;
 
             double exitProb = singleStoneExitProb > 0.0 && liveCoveredStones > 0
                 ? 1.0 - Math.Pow(1.0 - singleStoneExitProb, liveCoveredStones)
@@ -388,7 +383,7 @@ internal sealed partial class SnapshotBuilder
             if (stock <= 0 || bomb is null)
                 continue;
 
-            int cost = config.BombCost(itemId);
+            int cost = (int)Math.Round(config.BombCost(itemId) * input.ExplosiveCostMultiplier);
             double placementSeconds = 0.18 + ToolControls.SelectionSeconds(farmer, bomb);
             int damage = Mining.BlastDamage(farmer, radius);
             bool canTank = (damage == 0) || (config.AllowTankBombs
@@ -542,7 +537,7 @@ internal sealed partial class SnapshotBuilder
     {
         Farmer farmer = input.Farmer;
         ModConfig config = input.Config;
-        int cost = config.BombCost(Mining.ExplosiveAmmo);
+        int cost = (int)Math.Round(config.BombCost(Mining.ExplosiveAmmo) * input.ExplosiveCostMultiplier);
         double minUsefulValue = (!seekingExit && guaranteedExitPred is null) ? cost * 0.35 : 0.0;
         if (minUsefulValue > 0.0)
         {

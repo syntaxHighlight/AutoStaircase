@@ -14,7 +14,6 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
     private readonly Dictionary<string, double> smeltedValues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> geodeValues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> geodePrizes = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, double?> shopPrices = new(StringComparer.Ordinal);
     private Dictionary<string, double>? harvestPrices;
 
     public double Get(string qualifiedId)
@@ -106,8 +105,6 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
             "(O)909" => "(O)910",
             _ => null
         };
-        if ((barId is not null || item.QualifiedItemId == Coal) && BlacksmithPrice(item.QualifiedItemId) is double price)
-            return price;
         if (barId is null)
             return raw;
 
@@ -188,9 +185,10 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
         // Only price deterministic metal-to-bar recipes from the ordinary Furnace.
         if (!DataLoader.Machines(Game1.content).TryGetValue(Furnace, out var furnace)
             || furnace.OutputRules is null || furnace.AdditionalConsumedItems is not { Count: 1 }
-            || !ModConfig.ItemMatches(furnace.AdditionalConsumedItems[0].ItemId, Coal)
-            || (config.ItemValues.GetValueOrDefault(Coal) ?? BlacksmithPrice(Coal)) is not double fuel)
+            || !ModConfig.ItemMatches(furnace.AdditionalConsumedItems[0].ItemId, Coal))
             return 0;
+
+        double fuel = config.ItemValues.GetValueOrDefault(Coal) ?? CachedValue(Coal, quality: 0);
 
         foreach (var rule in furnace.OutputRules)
         {
@@ -220,51 +218,4 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
 
         return 0;
     }
-
-    private double? BlacksmithPrice(string id)
-    {
-        if (!shopPrices.TryGetValue(id, out double? price))
-            shopPrices.Add(id, price = ReadBlacksmithPrice(id));
-        return price;
-    }
-
-    private static double? ReadBlacksmithPrice(string id)
-    {
-        if (!DataLoader.Shops(Game1.content).TryGetValue("Blacksmith", out var shop) || shop.Currency != 0)
-            return null;
-
-        double? cheapest = null;
-        foreach (var listing in shop.Items)
-        {
-            if (listing.ItemId is null || !ModConfig.ItemMatches(listing.ItemId, id) || listing.Price < 0
-                || listing.IsRecipe || listing.TradeItemId is not null || listing.AvailableStock == 0
-                || listing.AvailableStockModifiers is { Count: > 0 } || listing.RandomItemId is { Count: > 0 }
-                || listing.MinStack > 1 || listing.MaxStack > 1 || listing.StackModifiers is { Count: > 0 }
-                || !IsCurrentYear(listing.Condition) || !CanReadModifiers(listing.PriceModifiers)
-                || (!listing.IgnoreShopPriceModifiers && !CanReadModifiers(shop.PriceModifiers)))
-                continue;
-
-            // The same order as ShopBuilder, without building or synchronizing any shop stock.
-            Item item = ItemRegistry.Create(id);
-            float price = (listing.ApplyProfitMargins ?? shop.ApplyProfitMargins ?? item.appliesProfitMargins())
-                ? (int)(listing.Price * Game1.MasterPlayer.difficultyModifier) : listing.Price;
-            if (!listing.IgnoreShopPriceModifiers)
-                price = Utility.ApplyQuantityModifiers(price, shop.PriceModifiers, shop.PriceModifierMode, targetItem: item);
-            price = Utility.ApplyQuantityModifiers(price, listing.PriceModifiers, listing.PriceModifierMode, targetItem: item);
-
-            int gold = (int)price;
-            if (gold >= 0 && (cheapest is null || gold < cheapest))
-                cheapest = gold;
-        }
-
-        return cheapest;
-    }
-
-    private static bool IsSupportedCondition(string? condition) => condition is null or "YEAR 2" or "!YEAR 2";
-
-    private static bool IsCurrentYear(string? condition) => IsSupportedCondition(condition)
-        && GameStateQuery.CheckConditions(condition);
-
-    private static bool CanReadModifiers(List<QuantityModifier>? modifiers) => modifiers is null
-        || modifiers.All(modifier => IsSupportedCondition(modifier.Condition) && modifier.RandomAmount is not { Count: > 0 });
 }

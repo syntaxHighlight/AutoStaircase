@@ -457,4 +457,57 @@ public sealed class StrategicMdpTests
         Assert.True(nearClose.ExtraFloorBonus > 0.0 && nearClose.ExtraFloorBonus < plentyTime.ExtraFloorBonus * 0.75,
             $"Expected near-close ReachFloor ExtraFloorBonus ({nearClose.ExtraFloorBonus:F1}) to decay smoothly below full ({plentyTime.ExtraFloorBonus:F1})");
     }
+
+    [Fact]
+    public void YieldScaleScalesOreShadowPricesProportionally()
+    {
+        var mdp = new StrategicMdp();
+
+        ShadowPrices basePrices = mdp.Evaluate(DefaultSkullState(depth: 120, staircases: 30) with { YieldScale = 1.0 });
+        ShadowPrices doubled = mdp.Evaluate(DefaultSkullState(depth: 120, staircases: 30) with { YieldScale = 2.0 });
+        ShadowPrices halved = mdp.Evaluate(DefaultSkullState(depth: 120, staircases: 30) with { YieldScale = 0.5 });
+
+        Assert.InRange(doubled.ValuePerSecond / basePrices.ValuePerSecond, 1.99, 2.01);
+        Assert.InRange(doubled.StaircaseShadowCost / basePrices.StaircaseShadowCost, 1.99, 2.01);
+        Assert.InRange(doubled.ExtraFloorBonus / basePrices.ExtraFloorBonus, 1.99, 2.01);
+
+        Assert.InRange(halved.ValuePerSecond / basePrices.ValuePerSecond, 0.49, 0.51);
+        Assert.InRange(halved.StaircaseShadowCost / basePrices.StaircaseShadowCost, 0.49, 0.51);
+        Assert.InRange(halved.ExtraFloorBonus / basePrices.ExtraFloorBonus, 0.49, 0.51);
+    }
+
+    [Fact]
+    public void ExplosiveCostMultiplierIncreasesSmoothlyWhenStockIsLow()
+    {
+        double plenty = StrategicMdp.ExplosiveCostMultiplier(bombs: 40, explosiveAmmo: 100, remainingSeconds: 600);
+        double moderate = StrategicMdp.ExplosiveCostMultiplier(bombs: 15, explosiveAmmo: 0, remainingSeconds: 600);
+        double scarce = StrategicMdp.ExplosiveCostMultiplier(bombs: 3, explosiveAmmo: 0, remainingSeconds: 600);
+        double empty = StrategicMdp.ExplosiveCostMultiplier(bombs: 0, explosiveAmmo: 0, remainingSeconds: 600);
+
+        Assert.Equal(1.0, plenty, 6);
+        Assert.True(moderate > plenty && scarce > moderate && empty >= scarce);
+        Assert.InRange(empty, 1.79, 1.81);
+    }
+
+    [Fact]
+    public void ForStaircaseUseAdaptsCostAndEntryThresholdToStaircaseAbundance()
+    {
+        var basePrices = new ShadowPrices(ValuePerSecond: 200, StaircaseShadowCost: 0, ExtraFloorBonus: 120, FloorEntryThreshold: 150);
+        var noExitFloor = new FloorSnapshot
+        {
+            HasExistingExit = false,
+            StaircasePlacements = [new StaircasePlacementNode(new GridPoint(0, 1), default)]
+        };
+
+        var scarceState = DefaultSkullState(timeOfDay: 1200, closingTime: 2530, depth: 50, staircases: 20);
+        var abundantState = DefaultSkullState(timeOfDay: 1200, closingTime: 2530, depth: 50, staircases: 500);
+
+        ShadowPrices scarceAdjusted = basePrices.ForStaircaseUse(scarceState, descendFirst: false, noExitFloor);
+        ShadowPrices abundantAdjusted = basePrices.ForStaircaseUse(abundantState, descendFirst: false, noExitFloor);
+
+        Assert.True(abundantAdjusted.StaircaseShadowCost < scarceAdjusted.StaircaseShadowCost,
+            $"Expected abundant stair floor ({abundantAdjusted.StaircaseShadowCost:F1}) < scarce ({scarceAdjusted.StaircaseShadowCost:F1})");
+        Assert.Equal(basePrices.FloorEntryThreshold, abundantAdjusted.FloorEntryThreshold, 6);
+        Assert.True(scarceAdjusted.FloorEntryThreshold < abundantAdjusted.FloorEntryThreshold);
+    }
 }

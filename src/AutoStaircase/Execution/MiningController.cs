@@ -51,7 +51,7 @@ internal sealed partial class MiningController
     private Item? heldUpItem;
     private ConditionalWeakTable<GameLocation, List<Mining.Pending>>? abandonedExplosions;
     private (MiningGoal Goal, MiningItemPolicy Policy, Dictionary<string, int?> Prices,
-        Dictionary<(string Id, int Quality), (int Count, double UnitValue)> Stock, double Seconds, int Ticks)? harvestFloorEntry;
+        Dictionary<(string Id, int Quality), (int Count, double UnitValue)> Stock, double ExplosiveCost, double Seconds, int Ticks)? harvestFloorEntry;
     private int observedHarvestFloors;
 
     // Floor-level state
@@ -626,12 +626,18 @@ internal sealed partial class MiningController
         int totalAmmo = invStock.TotalAmmo;
         int staircases = invStock.Staircases;
 
+        MiningValue valuation = GetMiningValue(farmer, config, policy);
+        double yieldScale = ComputeValuationYieldScale(dungeon, depth, config, policy, valuation);
+        int closingTime = config.NightProtectionTime ?? 2600;
+        double remainingSec = StrategicMdp.RemainingRealSeconds(dungeon, Game1.timeOfDay, closingTime, Context.IsMultiplayer);
+        double explosiveCostMultiplier = StrategicMdp.ExplosiveCostMultiplier(totalBombs, totalAmmo, remainingSec);
+
         var baseStrategicState = new StrategicState(
             dungeon,
             config.Goal,
             config.Aggressiveness,
             Game1.timeOfDay,
-            config.NightProtectionTime ?? 2600,
+            closingTime,
             depth,
             targetFloor,
             staircases,
@@ -639,7 +645,8 @@ internal sealed partial class MiningController
             totalAmmo,
             config.StaircaseCost,
             ObservedRatePerSecond: 0.0,
-            IsMultiplayer: Context.IsMultiplayer);
+            IsMultiplayer: Context.IsMultiplayer,
+            YieldScale: yieldScale);
 
         ShadowPrices prices;
         if (observedHarvestFloors > 0)
@@ -660,7 +667,6 @@ internal sealed partial class MiningController
             && MineExpedition.IsSkullCavern(mine)
             && (Treasure.IsRewardFloor(mine) || Treasure.GetUnopened(mine).Count > 0);
         bool reachedTarget = MineExpedition.ReachedTarget(mine, config);
-        MiningValue valuation = GetMiningValue(farmer, config, policy);
 
         var input = new SnapshotInput(
             Mine: mine,
@@ -695,7 +701,9 @@ internal sealed partial class MiningController
             ShaftDelay: VanillaActionTiming.ShaftDelay(lastShaftTime, lastLadderTime, Context.IsMultiplayer),
             AllowRecovery: policy.HasDiscards && mine.debris.Count > 0
                 && TrashRecovery.Enabled(Context.IsMultiplayer, config.AllowMultiplayerTrashRecovery)
-                && IsPickupSafe(mine, farmer, config));
+                && IsPickupSafe(mine, farmer, config),
+            ExplosiveCostMultiplier: explosiveCostMultiplier,
+            RecentBlastSettling: blastLootGrace > 0);
 
         bool profilePhases = string.Equals(Environment.GetEnvironmentVariable("AUTOSTAIRCASE_PROFILE_PHASES"), "1", StringComparison.Ordinal);
         long t0 = profilePhases ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -1113,6 +1121,11 @@ internal sealed partial class MiningController
 
         return false;
     }
+
+    internal double EstimateItemValue(Farmer farmer, ModConfig config, MiningItemPolicy policy, Item item) =>
+        policy.HandlingFor(item.QualifiedItemId) == ItemHandling.Discard
+            ? 0.0
+            : GetMiningValue(farmer, config, policy).Get(item);
 
     private MiningValue GetMiningValue(Farmer farmer, ModConfig config, MiningItemPolicy policy)
     {

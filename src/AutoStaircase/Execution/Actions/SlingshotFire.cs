@@ -111,6 +111,8 @@ internal sealed class SlingshotFire : IDisposable
         return null;
     }
 
+    internal Point Cursor => cursor;
+
     internal bool TimedOut => Game1.ticks - startedAt >= DrawTimeoutUpdates;
 
     internal bool AmmoUnchanged => tool.attachments.Count == 1 && ReferenceEquals(tool.attachments[0], ammo)

@@ -21,22 +21,96 @@ internal sealed partial class MiningController
         MiningValue valuation = GetMiningValue(farmer, config, policy);
         bool targetItemsMode = config.Goal == MiningGoal.TargetItems && policy.HasTargets;
         var stock = CaptureHarvestStock(farmer, policy, valuation, targetItemsMode);
+        double explosiveCost = CaptureExplosiveStockCost(farmer, config);
 
         if (completedFloor && harvestFloorEntry is { } entry && seconds >= entry.Seconds)
         {
             double collected = ComputeCollectedValue(entry.Stock, stock);
+            double spentExplosives = Math.Max(0.0, entry.ExplosiveCost - explosiveCost);
+            double netCollected = Math.Max(0.0, collected - spentExplosives);
             double elapsed = seconds - entry.Seconds;
             if (elapsed <= 0.001 && ticks > entry.Ticks)
                 elapsed = (ticks - entry.Ticks) / 60.0;
 
-            if (elapsed > 0.0 || collected > 0.0)
+            if (elapsed > 0.0 || netCollected > 0.0)
             {
-                harvestRate.Observe(collected, Math.Max(0.05, elapsed));
+                harvestRate.Observe(netCollected, Math.Max(0.05, elapsed));
                 observedHarvestFloors++;
             }
         }
 
-        harvestFloorEntry = (config.Goal, policy, config.ItemValues, stock, seconds, ticks);
+        harvestFloorEntry = (config.Goal, policy, config.ItemValues, stock, explosiveCost, seconds, ticks);
+    }
+
+    private static double CaptureExplosiveStockCost(Farmer farmer, ModConfig config)
+    {
+        double total = 0.0;
+        var items = farmer.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            Item? item = items[i];
+            if (item is null || item.Stack <= 0)
+                continue;
+
+            string qid = item.QualifiedItemId;
+            if (qid is Mining.CherryBombId or Mining.BombId or Mining.MegaBombId or Mining.ExplosiveAmmo)
+            {
+                total += item.Stack * config.BombCost(qid);
+            }
+            else if (item is StardewValley.Tools.Slingshot tool && tool.attachments.Count > 0
+                && tool.attachments[0] is { QualifiedItemId: Mining.ExplosiveAmmo, Stack: > 0 } loaded)
+            {
+                total += loaded.Stack * config.BombCost(Mining.ExplosiveAmmo);
+            }
+        }
+        return total;
+    }
+
+    private static double ComputeValuationYieldScale(
+        DungeonKind dungeon,
+        int depth,
+        ModConfig config,
+        MiningItemPolicy policy,
+        MiningValue valuation)
+    {
+        bool targetItems = config.Goal == MiningGoal.TargetItems && policy.HasTargets;
+        Func<string, double> price = targetItems ? valuation.HarvestScoreObject : valuation.GetObject;
+
+        static double BaselinePrice(string id) => id switch
+        {
+            "386" => 197.0,
+            "384" => 47.0,
+            "380" => 21.0,
+            "378" => 9.0,
+            "382" => 15.0,
+            "909" => 597.0,
+            "848" => 50.0,
+            "72" => 750.0,
+            "74" => 2000.0,
+            "749" => 115.0,
+            "390" => 2.0,
+            _ => 0.0
+        };
+
+        if (dungeon == DungeonKind.SkullCavern)
+        {
+            var drops = new SkullCavernDrops(Floor: 100);
+            double current = drops.ValueOf("765", price) + drops.ValueOf("764", price) + 4.0 * drops.ValueOf("668", price);
+            double baseline = drops.ValueOf("765", BaselinePrice) + drops.ValueOf("764", BaselinePrice) + 4.0 * drops.ValueOf("668", BaselinePrice);
+            return StrategicMdp.ComputeYieldScale(current, baseline);
+        }
+
+        if (dungeon == DungeonKind.Volcano)
+        {
+            double current = 2.0 * price("848") + price("384") + 0.5 * price("386");
+            double baseline = 2.0 * BaselinePrice("848") + BaselinePrice("384") + 0.5 * BaselinePrice("386");
+            return StrategicMdp.ComputeYieldScale(current, baseline);
+        }
+
+        string oreId = depth < 40 ? "378" : depth < 80 ? "380" : "384";
+        double minesCurrent = 2.0 * price(oreId) + price("382");
+        double minesBaseline = 2.0 * BaselinePrice(oreId) + BaselinePrice("382");
+        return StrategicMdp.ComputeYieldScale(minesCurrent, minesBaseline);
     }
 
     private static Dictionary<(string Id, int Quality), (int Count, double UnitValue)> CaptureHarvestStock(

@@ -291,7 +291,6 @@ internal sealed partial class AtomicActionRunner
     private VolcanoState volcanoState;
     private PlacedLadderState placedLadderState;
     private CombatState combatState;
-    private bool settlingLoot;
 
     // Reusable zero-allocation buffers for DWA context construction and loot sweeping
     private readonly List<ActiveBlastHazard> blastHazardBuf = new(8);
@@ -707,7 +706,7 @@ internal sealed partial class AtomicActionRunner
         bool allSafelyPulling = true;
         bool allAttached = true;
         bool anyNeedApproach = false;
-        int innerRadius = Math.Max(32, radius - 24);
+        int innerRadius = Math.Max(32, radius - 40);
         for (int i = 0; i < sweepDropBuf.Count; i++)
         {
             LootDrop drop = sweepDropBuf[i];
@@ -730,7 +729,7 @@ internal sealed partial class AtomicActionRunner
             if (TryEvadeImminentHazard(ctx))
                 return AtomicActionResult.RunningResult;
 
-            if ((!settlingLoot || allAttached) && allSafelyPulling && sweep.LeadTile is GridPoint lead)
+            if (allAttached && allSafelyPulling && sweep.LeadTile is GridPoint lead)
             {
                 Point nextStand = new(lead.X, lead.Y);
                 if (ctx.Farmer.TilePoint != nextStand)
@@ -743,7 +742,6 @@ internal sealed partial class AtomicActionRunner
                 }
             }
 
-            settlingLoot = true;
             ctx.Motion.Stop();
             ctx.Loot.SetUnsettled(sweepDropBuf);
 
@@ -760,7 +758,6 @@ internal sealed partial class AtomicActionRunner
         }
 
         // Walk directly toward target tile (disable secondary loot hints to prevent tug-of-war twitching).
-        settlingLoot = false;
         DwaContext dwa = BuildDwaContext(ctx, includeLootHints: false);
         MotionStatus move = ctx.Motion.MoveTowards(ctx.Mine, ctx.Farmer, targetTile, in dwa,
             ctx.Config.DiagonalMovement, exactCenter: true);
@@ -1464,7 +1461,6 @@ internal sealed partial class AtomicActionRunner
         volcanoState = default;
         placedLadderState = default;
         combatState = default;
-        settlingLoot = false;
     }
 
     internal static bool IsSameOngoingIntent(FloorIntent? current, FloorIntent next) => (current, next) switch

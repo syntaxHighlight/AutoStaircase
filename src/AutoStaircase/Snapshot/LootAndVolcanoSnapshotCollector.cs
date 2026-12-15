@@ -252,7 +252,7 @@ internal sealed partial class SnapshotBuilder
         }
 
         Farmer farmer = input.Farmer;
-        int standingRadius = Math.Max(32, pickupRadiusPixels - Navigation.CenterTolerance);
+        int standingRadius = Math.Max(32, pickupRadiusPixels - Math.Max(Navigation.CenterTolerance, 24));
         int clusterRadiusSq = standingRadius * standingRadius;
         var assigned = new bool[dropBuffer.Count];
         PickupStack[]? competing = Loot.CompetingStacks(farmer, dropBuffer, out freeSlots);
@@ -326,12 +326,11 @@ internal sealed partial class SnapshotBuilder
                     allCanAccept = false;
             }
 
-            // Skip low-value ordinary clutter (especially distant single stones/slimes) to avoid cross-map detours.
-            if (!seed.Recovery && !required && !priority && !special && input.ValuePerSecond > 0.0)
+            // Skip only trivial distant clutter; keep nearby or in-magnet-range drops so blasted scatter is evaluated by the planner.
+            if (!seed.Recovery && !required && !priority && !special && !allInMagnetRange
+                && seed.DistanceHere > 3 * TileSize && input.ValuePerSecond > 0.0)
             {
-                double minClusterValue = allInMagnetRange
-                    ? input.ValuePerSecond * 0.10
-                    : input.ValuePerSecond * 0.25;
+                double minClusterValue = Math.Min(40.0, input.ValuePerSecond * 0.05);
                 if (totalValue < minClusterValue)
                     continue;
             }

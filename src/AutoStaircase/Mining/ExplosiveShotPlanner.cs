@@ -85,18 +85,11 @@ internal static class ExplosiveShotPlanner
     internal static double DrawSeconds(Slingshot tool) =>
         VanillaActionTiming.DrawSeconds(Game1.options.useLegacySlingshotFiring, tool.GetRequiredChargeTime());
 
-    internal static Point? VisibleAim(Vector2 origin, Point target)
+    internal static Point? WorldAim(Vector2 origin, Point target)
     {
-        var view = Game1.viewport;
-        var cursor = ShotGeometry.VisibleCursor(origin.X, origin.Y, target.X, target.Y,
-            Game1.options.useLegacySlingshotFiring, view.X, view.Y, view.Width, view.Height);
+        var cursor = ShotGeometry.AimCursor(origin.X, origin.Y, target.X, target.Y,
+            Game1.options.useLegacySlingshotFiring);
         return cursor is { } p ? new Point(p.X, p.Y) : null;
-    }
-
-    private static Point ShotAim(Vector2 origin, Point target)
-    {
-        var (x, y) = ShotGeometry.CursorForTarget(origin.X, origin.Y, target.X, target.Y, Game1.options.useLegacySlingshotFiring);
-        return new Point(x, y);
     }
 
     internal static Point ShotTargetPixel(Vector2 origin, Point tile, int sample)
@@ -297,9 +290,7 @@ internal static class ExplosiveShotPlanner
                 if ((x == 0 && y == 0) || !traced.Add((stand, x, y)))
                     continue;
 
-                // The camera can move on the way to a different stand. Its actual
-                // viewport is checked again at draw start and at release.
-                Point? cursor = stand == farmerTile ? VisibleAim(origin, target) : ShotAim(origin, target);
+                Point? cursor = WorldAim(origin, target);
                 if (cursor is Point aim && FindImpactCached(mine, farmer, tool, origin, aim, rangeTiles,
                     characterBoxes, reverse, multiplier, hasTerrain, useStaticCache, worthSecondTrace) is { } impact)
                     yield return new ShotOption(stand, target, impact, distance);

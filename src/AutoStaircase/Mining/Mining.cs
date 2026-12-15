@@ -746,15 +746,29 @@ internal static class Mining
                 return new BlastStart.Rejected("The planned slingshot is no longer available.");
 
             Vector2 origin = tool.GetShootOrigin(farmer);
-            if (ExplosiveShotPlanner.VisibleAim(origin, candidate.ShotTarget) is not Point cursor
+            Point? resolvedCursor = draw is not null
+                ? draw.Cursor
+                : ExplosiveShotPlanner.WorldAim(origin, candidate.ShotTarget);
+            if (resolvedCursor is not Point cursor
                 || ExplosiveShotPlanner.FindImpact(mine, farmer, tool, origin, cursor, SlingshotFire.RangeTiles) is not { } impact
-                || impact.Center != candidate.Center || impact.SecondaryCenter != candidate.Impact?.SecondaryCenter
                 || !mine.isTileOnMap(impact.Center.ToVector2()))
                 return new BlastStart.Rejected("The shot has no reliable first collision from the actual position.");
 
+            if (draw is null)
+            {
+                if (impact.Center != candidate.Center || impact.SecondaryCenter != candidate.Impact?.SecondaryCenter)
+                    return new BlastStart.Rejected("The shot has no reliable first collision from the actual position.");
+            }
+            else
+            {
+                int drift = Math.Max(Math.Abs(impact.Center.X - candidate.Center.X), Math.Abs(impact.Center.Y - candidate.Center.Y));
+                if (drift > 1)
+                    return new BlastStart.Rejected("The shot collision shifted away from the planned target during the draw.");
+            }
+
             shotCursor = cursor;
             shotImpact = impact;
-            candidate = candidate with { Impact = impact };
+            candidate = candidate with { Center = impact.Center, Impact = impact };
         }
 
         int fullDamage = BlastDamage(farmer, radius);
@@ -783,8 +797,9 @@ internal static class Mining
             for (int i = 0; i < pending.Count; i++)
                 pending[i].ReserveCoveredStones(stones);
             // A teammate can remove the valuable part of a cluster while the
-            // wall and a few ordinary stones remain. Reprice the changed plan.
-            if (candidate.ShotStones is { } planned)
+            // wall and a few ordinary stones remain. Reprice the changed plan before starting a draw;
+            // once a draw is already charged, release as long as breakable stones remain in the blast.
+            if (draw is null && candidate.ShotStones is { } planned)
             {
                 foreach (Point tile in planned)
                 {

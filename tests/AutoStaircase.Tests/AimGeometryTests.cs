@@ -16,6 +16,20 @@ public sealed class AimGeometryTests
     }
 
     [Fact]
+    public void AimCursorUsesPureWorldCoordinatesAndEnforcesMinimumLegacyPull()
+    {
+        // Modern mode returns exact world target even far outside any viewport.
+        Assert.Equal((2400, 200), ShotGeometry.AimCursor(400, 200, 2400, 200, legacy: false));
+        // Legacy mode reflects across origin without clamping to any viewport.
+        Assert.Equal((-1600, 240), ShotGeometry.AimCursor(400, 200, 2400, 200, legacy: true));
+        // Close legacy target is stretched to >= 101px from pivot (400, 240).
+        Assert.Equal((400, 139), ShotGeometry.AimCursor(400, 200, 400, 250, legacy: true));
+        // Coincident target returns null.
+        Assert.Null(ShotGeometry.AimCursor(400, 200, 400, 200, legacy: false));
+        Assert.Null(ShotGeometry.AimCursor(400, 200, 400, 200, legacy: true));
+    }
+
+    [Fact]
     public void MiningAimsAtTheTargetInsteadOfRoundingToAFixedDirection()
     {
         var (x, y) = ShotGeometry.TargetPixel(10 * 64 + 32, 10 * 64 - 8, 24, 15, sample: 0);

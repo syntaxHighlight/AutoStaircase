@@ -112,7 +112,9 @@ internal readonly record struct SnapshotInput(
     IReadOnlyDictionary<string, int>? PreScannedStockMap = null,
     MenuTiming ChestReceiptTime = default,
     MenuTiming ShaftDelay = default,
-    bool AllowRecovery = false);
+    bool AllowRecovery = false,
+    double ExplosiveCostMultiplier = 1.0,
+    bool RecentBlastSettling = false);
 
 internal readonly record struct BuiltSnapshot(
     FloorSnapshot Snapshot,
@@ -471,7 +473,11 @@ internal sealed partial class SnapshotBuilder
         var lootNodes = new List<LootClusterNode>(16);
         int freeSlots = 0;
         if (!input.SkipTreasureFloor)
-            CollectLootClusters(input, routes, pickupRadiusPixels, ringClicks, lootNodes, out freeSlots);
+        {
+            int lootPickupRadius = input.ActiveBlasts.Count == 0 ? pickupRadiusPixels : farmer.GetAppliedMagneticRadius();
+            int lootRingClicks = input.ActiveBlasts.Count == 0 ? ringClicks : 0;
+            CollectLootClusters(input, routes, lootPickupRadius, lootRingClicks, lootNodes, out freeSlots);
+        }
 
         // 9. Combat Targets (Priority monsters, Special slimes, Lava Lurks, Infested clears, Exit-search monsters)
         var combatNodes = new List<CombatTargetNode>(6);
@@ -507,6 +513,8 @@ internal sealed partial class SnapshotBuilder
             Stock = stockSnapshot,
             MaxPendingBlasts = config.MaxPendingExplosions,
             RemainingFloorBlasts = Math.Max(0, config.BombsPerFloor - input.BombsUsed),
+            BombsUsedOnFloor = input.BombsUsed,
+            RecentBlastSettling = input.RecentBlastSettling,
             Dungeon = dungeon,
             Floor = floor,
             MustClearMonsters = mustClearMonsters,

@@ -56,14 +56,23 @@ public sealed class TimelinePlannerTests
         Assert.Equal(surplus, surplus.ForStaircaseUse(state, true, floor));
         Assert.Equal(surplus, surplus.ForStaircaseUse(state with { Goal = MiningGoal.ReachFloor }, false, floor));
 
-        var ore = new FloorSnapshot
+        var sparseOre = new FloorSnapshot
         {
             StaircasePlacements = stairs,
             StoneValues = [200],
             Pickaxes = [new PickaxeActionNode(2, new GridPoint(1, 0), default, 1, 0.2, 200, 0, 0, false, 0, false, false)]
         };
-        Assert.IsType<PlaceStaircaseIntent>(planner.Plan(ore, surplus).PrimaryIntent);
-        Assert.IsType<SwingPickaxeIntent>(planner.Plan(ore, surplus.ForStaircaseUse(state, false, ore)).PrimaryIntent);
+        // With abundant surplus staircases, a single low-margin ore below FloorEntryThreshold is skipped via staircase.
+        Assert.IsType<PlaceStaircaseIntent>(planner.Plan(sparseOre, surplus).PrimaryIntent);
+        Assert.IsType<PlaceStaircaseIntent>(planner.Plan(sparseOre, surplus.ForStaircaseUse(state, false, sparseOre)).PrimaryIntent);
+
+        var richOre = new FloorSnapshot
+        {
+            StaircasePlacements = stairs,
+            StoneValues = [450],
+            Pickaxes = [new PickaxeActionNode(2, new GridPoint(1, 0), default, 1, 0.2, 450, 0, 0, false, 0, false, false)]
+        };
+        Assert.IsType<SwingPickaxeIntent>(planner.Plan(richOre, surplus.ForStaircaseUse(state, false, richOre)).PrimaryIntent);
     }
 
     [Fact]
@@ -2263,5 +2272,68 @@ public sealed class TimelinePlannerTests
 
         TimelinePlan plan = planner.Plan(snapshot, StandardPrices);
         Assert.Single(plan.PlannedNodeIds);
+    }
+
+    [Fact]
+    public void FreshBlastedGroundLootIsCollectedWithoutChargingFloorEntryThreshold()
+    {
+        var planner = new TimelinePlanner();
+        var highEntryPrices = new ShadowPrices(
+            ValuePerSecond: 200.0,
+            StaircaseShadowCost: 250.0,
+            ExtraFloorBonus: 120.0,
+            FloorEntryThreshold: 1200.0);
+
+        // Non-priority ground loot worth 350g at 2 tiles away (0.4s walk + 0.25s pull = 130g time cost -> +220g net).
+        // Even with FloorEntryThreshold = 1200g and empty previousPlannedNodeIds, ground loot must be collected.
+        var snapshot = new FloorSnapshot
+        {
+            PlayerTile = new GridPoint(0, 0),
+            MoveTilesPerSecond = 5.0,
+            HasExistingExit = false,
+            StaircasePlacements = new[] { new StaircasePlacementNode(new GridPoint(0, 1), new GridPoint(0, 0)) },
+            Loot = new[]
+            {
+                new LootClusterNode(701, new GridPoint(2, 0), Value: 350.0, Priority: false, Required: false,
+                    Special: false, PullSeconds: 0.25, CanAccept: true, CanMakeRoom: true)
+            },
+            DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
+        };
+
+        TimelinePlan plan = planner.Plan(snapshot, highEntryPrices, previousPlannedNodeIds: Array.Empty<int>());
+        Assert.IsType<SweepLootIntent>(plan.PrimaryIntent);
+    }
+
+    [Fact]
+    public void ActiveBlastWithTemporarilyUnreachableLootCenterStillWaitsToCollect()
+    {
+        var planner = new TimelinePlanner();
+        var lootCenter = new GridPoint(4, 0);
+
+        // Unexploded stones currently block pathing to lootCenter (DistanceSecondsProvider returns null),
+        // while SafeEdgeTile (2, 0) is reachable. The planner must wait/preposition rather than abandoning the blast.
+        var snapshot = new FloorSnapshot
+        {
+            PlayerTile = new GridPoint(0, 0),
+            MoveTilesPerSecond = 5.0,
+            HasExistingExit = true,
+            Exits = new[] { new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0) },
+            ActiveBlasts = new[]
+            {
+                new ActiveBlastNode(
+                    Center: lootCenter,
+                    RadiusTiles: 5.0,
+                    RemainingSeconds: 1.0,
+                    Damage: 0,
+                    ExpectedLootCenter: lootCenter,
+                    ExpectedValue: 1200.0,
+                    SafeEdgeTile: new GridPoint(2, 0))
+            },
+            DistanceSecondsProvider = (a, b) => (a == lootCenter || b == lootCenter) ? null : EuclideanTime(a, b)
+        };
+
+        TimelinePlan plan = planner.Plan(snapshot, StandardPrices);
+        Assert.True(plan.PrimaryIntent is PrepositionForBlastIntent or WaitForActiveBlastsIntent,
+            $"Expected waiting/prepositioning for active blast, got {plan.PrimaryIntent.GetType().Name}");
     }
 }

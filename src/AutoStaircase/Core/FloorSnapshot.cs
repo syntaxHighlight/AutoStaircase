@@ -164,6 +164,8 @@ internal sealed class FloorSnapshot
     public IReadOnlyDictionary<string, int> Stock { get; init; } = EmptyStock;
     public int MaxPendingBlasts { get; init; } = 6;
     public int RemainingFloorBlasts { get; init; } = 24;
+    public int BombsUsedOnFloor { get; init; }
+    public bool RecentBlastSettling { get; init; }
 
     public DungeonKind Dungeon { get; init; } = DungeonKind.SkullCavern;
     public int Floor { get; init; } = 1;

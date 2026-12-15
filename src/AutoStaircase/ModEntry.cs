@@ -22,7 +22,21 @@ public sealed class ModEntry : Mod
         () => Context.IsWorldReady ? runs.Value.MiningActivity : null,
         TryStartContinuous,
         StopAutomation,
-        () => lastUpdateMs.Value);
+        () => lastUpdateMs.Value,
+        EstimateItemValue);
+
+    private double EstimateItemValue(Item item)
+    {
+        if (!Context.IsWorldReady || item is null)
+            return 0.0;
+
+        Farmer farmer = Game1.player;
+        GameLocation? loc = farmer.currentLocation;
+        MiningItemPolicy policy = loc is not null
+            ? config.ItemPolicy(loc)
+            : new MiningItemPolicy(config.SkullCavernItems);
+        return runs.Value.EstimateItemValue(farmer, config, policy, item);
+    }
 
     private bool TryStartContinuous()
     {
@@ -220,14 +234,16 @@ public sealed class AutomationStatus
     private readonly Func<bool> startContinuous;
     private readonly Action stopAutomation;
     private readonly Func<double> getLastUpdateMs;
+    private readonly Func<Item, double> estimateItemValue;
 
     internal AutomationStatus(Func<bool?> getMiningActivity, Func<bool> startContinuous,
-        Action stopAutomation, Func<double> getLastUpdateMs)
+        Action stopAutomation, Func<double> getLastUpdateMs, Func<Item, double> estimateItemValue)
     {
         this.getMiningActivity = getMiningActivity;
         this.startContinuous = startContinuous;
         this.stopAutomation = stopAutomation;
         this.getLastUpdateMs = getLastUpdateMs;
+        this.estimateItemValue = estimateItemValue;
     }
 
     /// <summary>Returns true during mining, false during descent, or null when automation is idle.</summary>
@@ -241,4 +257,7 @@ public sealed class AutomationStatus
 
     /// <summary>Returns the CPU milliseconds spent inside AutoStaircase on the latest update tick.</summary>
     public double GetLastUpdateMilliseconds() => getLastUpdateMs();
+
+    /// <summary>Estimates an item's unit value under the current AutoStaircase pricing and policy.</summary>
+    public double EstimateItemValue(Item item) => estimateItemValue(item);
 }

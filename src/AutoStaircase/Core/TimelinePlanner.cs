@@ -548,13 +548,15 @@ internal sealed partial class TimelinePlanner
         bool hasMustWaitBlast = HasMustWaitActiveBlast(snapshot.ActiveBlasts);
 
         bool hasMandatoryWork = ctx.TotalMandatoryCount > 0 || !hasDirectExit || hasMustWaitBlast;
-        bool firstIsPriorityLoot = bestLen > 0
-            && nodes[bestSeq[0]].Kind == PlanNodeKind.Loot
-            && nodes[bestSeq[0]].IsPriority;
+        bool firstIsLoot = bestLen > 0 && nodes[bestSeq[0]].Kind == PlanNodeKind.Loot;
+        bool floorAlreadyCommitted = snapshot.ActiveBlasts.Count > 0
+            || snapshot.BombsUsedOnFloor > 0
+            || snapshot.RecentBlastSettling;
 
-        // Hysteresis when already executing a plan on this floor to avoid tick-to-tick chatter.
+        // FloorEntryThreshold screens whether to start fresh mining on a barren floor.
+        // Never charge it against already-dropped ground loot or a floor where blasts were already spent.
         double entryThreshold;
-        if (snapshot.ActiveBlasts.Count > 0 || firstIsPriorityLoot || hasMandatoryWork)
+        if (floorAlreadyCommitted || firstIsLoot || hasMandatoryWork)
             entryThreshold = 0.0;
         else if (previousPlannedNodeIds is { Count: > 0 })
             entryThreshold = prices.FloorEntryThreshold * 0.25;

@@ -36,6 +36,30 @@ internal static class ShotGeometry
     internal static (int X, int Y) CursorForTarget(float originX, float originY, int targetX, int targetY, bool legacy) =>
         legacy ? ((int)(2 * originX - targetX), (int)(2 * originY - targetY + OriginLift)) : (targetX, targetY);
 
+    // Pure world-space aim cursor (viewport-independent, immune to camera smoothing/zoom mods).
+    // Reverse draw pivots at the standing pixel, 40 pixels below the projectile origin, and needs
+    // at least 101 pixels of drag so native GetBackArmDistance > 4 latches reliably.
+    internal static (int X, int Y)? AimCursor(float originX, float originY, int targetX, int targetY, bool legacy)
+    {
+        var (x, y) = CursorForTarget(originX, originY, targetX, targetY, legacy);
+        int px = (int)originX, py = (int)originY + (legacy ? OriginLift : 0);
+        int dx = x - px, dy = y - py;
+        if (dx == 0 && dy == 0)
+            return null;
+
+        if (legacy)
+        {
+            double distSq = (double)dx * dx + (double)dy * dy;
+            if (distSq < 101.0 * 101.0)
+            {
+                double scale = 101.0 / Math.Sqrt(distSq);
+                return (px + (int)Math.Round(dx * scale), py + (int)Math.Round(dy * scale));
+            }
+        }
+
+        return (x, y);
+    }
+
     // The cursor must be reachable in the current world viewport. Reverse draw
     // pivots at the standing pixel, 40 pixels below the projectile origin.
     internal static (int X, int Y)? VisibleCursor(float originX, float originY, int targetX, int targetY,

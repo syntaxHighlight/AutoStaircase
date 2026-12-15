@@ -30,7 +30,8 @@ internal readonly record struct StrategicState(
     int ExplosiveAmmo,
     int StaircaseCostOverride,
     double ObservedRatePerSecond,
-    bool IsMultiplayer = false);
+    bool IsMultiplayer = false,
+    double YieldScale = 1.0);
 
 internal readonly record struct ShadowPrices(
     double ValuePerSecond,
@@ -44,12 +45,22 @@ internal readonly record struct ShadowPrices(
             || state.StaircaseCostOverride > 0 || (floor.IsInfested && floor.SkipInfestedWithStaircase))
             return this;
 
-        // Surplus today still costs a staircase from tomorrow's stock. Price it at least
-        // like five seconds of harvesting, and don't charge another setup fee to look for an exit.
+        // Cross-day staircase replacement cost adapts smoothly to staircase abundance:
+        // abundant stocks stay low enough to skip barren floors promptly while still
+        // preferring a 1-second-away existing ladder, and preserve floor entry screening.
+        double remainingSec = StrategicMdp.RemainingRealSeconds(state.Dungeon, state.TimeOfDay, state.ClosingTime, state.IsMultiplayer);
+        double usableFloors = Math.Max(1.0, remainingSec / 6.0);
+        double coverage = state.Staircases / usableFloors;
+        double abundance = Math.Clamp((coverage - 0.8) / 1.4, 0.0, 1.0);
+        double floorSeconds = 2.2 - 1.05 * abundance;
+        double jadeAnchor = 250.0 * Math.Clamp(state.YieldScale, 0.5, 4.0);
+        double crossDayFloor = remainingSec > 0.0 ? Math.Max(jadeAnchor, floorSeconds * ValuePerSecond) : 0.0;
+        double entryKeep = floor.HasExistingExit ? 1.0 : Math.Clamp(coverage, 0.25, 1.0);
+
         return this with
         {
-            StaircaseShadowCost = Math.Max(StaircaseShadowCost, 5 * ValuePerSecond),
-            FloorEntryThreshold = floor.HasExistingExit ? FloorEntryThreshold : 0
+            StaircaseShadowCost = Math.Max(StaircaseShadowCost, crossDayFloor),
+            FloorEntryThreshold = FloorEntryThreshold * entryKeep
         };
     }
 }
@@ -149,6 +160,24 @@ internal sealed class StrategicMdp
         };
     }
 
+    internal static double ComputeYieldScale(double currentReferenceValue, double baselineReferenceValue)
+    {
+        if (baselineReferenceValue <= 1e-6 || !double.IsFinite(currentReferenceValue) || currentReferenceValue <= 0.0)
+            return 1.0;
+        return Math.Clamp(currentReferenceValue / baselineReferenceValue, 0.25, 25.0);
+    }
+
+    internal static double ExplosiveCostMultiplier(int bombs, int explosiveAmmo, double remainingSeconds)
+    {
+        double units = Math.Max(0, bombs) + Math.Max(0, explosiveAmmo) * 0.5;
+        double expectedNeed = Math.Clamp(remainingSeconds / 18.0, 4.0, 40.0);
+        if (units >= expectedNeed)
+            return 1.0;
+
+        double deficit = 1.0 - units / expectedNeed;
+        return 1.0 + 0.8 * deficit * deficit;
+    }
+
     internal static double RemainingRealSeconds(
         DungeonKind dungeon,
         int timeOfDay,
@@ -227,19 +256,21 @@ internal sealed class StrategicMdp
         double cherryPickSetupSeconds = surplusFactor * (0.25 * deepFactor + 0.20 * ultraDeepFactor);
 
         // Smoothly anchor pure ore rate with observed harvest rate; never blend virtual ReachFloor reward.
-        double modelOreRate = rawOreDvDt * cherryPickRateBoost;
+        double yieldScale = Math.Clamp(state.YieldScale, 0.25, 25.0);
+        double scaledRawOreDvDt = rawOreDvDt * yieldScale;
+        double modelOreRate = scaledRawOreDvDt * cherryPickRateBoost;
         double blendedOreRate = BlendWithObserved(modelOreRate, state.ObservedRatePerSecond);
-        double yieldMultiplier = rawOreDvDt > 1e-6
-            ? Math.Clamp(blendedOreRate / rawOreDvDt, 0.5, 3.5)
+        double yieldMultiplier = scaledRawOreDvDt > 1e-6
+            ? Math.Clamp(blendedOreRate / scaledRawOreDvDt, 0.5, 8.0)
             : 1.0;
 
         double valuePerSecond = Math.Max(1.0, (blendedOreRate + rawVirtualDvDt) * timeFactor);
 
         // Synchronize effective yield multiplier to staircase shadow cost and extra floor bonus.
-        double scaledDvDs = rawOreDvDs * yieldMultiplier + rawVirtualDvDs;
+        double scaledDvDs = rawOreDvDs * yieldScale * yieldMultiplier + rawVirtualDvDs;
         double staircaseShadowCost = Math.Max(Math.Max(0, state.StaircaseCostOverride), scaledDvDs * stairFactor);
 
-        double scaledDvDd = rawOreDvDd * yieldMultiplier + rawVirtualDvDd;
+        double scaledDvDd = rawOreDvDd * yieldScale * yieldMultiplier + rawVirtualDvDd;
         double extraFloorBonus = Math.Max(0.0, scaledDvDd * floorFactor);
 
         // Minimum positive net gain over immediately leaving to justify starting floor mining.
@@ -349,10 +380,11 @@ internal sealed class StrategicMdp
         };
         if (state.Goal == MiningGoal.TargetItems)
             tierRate *= 1.15;
-        tierRate *= 0.7 + 0.3 * explosiveWeight;
+        double yieldScale = Math.Clamp(state.YieldScale, 0.25, 25.0);
+        tierRate *= (0.7 + 0.3 * explosiveWeight) * yieldScale;
 
         double blendedRate = BlendWithObserved(tierRate, state.ObservedRatePerSecond);
-        double yieldMultiplier = Math.Clamp(blendedRate / Math.Max(1.0, tierRate), 0.5, 3.5);
+        double yieldMultiplier = Math.Clamp(blendedRate / Math.Max(1.0, tierRate), 0.5, 8.0);
         double valuePerSecond = Math.Max(1.0, blendedRate * timeFactor);
 
         int floorsToTarget = Math.Max(0, targetFloor - depth);
@@ -377,7 +409,7 @@ internal sealed class StrategicMdp
         else
         {
             // Modest gradient below gold tier (floor 80), flatter once in gold tier.
-            double rawFloorGrad = (depth < 80 ? (80 - depth) * 3.5 + 40.0 : 25.0) * yieldMultiplier;
+            double rawFloorGrad = (depth < 80 ? (80 - depth) * 3.5 + 40.0 : 25.0) * yieldScale * yieldMultiplier;
             extraFloorBonus = rawFloorGrad * floorFactor * horizonFactor;
 
             // Staircase value decays as staircase stock exceeds what can be spent in remaining time.
@@ -406,7 +438,8 @@ internal sealed class StrategicMdp
 
         // Volcano floors average ~30s traverse time; reaching Caldera Forge (floor 10) creates urgency.
         double urgency = remainingSec > 1.0 ? Math.Clamp((floorsLeft * 35.0) / remainingSec, 0.55, 3.5) : 3.5;
-        double baseRate = state.Goal == MiningGoal.TargetItems ? 175.0 : 145.0;
+        double yieldScale = Math.Clamp(state.YieldScale, 0.25, 25.0);
+        double baseRate = (state.Goal == MiningGoal.TargetItems ? 175.0 : 145.0) * yieldScale;
         double blendedRate = BlendWithObserved(baseRate, state.ObservedRatePerSecond);
         double effectiveRate = state.Goal == MiningGoal.ReachFloor && depth < targetFloor
             ? Math.Max(baseRate, blendedRate)
@@ -605,7 +638,7 @@ internal sealed class StrategicMdp
         // static model, while keeping a downside floor so shallow-floor history cannot collapse opportunity cost.
         if (observedRate > modelRate)
         {
-            double clampedHigh = Math.Min(observedRate, modelRate * 3.5);
+            double clampedHigh = Math.Min(observedRate, modelRate * 8.0);
             return modelRate * 0.35 + clampedHigh * 0.65;
         }
 

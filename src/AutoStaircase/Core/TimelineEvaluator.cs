@@ -588,8 +588,9 @@ internal sealed partial class TimelinePlanner
 
             if (det.ExpectedValue > 0.0)
             {
-                if (Distance(pos, det.LootCenter) is not double lootWalk
-                    || BlastCandidateFilter.PickupNet(det.ExpectedValue, lootWalk, magnetSlackSeconds,
+                double? directWalk = Distance(pos, det.LootCenter);
+                double lootWalk = directWalk ?? WalkOrFallback(pos, det.LootCenter);
+                if (BlastCandidateFilter.PickupNet(det.ExpectedValue, lootWalk, magnetSlackSeconds,
                         Prices.ValuePerSecond, pickupRingsSelected ? 0 : ringSeconds) <= 0)
                     return;
                 if (!pickupRingsSelected)
@@ -597,7 +598,8 @@ internal sealed partial class TimelinePlanner
                 grossValue += det.ExpectedValue;
                 double effectiveSweep = Math.Max(0.0, lootWalk - magnetSlackSeconds);
                 t += effectiveSweep + BlastLootPullSeconds;
-                pos = det.LootCenter;
+                if (directWalk.HasValue)
+                    pos = det.LootCenter;
             }
         }
 
