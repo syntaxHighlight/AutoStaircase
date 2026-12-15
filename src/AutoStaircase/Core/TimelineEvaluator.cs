@@ -308,8 +308,11 @@ internal sealed partial class TimelinePlanner
                     double exitProb = blast.GuaranteedExit ? 1.0 : Math.Clamp(blast.ExitCreationProbability, 0.0, 1.0);
                     if (Distance(blast.Stand, blast.RetreatTile) is not double retreat)
                         continue;
+                    double? lootWalk = Distance(blast.RetreatTile, blast.WeightedLootCenter);
+                    if (lootWalk.HasValue)
+                        lootWalk += blast.ScatterSweepSeconds;
                     double pickupNet = blast.CanCollect ? BlastCandidateFilter.PickupNet(rawValue,
-                        Distance(blast.RetreatTile, blast.WeightedLootCenter), magnetSlackSeconds, Prices.ValuePerSecond, ringSeconds) : 0;
+                        lootWalk, magnetSlackSeconds, Prices.ValuePerSecond, ringSeconds) : 0;
                     if (pickupNet <= 0 && bonusValue <= 0 && !blast.IsMandatory && exitProb * exitCreationBonus <= 0)
                         continue;
 
@@ -337,6 +340,7 @@ internal sealed partial class TimelinePlanner
                         StoneIndex = -1,
                         ActionSeconds = Math.Max(0.0, blast.ActionSeconds),
                         FuseSeconds = Math.Max(0.0, blast.FuseSeconds),
+                        ScatterSweepSeconds = Math.Max(0.0, blast.ScatterSweepSeconds),
                         ExitProb = exitProb,
                         GuaranteedExit = blast.GuaranteedExit,
                         CanOverlapFuse = blast.CanOverlapFuse,
@@ -589,7 +593,7 @@ internal sealed partial class TimelinePlanner
             if (det.ExpectedValue > 0.0)
             {
                 double? directWalk = Distance(pos, det.LootCenter);
-                double lootWalk = directWalk ?? WalkOrFallback(pos, det.LootCenter);
+                double lootWalk = (directWalk ?? WalkOrFallback(pos, det.LootCenter)) + det.ScatterSweepSeconds;
                 if (BlastCandidateFilter.PickupNet(det.ExpectedValue, lootWalk, magnetSlackSeconds,
                         Prices.ValuePerSecond, pickupRingsSelected ? 0 : ringSeconds) <= 0)
                     return;
@@ -889,6 +893,7 @@ internal sealed partial class TimelinePlanner
                     LootCenter = ab.ExpectedLootCenter,
                     SafeEdgeTile = ab.SafeEdgeTile,
                     ExpectedValue = Math.Max(0.0, ab.ExpectedValue),
+                    ScatterSweepSeconds = Math.Max(0.0, ab.ScatterSweepSeconds),
                     ExitProb = ab.GuaranteedExit ? 1.0 : Math.Clamp(ab.ExitCreationProbability, 0.0, 1.0),
                     GuaranteedExit = ab.GuaranteedExit,
                     IsInitial = true
@@ -1046,6 +1051,7 @@ internal sealed partial class TimelinePlanner
                             LootCenter = node.LootCenter,
                             SafeEdgeTile = node.SafeEdgeTile,
                             ExpectedValue = unclaimed,
+                            ScatterSweepSeconds = node.ScatterSweepSeconds,
                             IsInitial = false
                         };
 

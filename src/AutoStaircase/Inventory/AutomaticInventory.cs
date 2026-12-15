@@ -161,6 +161,11 @@ internal sealed partial class AutomaticInventory
 
         if (batch.Advance() != MenuStep.Abort && IsMyPage)
             return true;
+        if (OwnsMenu)
+        {
+            Close();
+            return Game1.activeClickableMenu is null;
+        }
         Relinquish();
         return false;
     }

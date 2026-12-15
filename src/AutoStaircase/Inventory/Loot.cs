@@ -78,7 +78,8 @@ internal sealed class Loot
         int magneticRadius,
         bool chestRewardsOnly,
         bool allowRecovery,
-        List<LootDrop> output)
+        List<LootDrop> output,
+        InventoryHoldings? holdings = null)
     {
         output.Clear();
         if (location.debris.Count == 0)
@@ -100,7 +101,8 @@ internal sealed class Loot
 
             ItemHandling? handling = policy.HandlingFor(itemInfo.QualifiedItemId);
             bool target = MiningItemPolicy.Includes(handling, ItemHandling.Target);
-            bool priority = MiningItemPolicy.Includes(handling, ItemHandling.Priority);
+            bool priority = MiningItemPolicy.Includes(handling, ItemHandling.Priority)
+                || (handling != ItemHandling.Discard && ItemIntelligence.IsAutoPriority(itemInfo.QualifiedItemId, itemInfo.PhysicalItem, holdings));
             bool required = chestReward || (location is VolcanoDungeon && target);
             bool recovery = handling == ItemHandling.Discard && !required;
             if (recovery && (!allowRecovery

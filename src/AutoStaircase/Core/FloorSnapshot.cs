@@ -43,7 +43,8 @@ internal sealed record BlastActionNode(
     bool CanOverlapFuse,
     double BonusValue = 0.0,
     bool IsMandatory = false,
-    bool CanCollect = true);
+    bool CanCollect = true,
+    double ScatterSweepSeconds = 0.0);
 
 internal sealed record PickaxeActionNode(
     int Id,
@@ -129,7 +130,8 @@ internal sealed record ActiveBlastNode(
     GridPoint SafeEdgeTile,
     double ExitCreationProbability = 0.0,
     bool GuaranteedExit = false,
-    bool MustWait = false);
+    bool MustWait = false,
+    double ScatterSweepSeconds = 0.0);
 
 internal sealed record StaircasePlacementNode(
     GridPoint Tile,

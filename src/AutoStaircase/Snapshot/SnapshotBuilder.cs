@@ -321,7 +321,7 @@ internal sealed partial class SnapshotBuilder
         // 4. Active Blasts
         var activeBlastNodes = input.ActiveBlasts.Count > 0
             ? BuildActiveBlasts(input, routes, retreatBaseBox, GetDropEvaluator(), PickupStand,
-                singleStoneExitProb, guaranteedExitPred, searchingTreasureShaft)
+                singleStoneExitProb, guaranteedExitPred, searchingTreasureShaft, magnetRadiusTiles, moveTilesPerSecond)
             : [];
 
         double activeFuse = 0;
@@ -340,6 +340,8 @@ internal sealed partial class SnapshotBuilder
                 : grossValue > 0 && node.StoneIndices.Length > 0
                     ? node.RetreatTile.DistanceTo(node.WeightedLootCenter) / Math.Max(0.1, moveTilesPerSecond)
                     : null;
+            if (pickupWalk.HasValue)
+                pickupWalk += node.ScatterSweepSeconds;
             double net = BlastCandidateFilter.PickupNet(grossValue, pickupWalk, 0, input.ValuePerSecond, ringSeconds);
             double retreat = DistanceSeconds(node.Stand, node.RetreatTile) ?? double.PositiveInfinity;
             double exitScore = node.GuaranteedExit ? rankExitBonus : node.ExitCreationProbability * rankExitBonus;
@@ -430,14 +432,14 @@ internal sealed partial class SnapshotBuilder
                     {
                         CollectPlacedBlastCandidates(input, routes, inventoryStock, reusableStoneGrid,
                             mapWidth, mapHeight, effectiveHealth, singleStoneExitProb, guaranteedExitPred,
-                            needExitSearch, moveTilesPerSecond, RankBlast, blastNodes);
+                            needExitSearch, magnetRadiusTiles, moveTilesPerSecond, RankBlast, blastNodes);
                     }
 
                     if (shotTool is not null && inventoryStock.TotalAmmo > 0)
                     {
                         CollectSlingshotCandidates(input, shotTool, routes, allBreakableStones, reusableStoneGrid,
                             retreatBaseBox, effectiveHealth, singleStoneExitProb, guaranteedExitPred,
-                            needExitSearch, moveTilesPerSecond, RankBlast, blastNodes);
+                            needExitSearch, magnetRadiusTiles, moveTilesPerSecond, RankBlast, blastNodes);
                     }
                 }
 

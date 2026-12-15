@@ -21,7 +21,9 @@ internal sealed partial class SnapshotBuilder
         Func<Point, Point?> pickupStand,
         double singleStoneExitProb,
         Func<Point, bool>? guaranteedExitPred,
-        bool searchingTreasureShaft)
+        bool searchingTreasureShaft,
+        double magnetRadiusTiles,
+        double moveTilesPerSecond)
     {
         var active = input.ActiveBlasts;
         if (active.Count == 0)
@@ -103,6 +105,22 @@ internal sealed partial class SnapshotBuilder
                 safeEdge = FindLocalSafeEdgeTile(routes, farmer.TilePoint, retreatBaseBox, active, pending, lootCenter, canTankThis);
             }
 
+            double scatterSec = 0.0;
+            if (expectedValue > 0.0 && pendingCoverage.Count > 1)
+            {
+                int minX = int.MaxValue, maxX = int.MinValue, minY = int.MaxValue, maxY = int.MinValue;
+                for (int c = 0; c < pendingCoverage.Count; c++)
+                {
+                    Point st = pendingCoverage[c];
+                    if (st.X < minX) minX = st.X;
+                    if (st.X > maxX) maxX = st.X;
+                    if (st.Y < minY) minY = st.Y;
+                    if (st.Y > maxY) maxY = st.Y;
+                }
+                if (minX <= maxX)
+                    scatterSec = BlastGeometry.EstimateScatterSweepSeconds(Math.Max(maxX - minX, maxY - minY), magnetRadiusTiles, moveTilesPerSecond);
+            }
+
             result.Add(new ActiveBlastNode(
                 ToGrid(pending.Center),
                 pending.Radius > 0 ? pending.Radius + 1.0 : 0.0,
@@ -113,7 +131,8 @@ internal sealed partial class SnapshotBuilder
                 ToGrid(safeEdge),
                 ExitCreationProbability: exitProb,
                 GuaranteedExit: guaranteedExit,
-                MustWait: mustWait));
+                MustWait: mustWait,
+                ScatterSweepSeconds: scatterSec));
         }
 
         return result;
@@ -344,6 +363,7 @@ internal sealed partial class SnapshotBuilder
         double singleStoneExitProb,
         Func<Point, bool>? guaranteedExitPred,
         bool seekingExit,
+        double magnetRadiusTiles,
         double moveTilesPerSecond,
         Func<BlastActionNode, double, double, (BlastActionNode Node, double Score)> rankBlast,
         List<BlastActionNode> output)
@@ -489,10 +509,11 @@ internal sealed partial class SnapshotBuilder
             var e = rawCandidates[keptOrder[i]];
             Point[] keptOffsets = BlastGeometry.BlastOffsets(e.Radius);
             if (!stoneGrid.TryCollectCovered(e.Center, e.Radius, keptOffsets, mapHeight, coveredIndexBuffer,
-                out _, out _, out _, guaranteedExitPred, out _))
+                out _, out _, out _, out int scatterSpanTiles, guaranteedExitPred, out _))
                 continue;
 
             int[] indices = coveredIndexBuffer.ToArray();
+            double scatterSec = BlastGeometry.EstimateScatterSweepSeconds(scatterSpanTiles, magnetRadiusTiles, moveTilesPerSecond);
             var node = new BlastActionNode(
                 Id: 0,
                 ToGrid(e.Center),
@@ -508,7 +529,8 @@ internal sealed partial class SnapshotBuilder
                 ToGrid(e.LootCenter),
                 e.ExitProb,
                 e.GuaranteedExit,
-                e.CanOverlap);
+                e.CanOverlap,
+                ScatterSweepSeconds: scatterSec);
 
             (node, _) = rankBlast(node, e.GrossValue, e.WalkSeconds);
             if (!node.CanCollect && !seekingExit && !e.GuaranteedExit)
@@ -531,6 +553,7 @@ internal sealed partial class SnapshotBuilder
         double singleStoneExitProb,
         Func<Point, bool>? guaranteedExitPred,
         bool seekingExit,
+        double magnetRadiusTiles,
         double moveTilesPerSecond,
         Func<BlastActionNode, double, double, (BlastActionNode Node, double Score)> rankBlast,
         List<BlastActionNode> output)
@@ -598,6 +621,7 @@ internal sealed partial class SnapshotBuilder
             double grossValue = 0.0;
             double sumX = 0.0;
             double sumY = 0.0;
+            int minValX = int.MaxValue, maxValX = int.MinValue, minValY = int.MaxValue, maxValY = int.MinValue;
             bool guaranteedExit = false;
             coveredIndexBuffer.Clear();
 
@@ -614,6 +638,10 @@ internal sealed partial class SnapshotBuilder
                         grossValue += val;
                         sumX += st.X * val;
                         sumY += st.Y * val;
+                        if (st.X < minValX) minValX = st.X;
+                        if (st.X > maxValX) maxValX = st.X;
+                        if (st.Y < minValY) minValY = st.Y;
+                        if (st.Y > maxValY) maxValY = st.Y;
                     }
                 }
                 if (!guaranteedExit && guaranteedExitPred is not null && guaranteedExitPred(st))
@@ -635,6 +663,8 @@ internal sealed partial class SnapshotBuilder
                 : shot.Center;
 
             int[] finalIndices = coveredIndexBuffer.Count > 0 ? coveredIndexBuffer.ToArray() : Array.Empty<int>();
+            int scatterSpanTiles = minValX <= maxValX ? Math.Max(maxValX - minValX, maxValY - minValY) : 0;
+            double scatterSec = BlastGeometry.EstimateScatterSweepSeconds(scatterSpanTiles, magnetRadiusTiles, moveTilesPerSecond);
 
             double fuseSec = shot.FlightUpdates * ExplosiveShotPlanner.FixedFrameSeconds;
 
@@ -653,7 +683,8 @@ internal sealed partial class SnapshotBuilder
                 ToGrid(lootCenter),
                 exitProb,
                 guaranteedExit,
-                CanOverlapFuse: true);
+                CanOverlapFuse: true,
+                ScatterSweepSeconds: scatterSec);
 
             var cand = new Mining.Candidate(shot.Stand, shot.Center, Retreat: null, Mining.ExplosiveAmmo,
                 ShotTarget: shot.Aim, ShootingTool: shotTool, Impact: shot.Impact, ShotStones: shot.Stones);

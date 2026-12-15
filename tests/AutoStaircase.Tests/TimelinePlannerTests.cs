@@ -2336,4 +2336,54 @@ public sealed class TimelinePlannerTests
         Assert.True(plan.PrimaryIntent is PrepositionForBlastIntent or WaitForActiveBlastsIntent,
             $"Expected waiting/prepositioning for active blast, got {plan.PrimaryIntent.GetType().Name}");
     }
+
+    [Fact]
+    public void BlastWithHighScatterSweepTimeIsRejectedWhenNotWorthCollecting()
+    {
+        var planner = new TimelinePlanner();
+        var prices = new ShadowPrices(
+            ValuePerSecond: 400.0,
+            StaircaseShadowCost: 250.0,
+            ExtraFloorBonus: 100.0,
+            FloorEntryThreshold: 0.0);
+
+        FloorSnapshot MakeSnapshot(double scatterSweepSeconds) => new()
+        {
+            PlayerTile = new GridPoint(0, 0),
+            MoveTilesPerSecond = 5.0,
+            HasExistingExit = true,
+            Exits = [new ExitNode(1, new GridPoint(0, 0), new GridPoint(0, 0), false, 1.0, true, 0)],
+            Stock = new Dictionary<string, int> { ["(O)287"] = 10 },
+            StoneValues = [2500.0],
+            Blasts =
+            [
+                new BlastActionNode(
+                    Id: 401,
+                    Center: new GridPoint(2, 0),
+                    Stand: new GridPoint(1, 0),
+                    RetreatTile: new GridPoint(1, 0),
+                    ItemId: "(O)287",
+                    Cost: 600,
+                    Damage: 0,
+                    FuseSeconds: 2.0,
+                    ActionSeconds: 0.2,
+                    IsSlingshot: false,
+                    StoneIndices: [0],
+                    WeightedLootCenter: new GridPoint(2, 0),
+                    ExitCreationProbability: 0.0,
+                    GuaranteedExit: false,
+                    CanOverlapFuse: true,
+                    ScatterSweepSeconds: scatterSweepSeconds)
+            ],
+            DistanceSecondsProvider = (a, b) => EuclideanTime(a, b)
+        };
+
+        // Compact cluster (0s scatter) is profitable to blast and collect.
+        TimelinePlan compact = planner.Plan(MakeSnapshot(0.0), prices);
+        Assert.IsType<PlaceBombIntent>(compact.PrimaryIntent);
+
+        // Widely scattered cluster (4.5s extra sweep) costs 4.5 * 400 = 1800g to sweep -> not worth blasting.
+        TimelinePlan scattered = planner.Plan(MakeSnapshot(4.5), prices);
+        Assert.IsType<TakeExitIntent>(scattered.PrimaryIntent);
+    }
 }

@@ -269,6 +269,7 @@ internal sealed partial class TimelinePlanner
         internal int StoneIndex { get; init; }
         internal double ActionSeconds { get; init; }
         internal double FuseSeconds { get; init; }
+        internal double ScatterSweepSeconds { get; init; }
         internal bool NeedsSlot { get; init; }
         internal double ExitProb { get; init; }
         internal bool GuaranteedExit { get; init; }
@@ -300,6 +301,7 @@ internal sealed partial class TimelinePlanner
         internal GridPoint LootCenter;
         internal GridPoint SafeEdgeTile;
         internal double ExpectedValue;
+        internal double ScatterSweepSeconds;
         internal double ExitProb;
         internal bool GuaranteedExit;
         internal bool IsInitial;

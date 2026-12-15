@@ -284,7 +284,7 @@ public sealed class StrategicMdpTests
     }
 
     [Fact]
-    public void HighObservedHarvestRateQuicklyElevatesDeepOpportunityCostWithoutCollapsingOnLowHistory()
+    public void ObservedHarvestRateSymmetricallyCalibratesOpportunityCostUpAndDown()
     {
         var mdp = new StrategicMdp();
 
@@ -294,24 +294,26 @@ public sealed class StrategicMdpTests
 
         Assert.True(highObserved.ValuePerSecond > baseline.ValuePerSecond * 1.6,
             $"Expected high observed rate ({highObserved.ValuePerSecond:F1}) >> baseline ({baseline.ValuePerSecond:F1})");
-        Assert.True(lowObserved.ValuePerSecond > baseline.ValuePerSecond * 0.7,
-            $"Expected low observed rate ({lowObserved.ValuePerSecond:F1}) to stay protected near baseline ({baseline.ValuePerSecond:F1})");
+        Assert.True(lowObserved.ValuePerSecond < baseline.ValuePerSecond * 0.55,
+            $"Expected low observed rate ({lowObserved.ValuePerSecond:F1}) to symmetrically calibrate down from baseline ({baseline.ValuePerSecond:F1})");
+        Assert.True(lowObserved.ValuePerSecond > baseline.ValuePerSecond * 0.20,
+            $"Expected low observed rate ({lowObserved.ValuePerSecond:F1}) to stay bounded above 0.2x prior ({baseline.ValuePerSecond:F1})");
     }
 
     [Fact]
-    public void DeepSkullCavernWithAbundantStaircasesStrengthensEntryScreeningAndTimeCost()
+    public void DeepSkullCavernWithAbundantStaircasesDrivesStaircaseShadowCostNearZeroWithoutInflatingTimeCost()
     {
         var mdp = new StrategicMdp();
 
-        ShadowPrices scarce = mdp.Evaluate(DefaultSkullState(depth: 2000, staircases: 20));
-        ShadowPrices abundant = mdp.Evaluate(DefaultSkullState(depth: 2000, staircases: 2500));
+        ShadowPrices scarce = mdp.Evaluate(DefaultSkullState(depth: 80, staircases: 20));
+        ShadowPrices abundant = mdp.Evaluate(DefaultSkullState(depth: 80, staircases: 2500));
 
-        Assert.True(abundant.ValuePerSecond > scarce.ValuePerSecond * 1.4,
-            $"Expected abundant-stair deep ValuePerSecond ({abundant.ValuePerSecond:F1}) >> scarce ({scarce.ValuePerSecond:F1})");
-        Assert.True(abundant.FloorEntryThreshold > scarce.FloorEntryThreshold * 1.9,
-            $"Expected abundant-stair deep FloorEntryThreshold ({abundant.FloorEntryThreshold:F1}) >> scarce ({scarce.FloorEntryThreshold:F1})");
+        Assert.True(abundant.ValuePerSecond >= scarce.ValuePerSecond - 1e-6,
+            $"Expected abundant-stair deep ValuePerSecond ({abundant.ValuePerSecond:F1}) >= scarce ({scarce.ValuePerSecond:F1})");
         Assert.True(abundant.StaircaseShadowCost < 1.0,
             $"Expected near-zero staircase shadow cost when stairs far exceed remaining time, got {abundant.StaircaseShadowCost:F2}");
+        Assert.True(scarce.StaircaseShadowCost > abundant.StaircaseShadowCost,
+            $"Expected scarce staircase shadow cost ({scarce.StaircaseShadowCost:F1}) > abundant ({abundant.StaircaseShadowCost:F1})");
     }
 
     [Fact]
@@ -490,7 +492,7 @@ public sealed class StrategicMdpTests
     }
 
     [Fact]
-    public void ForStaircaseUseAdaptsCostAndEntryThresholdToStaircaseAbundance()
+    public void ForStaircaseUseEnforcesJadeAnchorFloorWithoutHardcodedSurplusOverrides()
     {
         var basePrices = new ShadowPrices(ValuePerSecond: 200, StaircaseShadowCost: 0, ExtraFloorBonus: 120, FloorEntryThreshold: 150);
         var noExitFloor = new FloorSnapshot
@@ -499,15 +501,11 @@ public sealed class StrategicMdpTests
             StaircasePlacements = [new StaircasePlacementNode(new GridPoint(0, 1), default)]
         };
 
-        var scarceState = DefaultSkullState(timeOfDay: 1200, closingTime: 2530, depth: 50, staircases: 20);
-        var abundantState = DefaultSkullState(timeOfDay: 1200, closingTime: 2530, depth: 50, staircases: 500);
+        var state = DefaultSkullState(timeOfDay: 1200, closingTime: 2530, depth: 50, staircases: 200);
+        ShadowPrices adjusted = basePrices.ForStaircaseUse(state, descendFirst: false, noExitFloor);
 
-        ShadowPrices scarceAdjusted = basePrices.ForStaircaseUse(scarceState, descendFirst: false, noExitFloor);
-        ShadowPrices abundantAdjusted = basePrices.ForStaircaseUse(abundantState, descendFirst: false, noExitFloor);
-
-        Assert.True(abundantAdjusted.StaircaseShadowCost < scarceAdjusted.StaircaseShadowCost,
-            $"Expected abundant stair floor ({abundantAdjusted.StaircaseShadowCost:F1}) < scarce ({scarceAdjusted.StaircaseShadowCost:F1})");
-        Assert.Equal(basePrices.FloorEntryThreshold, abundantAdjusted.FloorEntryThreshold, 6);
-        Assert.True(scarceAdjusted.FloorEntryThreshold < abundantAdjusted.FloorEntryThreshold);
+        // Minimal Jade cross-day anchor (250g) or 1.05 * ValuePerSecond, preserving FloorEntryThreshold.
+        Assert.Equal(250.0, adjusted.StaircaseShadowCost, 6);
+        Assert.Equal(basePrices.FloorEntryThreshold, adjusted.FloorEntryThreshold, 6);
     }
 }

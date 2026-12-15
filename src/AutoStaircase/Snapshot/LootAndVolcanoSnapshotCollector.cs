@@ -235,7 +235,8 @@ internal sealed partial class SnapshotBuilder
             pickupRadiusPixels,
             chestRewardsOnly: input.ReachedTarget,
             allowRecovery: input.AllowRecovery,
-            dropBuffer);
+            dropBuffer,
+            input.Holdings);
 
         if (dropBuffer.Count == 0)
             return;

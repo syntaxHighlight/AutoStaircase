@@ -290,11 +290,7 @@ internal static partial class InventoryCleanup
     private static double UnitValueForDiscard(Farmer farmer, ModConfig config, MiningValue valuation, Item item)
     {
         if (item is StardewObject obj)
-        {
-            return config.ItemValues.ContainsKey(obj.QualifiedItemId)
-                ? valuation.Get(obj)
-                : Math.Max(0, obj.sellToStorePrice(farmer.UniqueMultiplayerID));
-        }
+            return valuation.Get(obj);
 
         double sell = Math.Max(0, item.sellToStorePrice(farmer.UniqueMultiplayerID));
         return sell > 0 ? sell : 150.0;
@@ -334,7 +330,8 @@ internal static partial class InventoryCleanup
 
         ItemHandling? handling = policy.HandlingFor(id);
         bool explicitDiscard = handling == ItemHandling.Discard;
-        if (!explicitDiscard && (policy.IsHarvestTarget(id) || policy.IsPriority(id)))
+        if (!explicitDiscard && (policy.IsHarvestTarget(id) || policy.IsPriority(id)
+            || ItemIntelligence.IsAutoPriority(id, item, holdings)))
             return false;
 
         if (!explicitDiscard && IsProtectedSupply(farmer, config, id, remainingSec))
@@ -368,6 +365,8 @@ internal static partial class InventoryCleanup
             if (farmer.Items[i]?.QualifiedItemId == qualifiedId)
                 stacks++;
         }
+        if (farmer.CursorSlotItem?.QualifiedItemId == qualifiedId)
+            stacks++;
         return stacks;
     }
 

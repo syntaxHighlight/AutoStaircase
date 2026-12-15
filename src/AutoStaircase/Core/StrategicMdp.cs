@@ -45,22 +45,15 @@ internal readonly record struct ShadowPrices(
             || state.StaircaseCostOverride > 0 || (floor.IsInfested && floor.SkipInfestedWithStaircase))
             return this;
 
-        // Cross-day staircase replacement cost adapts smoothly to staircase abundance:
-        // abundant stocks stay low enough to skip barren floors promptly while still
-        // preferring a 1-second-away existing ladder, and preserve floor entry screening.
+        // Minimal cross-day staircase replacement anchor so a 1-second-away existing ladder
+        // still beats placing a staircase without inflating staircase cost on normal floors.
         double remainingSec = StrategicMdp.RemainingRealSeconds(state.Dungeon, state.TimeOfDay, state.ClosingTime, state.IsMultiplayer);
-        double usableFloors = Math.Max(1.0, remainingSec / 6.0);
-        double coverage = state.Staircases / usableFloors;
-        double abundance = Math.Clamp((coverage - 0.8) / 1.4, 0.0, 1.0);
-        double floorSeconds = 2.2 - 1.05 * abundance;
         double jadeAnchor = 250.0 * Math.Clamp(state.YieldScale, 0.5, 4.0);
-        double crossDayFloor = remainingSec > 0.0 ? Math.Max(jadeAnchor, floorSeconds * ValuePerSecond) : 0.0;
-        double entryKeep = floor.HasExistingExit ? 1.0 : Math.Clamp(coverage, 0.25, 1.0);
+        double crossDayFloor = remainingSec > 0.0 ? Math.Max(jadeAnchor, 1.05 * ValuePerSecond) : 0.0;
 
         return this with
         {
-            StaircaseShadowCost = Math.Max(StaircaseShadowCost, crossDayFloor),
-            FloorEntryThreshold = FloorEntryThreshold * entryKeep
+            StaircaseShadowCost = Math.Max(StaircaseShadowCost, crossDayFloor)
         };
     }
 }
@@ -243,40 +236,22 @@ internal sealed class StrategicMdp
         double floorFactor = Math.Pow(1.35, aggr);
         double entryFactor = Math.Pow(1.4, aggr);
 
-        // Deep Skull Cavern with abundant staircases (effectively free floor rerolls):
-        // elevate opportunity cost and entry screening so we burst dense high-yield clusters
-        // and immediately staircase past scattered scraps.
-        double deepFactor = Math.Clamp((depth - 100.0) / 500.0, 0.0, 1.0);
-        double ultraDeepFactor = Math.Clamp((depth - 600.0) / 1400.0, 0.0, 1.0);
-        double freeStairThreshold = remainingSec / 5.0;
-        double surplusFactor = explosiveWeight > 0.0 && remainingSec > 1.0 && stairs > freeStairThreshold
-            ? explosiveWeight * Math.Clamp((stairs / Math.Max(1.0, freeStairThreshold) - 1.0) / 0.5, 0.0, 1.0)
-            : 0.0;
-        double cherryPickRateBoost = 1.0 + surplusFactor * (0.30 * deepFactor + 0.25 * ultraDeepFactor);
-        double cherryPickSetupSeconds = surplusFactor * (0.25 * deepFactor + 0.20 * ultraDeepFactor);
-
-        // Smoothly anchor pure ore rate with observed harvest rate; never blend virtual ReachFloor reward.
+        // DP provides dimensionless time-ratios (seconds per staircase / extra floor).
+        // Absolute time opportunity cost converges symmetrically to observed realized net rate (Dinkelbach fixed point).
         double yieldScale = Math.Clamp(state.YieldScale, 0.25, 25.0);
-        double scaledRawOreDvDt = rawOreDvDt * yieldScale;
-        double modelOreRate = scaledRawOreDvDt * cherryPickRateBoost;
-        double blendedOreRate = BlendWithObserved(modelOreRate, state.ObservedRatePerSecond);
-        double yieldMultiplier = scaledRawOreDvDt > 1e-6
-            ? Math.Clamp(blendedOreRate / scaledRawOreDvDt, 0.5, 8.0)
-            : 1.0;
+        double priorOreRate = rawOreDvDt * yieldScale;
+        double stairTimeSeconds = rawOreDvDt > 1e-6 ? rawOreDvDs / rawOreDvDt : 0.0;
+        double floorTimeSeconds = rawOreDvDt > 1e-6 ? rawOreDvDd / rawOreDvDt : 0.0;
 
-        double valuePerSecond = Math.Max(1.0, (blendedOreRate + rawVirtualDvDt) * timeFactor);
+        double calibratedOreRate = CalibrateRate(priorOreRate, state.ObservedRatePerSecond);
+        double valuePerSecond = Math.Max(1.0, (calibratedOreRate + rawVirtualDvDt) * timeFactor);
+        double staircaseShadowCost = Math.Max(
+            Math.Max(0, state.StaircaseCostOverride),
+            (stairTimeSeconds * calibratedOreRate + rawVirtualDvDs) * stairFactor);
+        double extraFloorBonus = Math.Max(0.0, (floorTimeSeconds * calibratedOreRate + rawVirtualDvDd) * floorFactor);
 
-        // Synchronize effective yield multiplier to staircase shadow cost and extra floor bonus.
-        double scaledDvDs = rawOreDvDs * yieldScale * yieldMultiplier + rawVirtualDvDs;
-        double staircaseShadowCost = Math.Max(Math.Max(0, state.StaircaseCostOverride), scaledDvDs * stairFactor);
-
-        double scaledDvDd = rawOreDvDd * yieldScale * yieldMultiplier + rawVirtualDvDd;
-        double extraFloorBonus = Math.Max(0.0, scaledDvDd * floorFactor);
-
-        // Minimum positive net gain over immediately leaving to justify starting floor mining.
-        double shallowRatio = Math.Clamp((150.0 - depth) / 150.0, 0.0, 1.0);
-        double setupSeconds = 1.0 + (stairs > 0 ? 0.6 * shallowRatio : 0.0) + cherryPickSetupSeconds;
-        double floorEntryThreshold = Math.Max(0.0, valuePerSecond * setupSeconds * entryFactor);
+        // Light 0.5s hysteresis against trivial micro-detours.
+        double floorEntryThreshold = Math.Max(0.0, valuePerSecond * 0.5 * entryFactor);
         if (isReachFloor && depth < targetFloor)
             floorEntryThreshold += extraFloorBonus * 0.45;
 
@@ -383,8 +358,8 @@ internal sealed class StrategicMdp
         double yieldScale = Math.Clamp(state.YieldScale, 0.25, 25.0);
         tierRate *= (0.7 + 0.3 * explosiveWeight) * yieldScale;
 
-        double blendedRate = BlendWithObserved(tierRate, state.ObservedRatePerSecond);
-        double yieldMultiplier = Math.Clamp(blendedRate / Math.Max(1.0, tierRate), 0.5, 8.0);
+        double blendedRate = CalibrateRate(tierRate, state.ObservedRatePerSecond);
+        double yieldMultiplier = Math.Clamp(blendedRate / Math.Max(1.0, tierRate), 0.2, 8.0);
         double valuePerSecond = Math.Max(1.0, blendedRate * timeFactor);
 
         int floorsToTarget = Math.Max(0, targetFloor - depth);
@@ -440,7 +415,7 @@ internal sealed class StrategicMdp
         double urgency = remainingSec > 1.0 ? Math.Clamp((floorsLeft * 35.0) / remainingSec, 0.55, 3.5) : 3.5;
         double yieldScale = Math.Clamp(state.YieldScale, 0.25, 25.0);
         double baseRate = (state.Goal == MiningGoal.TargetItems ? 175.0 : 145.0) * yieldScale;
-        double blendedRate = BlendWithObserved(baseRate, state.ObservedRatePerSecond);
+        double blendedRate = CalibrateRate(baseRate, state.ObservedRatePerSecond);
         double effectiveRate = state.Goal == MiningGoal.ReachFloor && depth < targetFloor
             ? Math.Max(baseRate, blendedRate)
             : blendedRate;
@@ -532,10 +507,10 @@ internal sealed class StrategicMdp
 
     private static double ExpectedSkullFloorYield(double depth, MiningGoal goal, bool hasExplosives)
     {
-        // Stardew 1.6.15 Skull Cavern iridium density curve: rises monotonically from floor 1
-        // through 100/300 and approaches a high-iridium saturation plateau near 1000+.
-        double saturation = 1.0 - Math.Exp(-Math.Max(0.0, depth) / 260.0);
-        double yield = 500.0 + 10_200.0 * saturation;
+        // Stardew 1.6.15 non-dangerous Skull Cavern realistic floor yield curve: rises monotonically
+        // from floor 1 through 100/300 and approaches saturation near 1000+.
+        double saturation = 1.0 - Math.Exp(-Math.Max(0.0, depth) / 320.0);
+        double yield = 400.0 + 5_400.0 * saturation;
 
         if (goal == MiningGoal.TargetItems)
         {
@@ -629,21 +604,15 @@ internal sealed class StrategicMdp
         return rhs3 / (1.0 - stay3);
     }
 
-    private static double BlendWithObserved(double modelRate, double observedRate)
+    private static double CalibrateRate(double priorRate, double observedRate)
     {
         if (observedRate <= 0.0 || !double.IsFinite(observedRate))
-            return modelRate;
+            return priorRate;
 
-        // Adopt high observed harvest rates quickly so rich deep floors do not get undervalued by the
-        // static model, while keeping a downside floor so shallow-floor history cannot collapse opportunity cost.
-        if (observedRate > modelRate)
-        {
-            double clampedHigh = Math.Min(observedRate, modelRate * 8.0);
-            return modelRate * 0.35 + clampedHigh * 0.65;
-        }
-
-        double clampedLow = Math.Max(observedRate, modelRate * 0.35);
-        return modelRate * 0.65 + clampedLow * 0.35;
+        // Symmetric Dinkelbach fixed-point calibration: allow realized net rate to pull
+        // opportunity cost both upward on rich floors and downward when skipping too aggressively.
+        double clamped = Math.Clamp(observedRate, priorRate * 0.20, priorRate * 8.0);
+        return priorRate * 0.20 + clamped * 0.80;
     }
 
     private static void FindBracket(double[] grid, double value, out int lo, out int hi, out double frac)

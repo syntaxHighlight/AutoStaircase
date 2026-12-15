@@ -29,15 +29,7 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
 
     internal double Get(string qualifiedItemId, int quality, Item? item = null)
     {
-        if (!config.ItemValues.TryGetValue(qualifiedItemId, out int? configured))
-        {
-            if (!policy.IsPriority(qualifiedItemId) && !policy.IsHarvestTarget(qualifiedItemId))
-                return 0;
-            if (item is not null && !CanCacheByIdAndQuality(item))
-                return AutomaticValue(item);
-            return Math.Max(1, DefaultValueById(qualifiedItemId, quality));
-        }
-        if (configured is int value)
+        if (config.ItemValues.TryGetValue(qualifiedItemId, out int? configured) && configured is int value)
             return value;
         if (GeodeValue.Supports(qualifiedItemId))
             return GetGeodeValue(qualifiedItemId);
@@ -96,6 +88,10 @@ internal sealed class MiningValue(Farmer farmer, ModConfig config, MiningItemPol
     private double AutomaticValue(Item item)
     {
         double raw = Math.Max(0, item.sellToStorePrice(farmer.UniqueMultiplayerID));
+        raw = Math.Max(raw, ItemIntelligence.IntrinsicFallbackValue(item.QualifiedItemId));
+        if (ItemIntelligence.IsNeededForMuseum(item.QualifiedItemId))
+            raw = Math.Max(raw, 1500.0);
+
         string? barId = item.QualifiedItemId switch
         {
             "(O)378" => "(O)334",

@@ -63,22 +63,7 @@ public sealed class ModConfig
     {
         ["(O)386"] = ItemHandling.Target,
         ["(O)384"] = ItemHandling.Target,
-        ["(O)909"] = ItemHandling.Target,
-        ["(O)74"] = ItemHandling.Priority,
-        ["(O)72"] = ItemHandling.Priority,
-        ["(O)70"] = ItemHandling.Priority,
-        ["(O)GoldenMysteryBox"] = ItemHandling.Priority,
-        ["(O)858"] = ItemHandling.Priority,
-        ["(O)GoldenAnimalCracker"] = ItemHandling.Priority,
-        ["(O)896"] = ItemHandling.Priority,
-        ["(BC)272"] = ItemHandling.Priority,
-        ["(O)279"] = ItemHandling.Priority,
-        ["(O)766"] = ItemHandling.Discard,
-        ["(O)92"] = ItemHandling.Discard,
-        ["(O)96"] = ItemHandling.Discard,
-        ["(O)97"] = ItemHandling.Discard,
-        ["(O)98"] = ItemHandling.Discard,
-        ["(O)99"] = ItemHandling.Discard
+        ["(O)909"] = ItemHandling.Target
     };
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public Dictionary<string, ItemHandling> MinesItems { get; set; } = new()
@@ -87,26 +72,13 @@ public sealed class ModConfig
         ["(O)384"] = ItemHandling.Target,
         ["(O)380"] = ItemHandling.Target,
         ["(O)378"] = ItemHandling.Target,
-        ["(O)382"] = ItemHandling.Target,
-        ["(O)74"] = ItemHandling.Priority,
-        ["(O)72"] = ItemHandling.Priority,
-        ["(O)858"] = ItemHandling.Priority,
-        ["(O)GoldenAnimalCracker"] = ItemHandling.Priority,
-        ["(O)279"] = ItemHandling.Priority,
-        ["(O)GoldenMysteryBox"] = ItemHandling.Priority
+        ["(O)382"] = ItemHandling.Target
     };
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public Dictionary<string, ItemHandling> VolcanoItems { get; set; } = new()
     {
         [VolcanoDrops.CinderShardId] = ItemHandling.Target,
-        [VolcanoDrops.DragonToothId] = ItemHandling.Target,
-        ["(O)74"] = ItemHandling.Priority,
-        ["(O)72"] = ItemHandling.Priority,
-        ["(O)851"] = ItemHandling.Priority,
-        ["(O)827"] = ItemHandling.Priority,
-        ["(O)857"] = ItemHandling.Priority,
-        ["(O)GoldenMysteryBox"] = ItemHandling.Priority,
-        ["(O)GoldenAnimalCracker"] = ItemHandling.Priority
+        [VolcanoDrops.DragonToothId] = ItemHandling.Target
     };
 
     internal MiningItemPolicy ItemPolicy(GameLocation location)
@@ -138,45 +110,7 @@ public sealed class ModConfig
     public bool PreferInfestedStaircase { get; set; } = true;
 
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public Dictionary<string, int?> ItemValues { get; set; } = new()
-    {
-        ["(O)378"] = null, // Ores and coal
-        ["(O)380"] = null,
-        ["(O)384"] = null,
-        ["(O)386"] = null,
-        ["(O)909"] = null,
-        ["(O)382"] = null,
-        ["(O)848"] = null, // Cinder shard
-        ["(O)334"] = null, // Bars
-        ["(O)335"] = null,
-        ["(O)336"] = null,
-        ["(O)337"] = null,
-        ["(O)910"] = null,
-        ["(O)60"] = null, // Gems and cave minerals
-        ["(O)62"] = null,
-        ["(O)64"] = null,
-        ["(O)66"] = null,
-        ["(O)68"] = null,
-        ["(O)70"] = null,
-        ["(O)72"] = null,
-        ["(O)74"] = null,
-        ["(O)80"] = null,
-        ["(O)82"] = null,
-        ["(O)84"] = null,
-        ["(O)86"] = null,
-        ["(O)535"] = null, // Geodes
-        ["(O)536"] = null,
-        ["(O)537"] = null,
-        ["(O)749"] = null,
-        ["(O)78"] = null, // Other common loot
-        ["(O)330"] = null,
-        ["(O)684"] = null,
-        ["(O)766"] = null,
-        ["(O)767"] = null,
-        ["(O)768"] = null,
-        ["(O)769"] = null,
-        ["(O)881"] = null
-    };
+    public Dictionary<string, int?> ItemValues { get; set; } = new();
 
     // Stardew Valley 1.6.15 Data/Shops: Dwarf bombs and Adventurer's Guild ammo.
     private static readonly Dictionary<string, int> DefaultBombCosts = new()

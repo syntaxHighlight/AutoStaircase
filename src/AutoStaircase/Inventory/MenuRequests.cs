@@ -29,9 +29,18 @@ internal sealed partial class AutomaticInventory
 
         var stack = new StackSnapshot(item);
         Take(farmer, slot, stack, canDiscard);
-        // The authorized incoming drop can already have filled the vacated slot.
-        batch.Add(() => Confirm(stack.Matches(farmer.CursorSlotItem)
-            && canDiscard() && item.canBeTrashed() && Click(page!.trashCan) && farmer.CursorSlotItem is null));
+        // The authorized incoming drop (or another nearby drop) can fill the vacated slot
+        // between take and trash. If the slot is still empty and the request is no longer
+        // valid, return the item to its slot; if another drop already claimed the slot,
+        // finish trashing the approved discard item so the cursor is never left stranded.
+        batch.Add(() =>
+        {
+            if (!stack.Matches(farmer.CursorSlotItem) || !IsMyPage)
+                return MenuStep.Abort;
+            if (!canDiscard() && At(farmer, slot, null))
+                return Confirm(ClickSlot(slot) && farmer.CursorSlotItem is null && At(farmer, slot, item));
+            return Confirm(item.canBeTrashed() && Click(page!.trashCan) && farmer.CursorSlotItem is null);
+        });
         return true;
     }
 

@@ -14,6 +14,14 @@ internal static class BlastGeometry
 
     internal static Point TileAtPixel(Point pixel) => new(pixel.X >> 6, pixel.Y >> 6);
 
+    internal static double EstimateScatterSweepSeconds(int scatterSpanTiles, double magnetRadiusTiles, double moveTilesPerSecond)
+    {
+        if (scatterSpanTiles <= 0)
+            return 0.0;
+        double excessTiles = Math.Max(0.0, scatterSpanTiles - Math.Max(1.0, 2.0 * magnetRadiusTiles - 0.75));
+        return excessTiles / Math.Max(1.0, moveTilesPerSecond);
+    }
+
     internal static Rectangle BlastDamageArea(Point center, int radius) =>
         new((center.X - radius) * TileSize, (center.Y - radius) * TileSize,
             (2 * radius + 1) * TileSize, (2 * radius + 1) * TileSize);
@@ -307,11 +315,27 @@ internal static class BlastGeometry
             out double sumX,
             out double sumY,
             Func<Point, bool>? guaranteedExitPred,
+            out bool guaranteedExit) =>
+            TryCollectCovered(center, radius, offsets, mapHeight, indexBuffer,
+                out grossValue, out sumX, out sumY, out _, guaranteedExitPred, out guaranteedExit);
+
+        internal bool TryCollectCovered(
+            Point center,
+            int radius,
+            Point[] offsets,
+            int mapHeight,
+            List<int> indexBuffer,
+            out double grossValue,
+            out double sumX,
+            out double sumY,
+            out int scatterSpanTiles,
+            Func<Point, bool>? guaranteedExitPred,
             out bool guaranteedExit)
         {
             grossValue = 0.0;
             sumX = 0.0;
             sumY = 0.0;
+            scatterSpanTiles = 0;
             guaranteedExit = false;
 
             int startX = Math.Max(0, center.X - radius);
@@ -335,6 +359,10 @@ internal static class BlastGeometry
             int gHeight = height;
             int[] idxGrid = indices;
             double[] stoneVals = values;
+            int minValX = int.MaxValue;
+            int maxValX = int.MinValue;
+            int minValY = int.MaxValue;
+            int maxValY = int.MinValue;
 
             for (int i = 0; i < offsets.Length; i++)
             {
@@ -364,10 +392,17 @@ internal static class BlastGeometry
                     grossValue += val;
                     sumX += tx * val;
                     sumY += ty * val;
+                    if (tx < minValX) minValX = tx;
+                    if (tx > maxValX) maxValX = tx;
+                    if (ty < minValY) minValY = ty;
+                    if (ty > maxValY) maxValY = ty;
                 }
                 if (!guaranteedExit && guaranteedExitPred is not null && guaranteedExitPred(new Point(tx, ty)))
                     guaranteedExit = true;
             }
+
+            if (minValX <= maxValX)
+                scatterSpanTiles = Math.Max(maxValX - minValX, maxValY - minValY);
 
             return indexBuffer.Count > 0;
         }

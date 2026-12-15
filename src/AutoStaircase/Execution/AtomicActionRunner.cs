@@ -767,7 +767,22 @@ internal sealed partial class AtomicActionRunner
             return AtomicActionResult.RunningResult;
 
         if (move is MotionStatus.Blocked or MotionStatus.TimedOut)
-            return AtomicActionResult.Failed(failedTile: targetTile);
+        {
+            bool skippedAny = false;
+            for (int i = 0; i < sweepDropBuf.Count; i++)
+            {
+                LootDrop drop = sweepDropBuf[i];
+                if (!drop.Required)
+                {
+                    ctx.Loot.SkipDrop(drop.Debris);
+                    skippedAny = true;
+                }
+            }
+
+            return skippedAny
+                ? AtomicActionResult.SucceededResult
+                : AtomicActionResult.Failed(failedTile: targetTile);
+        }
 
         // Arrived at target tile; evade incoming hazards or wait briefly for magnetic pickup to complete.
         if (TryEvadeImminentHazard(ctx))
