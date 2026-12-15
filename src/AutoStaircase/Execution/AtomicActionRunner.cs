@@ -692,11 +692,8 @@ internal sealed partial class AtomicActionRunner
                     return AtomicActionResult.SucceededResult;
                 }
             }
-            else if (reached || ctx.Policy.HandlingFor(blockedInfo.QualifiedItemId) != ItemHandling.Discard)
+            else
             {
-                if (reached && ctx.Policy.HandlingFor(blockedInfo.QualifiedItemId) == ItemHandling.Discard
-                    && (ctx.AutomaticInventory.HasWork || InventoryCleanup.TryRecover(ctx, blockedDrop)))
-                    return AtomicActionResult.RunningResult;
                 ctx.Loot.SkipDrop(blockedDrop);
                 return AtomicActionResult.SucceededResult;
             }

@@ -112,7 +112,6 @@ internal readonly record struct SnapshotInput(
     IReadOnlyDictionary<string, int>? PreScannedStockMap = null,
     MenuTiming ChestReceiptTime = default,
     MenuTiming ShaftDelay = default,
-    bool AllowRecovery = false,
     double ExplosiveCostMultiplier = 1.0,
     bool RecentBlastSettling = false,
     InventoryHoldings? Holdings = null);

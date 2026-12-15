@@ -73,7 +73,6 @@ internal sealed partial class AutomaticInventory
     internal void Relinquish()
     {
         batch.Clear();
-        holdPending = false;
         reserved.Clear();
         origin = null;
         menu = null;

@@ -234,7 +234,6 @@ internal sealed partial class SnapshotBuilder
             input.ChestRewards,
             pickupRadiusPixels,
             chestRewardsOnly: input.ReachedTarget,
-            allowRecovery: input.AllowRecovery,
             dropBuffer,
             input.Holdings);
 
@@ -265,8 +264,6 @@ internal sealed partial class SnapshotBuilder
 
             LootDrop seed = dropBuffer[i];
             assigned[i] = true;
-            if (seed.Recovery && input.ActiveBlasts.Count > 0)
-                continue;
 
             PickupStack stack = competing?[i] ?? default;
             var clusterDrops = new List<LootDrop>(4) { seed };
@@ -274,8 +271,8 @@ internal sealed partial class SnapshotBuilder
             bool allInMagnetRange = seed.InMagnetRange;
             bool approach = input.Loot.ShouldApproach(seed.Debris);
             Point? standTile = FindLootStandTile(routes, centroid, standingRadius, input.IsRejectedStand,
-                seed.Recovery ? (input.Mine, seed.Debris, pickupRadiusPixels) : null, preferClosest: approach);
-            if (standTile is null && (!allInMagnetRange || seed.Recovery))
+                preferClosest: approach);
+            if (standTile is null && !allInMagnetRange)
                 continue;
 
             // A centroid within reach does not imply every pile is within reach.
@@ -328,7 +325,7 @@ internal sealed partial class SnapshotBuilder
             }
 
             // Skip only trivial distant clutter; keep nearby or in-magnet-range drops so blasted scatter is evaluated by the planner.
-            if (!seed.Recovery && !required && !priority && !special && !allInMagnetRange
+            if (!required && !priority && !special && !allInMagnetRange
                 && seed.DistanceHere > 3 * TileSize && input.ValuePerSecond > 0.0)
             {
                 double minClusterValue = Math.Min(40.0, input.ValuePerSecond * 0.05);
@@ -343,7 +340,7 @@ internal sealed partial class SnapshotBuilder
             {
                 canMakeRoom = true;
                 totalValue -= cost - menuCost;
-                clicks = seed.Recovery ? 3 : 2;
+                clicks = 2;
             }
 
             // If non-required drops cannot fit and cannot make room, skip rather than stalling.
@@ -353,12 +350,6 @@ internal sealed partial class SnapshotBuilder
             int id = AllocateId((3 << 24) | ((stand.X & 0xFFF) << 12) | (stand.Y & 0xFFF));
             MenuTiming menu = PickupMenu(clicks);
             MenuTiming withRings = PickupMenu(clicks + ringClicks);
-            bool pullInMenu = seed.Recovery && !Context.IsMultiplayer;
-            if (pullInMenu)
-            {
-                menu = menu.Observe(0, Mining.PickupSettleSeconds, clockRunning: false);
-                withRings = withRings.Observe(0, Mining.PickupSettleSeconds, clockRunning: false);
-            }
             output.Add(new LootClusterNode(
                 id,
                 ToGrid(stand),
@@ -366,7 +357,7 @@ internal sealed partial class SnapshotBuilder
                 priority,
                 required,
                 special,
-                PullSeconds: pullInMenu ? 0 : Mining.PickupSettleSeconds,
+                PullSeconds: Mining.PickupSettleSeconds,
                 CanAccept: allCanAccept,
                 CanMakeRoom: canMakeRoom,
                 Menu: menu,
@@ -384,7 +375,6 @@ internal sealed partial class SnapshotBuilder
         Vector2 centroid,
         int standingRadius,
         Func<Point, bool> isRejectedStand,
-        (GameLocation Location, Debris Target, int Radius)? recovery = null,
         List<LootDrop>? drops = null, bool preferClosest = false)
     {
         // Bound tile centers in pixels. A pile on a tile edge can reach an extra row or column.
@@ -407,8 +397,6 @@ internal sealed partial class SnapshotBuilder
                 Point tileCenter = Navigation.TileCenter(cand);
                 if (drops is not null && !CoversAll(drops, tileCenter, standingRadius))
                     continue;
-                if (recovery is { } r && !CanIsolate(r.Location, r.Target, tileCenter, r.Radius))
-                    continue;
 
                 float pixDistSq = Vector2.DistanceSquared(centroid, tileCenter.ToVector2());
                 if (preferClosest
@@ -430,17 +418,6 @@ internal sealed partial class SnapshotBuilder
         foreach (LootDrop drop in drops)
             if (!PullTracker.CanPullFrom(drop, position, radius))
                 return false;
-        return true;
-    }
-
-    private static bool CanIsolate(GameLocation location, Debris target, Point standing, int radius)
-    {
-        foreach (Debris other in location.debris)
-        {
-            if (!ReferenceEquals(other, target) && other.Chunks.Count > 0
-                && (other.isEssentialItem() || PullTracker.IsInRange(PullTracker.GetGeometry(other).Center, standing, radius)))
-                return false;
-        }
         return true;
     }
 

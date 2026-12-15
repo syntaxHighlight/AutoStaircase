@@ -46,7 +46,6 @@ public sealed class ModConfig
     public bool DailyDrinkBuff { get; set; }
     public bool DailyDebuffRemedy { get; set; }
     public bool DailyProjectileDefense { get; set; }
-    public bool AllowMultiplayerTrashRecovery { get; set; }
 
     internal DailyPolicy DailyPolicy => new(DailySelfDefense, DailyHealing, DailyFoodBuff,
         DailyDrinkBuff, DailyDebuffRemedy, DailyProjectileDefense);
@@ -241,6 +240,8 @@ public sealed class ModConfig
         BombsPerFloor = Math.Min(BombsPerFloor, MaximumActionCount);
         FindExitAttempts = Math.Min(FindExitAttempts, MaximumActionCount);
 
+        foreach (var id in ItemValues.Where(entry => entry.Value is null).Select(entry => entry.Key).ToArray())
+            ItemValues.Remove(id);
         foreach (var (id, _) in ItemValues.Where(entry => entry.Value > MaximumGold).ToArray())
             ItemValues[id] = MaximumGold;
         foreach (var (id, _) in BombCosts.Where(entry => entry.Value > MaximumGold).ToArray())

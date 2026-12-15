@@ -57,19 +57,7 @@ internal static class PickupProbe
             object runner = Field("actionRunner");
             object ctx = Field("reusableExecCtx");
             object loot = Field("loot");
-            // A newly unsafe pickup must disappear from the recovery candidates,
-            // before the planner spends time walking to it.
-            player.trashCanLevel = Tool.iridium;
-            player.Items[last] = ItemRegistry.Create("(O)390", 998);
-            items["(O)766"] = Enum.Parse(Resolve("ItemHandling"), "Discard");
-            Set("Policy", Activator.CreateInstance(Resolve("MiningItemPolicy"), items)!);
             Set("ActiveBlasts", Field("activeBlasts"));
-            Set("AllowRecovery", true);
-            Check([6], [6], 0, false, (416, "(O)766", 0));
-            Set("AllowRecovery", false);
-            Check([6], [], 0, false, (416, "(O)766", 0));
-            items.Clear();
-            Set("Policy", policy);
             player.Items[last] = ItemRegistry.Create("(O)766", 998);
             foreach (string name in new[] { "Mine", "Farmer", "Config", "Policy", "Valuation" })
                 ctx.GetType().GetProperty(name, instance)!.SetValue(ctx, input.GetType().GetProperty(name, instance)!.GetValue(input));

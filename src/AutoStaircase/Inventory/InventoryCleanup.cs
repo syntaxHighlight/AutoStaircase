@@ -36,12 +36,6 @@ internal static partial class InventoryCleanup
         if (drop.CanAccept)
             return 0;
 
-        if (drop.Recovery)
-        {
-            menuCost = input.ValuePerSecond * MenuBatch.Cost(3, false, !Context.IsMultiplayer, input.Config.TimePreference);
-            return CanRecover(input.Farmer, input.Config, input.Policy, drop.Debris, input.ValuePerSecond,
-                out _, out _) ? menuCost : null;
-        }
         return Select(input.Farmer, input.Config, input.Policy, input.Valuation, input.Holdings,
             drop.ItemInfo.Materialize(), drop.Value, drop.Required, protectedIds, input.ValuePerSecond,
             alreadyOpen: false, out menuCost)?.Cost;

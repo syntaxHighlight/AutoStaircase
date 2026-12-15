@@ -702,9 +702,6 @@ internal sealed partial class MiningController
             PreScannedStockMap: stockScratch,
             ChestReceiptTime: actionRunner.ChestReceiptTime,
             ShaftDelay: VanillaActionTiming.ShaftDelay(lastShaftTime, lastLadderTime, Context.IsMultiplayer),
-            AllowRecovery: policy.HasDiscards && mine.debris.Count > 0
-                && TrashRecovery.Enabled(Context.IsMultiplayer, config.AllowMultiplayerTrashRecovery)
-                && IsPickupSafe(mine, farmer, config),
             ExplosiveCostMultiplier: explosiveCostMultiplier,
             RecentBlastSettling: blastLootGrace > 0,
             Holdings: holdings);

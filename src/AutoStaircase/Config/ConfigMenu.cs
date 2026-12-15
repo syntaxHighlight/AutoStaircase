@@ -201,8 +201,6 @@ internal sealed class ConfigMenu(IModHelper helper, IMonitor monitor, IManifest 
         Section("multiplayer");
         Toggle("allow-multiplayer-inventory-pause", c => c.AllowMultiplayerInventoryPause,
             (c, v) => c.AllowMultiplayerInventoryPause = v, "allow-multiplayer-inventory-pause-tip");
-        Toggle("multiplayer-trash-recovery", c => c.AllowMultiplayerTrashRecovery,
-            (c, v) => c.AllowMultiplayerTrashRecovery = v, "multiplayer-trash-recovery-tip");
 
         Page("skull-cavern");
         Section("descent");

@@ -22,7 +22,7 @@ internal readonly record struct DropGeometry(Vector2 Center, Vector2 Min, Vector
 }
 
 internal readonly record struct LootDrop(Debris Debris, DropItemInfo ItemInfo, DropGeometry Geometry,
-    float DistanceHere, double Value, bool Required, bool Special, bool InMagnetRange, bool CanAccept, bool Recovery = false);
+    float DistanceHere, double Value, bool Required, bool Special, bool InMagnetRange, bool CanAccept);
 
 internal sealed class Loot
 {
@@ -77,7 +77,6 @@ internal sealed class Loot
         IReadOnlySet<Debris> chestRewards,
         int magneticRadius,
         bool chestRewardsOnly,
-        bool allowRecovery,
         List<LootDrop> output,
         InventoryHoldings? holdings = null)
     {
@@ -104,14 +103,10 @@ internal sealed class Loot
             bool priority = MiningItemPolicy.Includes(handling, ItemHandling.Priority)
                 || (handling != ItemHandling.Discard && ItemIntelligence.IsAutoPriority(itemInfo.QualifiedItemId, itemInfo.PhysicalItem, holdings));
             bool required = chestReward || (location is VolcanoDungeon && target);
-            bool recovery = handling == ItemHandling.Discard && !required;
-            if (recovery && (!allowRecovery
-                || debris.debrisType.Value != Debris.DebrisType.OBJECT
-                || debris.item is not StardewValley.Object || debris.Chunks.Count != 1))
+            if (handling == ItemHandling.Discard && !required)
                 continue;
 
-            double stackValue = recovery ? Utility.getTrashReclamationPrice(debris.item, farmer)
-                : StackValue(policy, valuation, debris, itemInfo);
+            double stackValue = StackValue(policy, valuation, debris, itemInfo);
             bool special = chestReward || target || priority;
 
             if (!required && !special && stackValue <= 0)
@@ -122,9 +117,7 @@ internal sealed class Loot
             bool inMagnetRange = debris.isEssentialItem() || PullTracker.IsInRange(geometry.Center, position, magneticRadius);
 
             bool canAccept = CanAccept(farmer, debris, in itemInfo);
-            if (recovery && canAccept)
-                continue;
-            output.Add(new LootDrop(debris, itemInfo, geometry, distanceHere, stackValue, required, special, inMagnetRange, canAccept, recovery));
+            output.Add(new LootDrop(debris, itemInfo, geometry, distanceHere, stackValue, required, special, inMagnetRange, canAccept));
         }
     }
 

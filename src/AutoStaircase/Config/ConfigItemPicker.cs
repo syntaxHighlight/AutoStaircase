@@ -195,7 +195,10 @@ internal sealed class ConfigItemPicker : IClickableMenu
     internal ConfigItemPicker(string title, Dictionary<string, int?> prices, string[]? fixedItems, string? focus,
         Action<Dictionary<string, int?>> apply, Func<string, string> translate, Action<ConfigItemPicker> close,
         ConfigItemCatalog itemCatalog)
-        : this(title, ConfigItemKind.Loot, fixedItems ?? prices.Keys.ToArray(), _ => apply(prices),
+        : this(title, ConfigItemKind.Loot, fixedItems ?? prices.Keys.ToArray(),
+            _ => apply(fixedItems is not null
+                ? prices
+                : prices.Where(kv => kv.Value is not null).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal)),
             translate, close, itemCatalog, prices, fixedItems is not null)
     {
         if (focus is not null)

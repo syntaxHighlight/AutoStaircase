@@ -474,17 +474,6 @@ internal sealed class TrashProbe(IModHelper helper, IMonitor monitor, string mod
 
         const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
         Type cleanup = Resolve("InventoryCleanup");
-        if (Coop)
-        {
-            var hasWork = inventoryType.GetProperty("HasWork", instance)!.GetMethod!.CreateDelegate<Func<bool>>(inventory);
-            var recover = cleanup.GetMethod("TryRecover", methods)!;
-            Require(recover.Invoke(null, [context, debris]) is false && !hasWork());
-            configType.GetProperty("AllowMultiplayerTrashRecovery")!.SetValue(config, true);
-            Set("IsPickupSafe", (Func<bool>)(() => false));
-            Require(recover.Invoke(null, [context, debris]) is false && !hasWork());
-            Set("IsPickupSafe", (Func<bool>)(() => true));
-            Log("PASS rejected opt-out and unsafe requests");
-        }
         if (replace)
         {
             Set("Valuation", Activator.CreateInstance(Resolve("MiningValue"), instance, null, [player, config, policy], null)!);
@@ -493,8 +482,6 @@ internal sealed class TrashProbe(IModHelper helper, IMonitor monitor, string mod
             var free = cleanup.GetMethods(methods).Single(m => m.Name == "TryFreeSlot" && m.GetParameters()[1].ParameterType == typeof(Debris));
             Require(free.Invoke(null, [context, debris, args[1], Array.Empty<string>(), false]) is true);
         }
-        else
-            Require(cleanup.GetMethod("TryRecover", methods)!.Invoke(null, [context, debris]) is true);
         // A live controller advances its own batch in UpdateTicking. Only observe it here.
         if (automation is not null)
             return inventoryType.GetProperty("HasWork", instance)!.GetMethod!.CreateDelegate<Func<bool>>(inventory);

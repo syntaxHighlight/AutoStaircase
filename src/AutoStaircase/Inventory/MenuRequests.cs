@@ -6,12 +6,9 @@ using SObject = StardewValley.Object;
 
 namespace AutoStaircase;
 
-internal enum HoldDecision { Wait, Abort, Return, Trash }
-
 internal sealed partial class AutomaticInventory
 {
     private readonly HashSet<int> reserved = new();
-    private bool holdPending;
 
     private readonly record struct StackSnapshot(Item Item, int Count, int Quality, string Id)
     {
@@ -92,54 +89,9 @@ internal sealed partial class AutomaticInventory
             });
     }
 
-    internal bool RequestHold(Farmer farmer, SObject original, Func<SObject?, HoldDecision> decide)
-    {
-        int slot = FindSlot(farmer, original);
-        if (slot < 0 || !Begin(farmer, slot))
-            return false;
-
-        // The conditional trash click is appended after pickup, so no later request may interleave.
-        holdPending = true;
-        var stack = new StackSnapshot(original);
-        Take(farmer, slot, stack, () => decide(null) == HoldDecision.Wait);
-        batch.Add(() =>
-        {
-            if (slot >= farmer.MaxItems || slot >= farmer.Items.Count || !stack.Matches(farmer.CursorSlotItem))
-                return MenuStep.Abort;
-            if (farmer.Items[slot] is null)
-            {
-                return decide(null) switch
-                {
-                    HoldDecision.Wait => MenuStep.Wait,
-                    HoldDecision.Return => Confirm(ClickSlot(slot) && stack.Matches(farmer.Items[slot]) && farmer.CursorSlotItem is null),
-                    _ => MenuStep.Abort
-                };
-            }
-            if (farmer.Items[slot] is not SObject drop || drop.GetType() != typeof(SObject)
-                || ReferenceEquals(original, drop) || drop.canStackWith(original) || !drop.canBeTrashed()
-                || decide(drop) != HoldDecision.Trash)
-                return MenuStep.Abort;
-
-            var incoming = new StackSnapshot(drop);
-            if (!ClickSlot(slot) || !stack.Matches(farmer.Items[slot]) || !incoming.Matches(farmer.CursorSlotItem))
-                return MenuStep.Abort;
-            batch.Add(() =>
-            {
-                if (!At(farmer, slot, original) || !stack.Matches(original) || !incoming.Matches(farmer.CursorSlotItem)
-                    || decide(drop) != HoldDecision.Trash || !drop.canBeTrashed())
-                    return MenuStep.Abort;
-                int expectedMoney = farmer.Money + Utility.getTrashReclamationPrice(drop, farmer);
-                return Confirm(Click(page!.trashCan) && farmer.CursorSlotItem is null && farmer.Money == expectedMoney
-                    && At(farmer, slot, original) && stack.Matches(original));
-            });
-            return MenuStep.Confirmed;
-        });
-        return true;
-    }
-
     private bool Begin(Farmer farmer, int slot)
     {
-        if (RequestsBlocked || holdPending || !CanOpen())
+        if (RequestsBlocked || !CanOpen())
             return false;
         origin ??= farmer.currentLocation;
         return ReferenceEquals(origin, farmer.currentLocation) && reserved.Add(slot);
