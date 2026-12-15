@@ -9,7 +9,7 @@ using StardewValley.Tools;
 
 namespace AutoStaircase.QuickTest;
 
-internal enum BenchmarkScenario { SkullBasic, SkullExtreme, Mines, Volcano }
+internal enum BenchmarkScenario { SkullBasic, SkullExtreme, SkullFullDay, Mines, Volcano }
 
 internal sealed class BenchmarkRunner
 {
@@ -20,6 +20,7 @@ internal sealed class BenchmarkRunner
     private readonly double maxWallSeconds;
     private readonly int maxGameMinutes;
     private readonly double? turboSpeed;
+    private readonly bool backgroundMode;
     private readonly string label;
 
     private IAutomationStatus? api;
@@ -33,6 +34,10 @@ internal sealed class BenchmarkRunner
     private int floorsVisited;
     private string? lastLocationName;
     private Dictionary<string, int>? startInventory;
+    private int startMoney;
+    private double leftBehindLootValue;
+    private int leftBehindLootPiles;
+    private int floorsWithLeftBehindLoot;
     private int startGen0;
     private int startGen1;
     private int startGen2;
@@ -80,9 +85,10 @@ internal sealed class BenchmarkRunner
 
     internal BenchmarkScenario Scenario => scenario;
     internal double? TurboSpeedOverride => turboSpeed;
+    internal bool BackgroundMode => backgroundMode;
 
     private BenchmarkRunner(IModHelper helper, IMonitor monitor, BenchmarkScenario scenario, string outputPath,
-        double maxWallSeconds, int maxGameMinutes, double? turboSpeed, string label)
+        double maxWallSeconds, int maxGameMinutes, double? turboSpeed, bool backgroundMode, string label)
     {
         this.helper = helper;
         this.monitor = monitor;
@@ -91,6 +97,7 @@ internal sealed class BenchmarkRunner
         this.maxWallSeconds = maxWallSeconds;
         this.maxGameMinutes = maxGameMinutes;
         this.turboSpeed = turboSpeed;
+        this.backgroundMode = backgroundMode;
         this.label = label;
     }
 
@@ -104,6 +111,7 @@ internal sealed class BenchmarkRunner
         {
             "skull_basic" or "skull-basic" or "basic" => BenchmarkScenario.SkullBasic,
             "skull_extreme" or "skull-extreme" or "extreme" => BenchmarkScenario.SkullExtreme,
+            "skull_fullday" or "skull-fullday" or "fullday" => BenchmarkScenario.SkullFullDay,
             "mines" or "mine" => BenchmarkScenario.Mines,
             "volcano" => BenchmarkScenario.Volcano,
             _ => null
@@ -116,19 +124,56 @@ internal sealed class BenchmarkRunner
 
         string outPath = Environment.GetEnvironmentVariable("AUTOSTAIRCASE_BENCHMARK_OUT")
             ?? Path.Combine(helper.DirectoryPath, $"benchmark-{raw.Trim().ToLowerInvariant()}.json");
-        double maxWall = ParseDoubleEnv("AUTOSTAIRCASE_BENCHMARK_SECONDS", 45);
-        int maxGameMins = ParseIntEnv("AUTOSTAIRCASE_BENCHMARK_GAME_MINUTES", 240);
+        bool isFullDay = scenario == BenchmarkScenario.SkullFullDay;
+        double maxWall = ParseDoubleEnv("AUTOSTAIRCASE_BENCHMARK_SECONDS", isFullDay ? 1800 : 45);
+        int maxGameMins = ParseIntEnv("AUTOSTAIRCASE_BENCHMARK_GAME_MINUTES", isFullDay ? 1200 : 240);
         double? turbo = double.TryParse(Environment.GetEnvironmentVariable("AUTOSTAIRCASE_BENCHMARK_TURBO"),
             NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedTurbo) && QuickTestConfig.IsValidSpeed(parsedTurbo)
             ? parsedTurbo : null;
+        bool background = Environment.GetEnvironmentVariable("AUTOSTAIRCASE_BENCHMARK_BACKGROUND") == "1";
         string label = Environment.GetEnvironmentVariable("AUTOSTAIRCASE_BENCHMARK_LABEL") ?? "run";
 
-        return new BenchmarkRunner(helper, monitor, scenario.Value, outPath, maxWall, maxGameMins, turbo, label);
+        return new BenchmarkRunner(helper, monitor, scenario.Value, outPath, maxWall, maxGameMins, turbo, background, label);
     }
 
     internal void OnGameLaunched()
     {
         api = helper.ModRegistry.GetApi<IAutomationStatus>("unlikely.AutoStaircase");
+        helper.Events.Player.Warped += (_, e) => OnPlayerWarped(e.OldLocation);
+    }
+
+    private void OnPlayerWarped(GameLocation? oldLocation)
+    {
+        if (!started || finished || api is null || oldLocation is not MineShaft)
+            return;
+
+        double floorLeftValue = 0.0;
+        int floorLeftPiles = 0;
+        foreach (Debris debris in oldLocation.debris)
+        {
+            if (debris.Chunks.Count == 0)
+                continue;
+            Item? sample = debris.item;
+            if (sample is null && debris.itemId.Value is { Length: > 0 } rawId)
+                sample = ItemRegistry.Create(rawId, debris.Chunks.Count);
+            if (sample is null)
+                continue;
+
+            double unit = api.EstimateItemValue(sample);
+            if (unit <= 0.0)
+                continue;
+
+            int count = debris.item?.Stack ?? debris.Chunks.Count;
+            floorLeftValue += unit * count;
+            floorLeftPiles++;
+        }
+
+        if (floorLeftPiles > 0)
+        {
+            leftBehindLootValue += floorLeftValue;
+            leftBehindLootPiles += floorLeftPiles;
+            floorsWithLeftBehindLoot++;
+        }
     }
 
     internal void PrepareExtraEquipment(Farmer farmer)
@@ -176,7 +221,7 @@ internal sealed class BenchmarkRunner
 
     internal bool IsAtStartLocation(GameLocation? location) => scenario switch
     {
-        BenchmarkScenario.SkullBasic => location is MineShaft m && m.mineLevel == MineShaft.bottomOfMineLevel + 1,
+        BenchmarkScenario.SkullBasic or BenchmarkScenario.SkullFullDay => location is MineShaft m && m.mineLevel == MineShaft.bottomOfMineLevel + 1,
         BenchmarkScenario.SkullExtreme => location is MineShaft m && m.mineLevel == MineShaft.bottomOfMineLevel + 1999,
         BenchmarkScenario.Mines => location is MineShaft m && m.mineLevel == 1,
         BenchmarkScenario.Volcano => location is VolcanoDungeon v && v.level.Value == 1,
@@ -359,7 +404,9 @@ internal sealed class BenchmarkRunner
 
         if (farmer.passedOut || farmer.health <= 0)
             Finish("passed-out");
-        else if (Game1.timeOfDay >= 2530)
+        else if (scenario == BenchmarkScenario.SkullFullDay && Game1.timeOfDay >= 2550 && (!active || Game1.timeOfDay >= 2600))
+            Finish("night-protection");
+        else if (scenario != BenchmarkScenario.SkullFullDay && Game1.timeOfDay >= 2530)
             Finish("night-cutoff");
         else if (scenario == BenchmarkScenario.Volcano && Game1.currentLocation is Caldera)
             Finish("reached-caldera");
@@ -413,10 +460,12 @@ internal sealed class BenchmarkRunner
         previousRight = farmer.rightRing.Value;
         TrackVolcano(Game1.currentLocation);
         startInventory = SnapshotInventory(farmer);
+        startMoney = farmer.Money;
         startGen0 = GC.CollectionCount(0);
         startGen1 = GC.CollectionCount(1);
         startGen2 = GC.CollectionCount(2);
-        monitor.Log($"[Benchmark] Started '{scenario}' ({label}) at floor {startFloor}, time {startTimeOfDay}.", LogLevel.Info);
+        TurboCompatibility.BackgroundDrawThrottleActive = backgroundMode;
+        monitor.Log($"[Benchmark] Started '{scenario}' ({label}, background={backgroundMode}, turbo={turboSpeed?.ToString("g", CultureInfo.InvariantCulture) ?? "default"}) at floor {startFloor}, time {startTimeOfDay}.", LogLevel.Info);
     }
 
     private void EndReadyInterval(int lastTick, string end)
@@ -435,6 +484,7 @@ internal sealed class BenchmarkRunner
             return;
         EndReadyInterval(totalTicks, "sample-end");
         finished = true;
+        TurboCompatibility.BackgroundDrawThrottleActive = false;
 
         api?.StopAutomation();
         double wallSeconds = wallClock?.Elapsed.TotalSeconds ?? 0;
@@ -446,8 +496,16 @@ internal sealed class BenchmarkRunner
         var endInventory = SnapshotInventory(farmer, samples);
         var itemsGained = BenchmarkInventory.Gains(startInventory, endInventory);
         long estimatedGold = 0;
+        double configuredBackpackGold = 0.0;
         foreach (var (id, count) in itemsGained)
-            estimatedGold += (long)Math.Max(0, samples[id].sellToStorePrice()) * count;
+        {
+            Item sample = samples[id];
+            estimatedGold += (long)Math.Max(0, sample.sellToStorePrice()) * count;
+            if (api is not null)
+                configuredBackpackGold += Math.Max(0.0, api.EstimateItemValue(sample)) * count;
+        }
+        long trashReclaimedGold = Math.Max(0, (long)farmer.Money - startMoney);
+        long totalConfiguredGold = (long)Math.Round(configuredBackpackGold) + trashReclaimedGold;
 
         int Consumed(string id) => Math.Max(0, (startInventory?.GetValueOrDefault(id) ?? 0) - endInventory.GetValueOrDefault(id));
         int Gained(string id) => itemsGained.GetValueOrDefault(id);
@@ -465,10 +523,13 @@ internal sealed class BenchmarkRunner
             smapiVersion = Constants.ApiVersion.ToString(),
             inventoryScope = "backpack-cursor-rings-attachments",
             scenario = scenario.ToString(),
+            backgroundMode,
+            turboSpeed,
             stopReason = reason,
             wallSeconds = Math.Round(wallSeconds, 2),
             unfocusedTicks,
             goldPerRealMinute = wallSeconds > 0 ? Math.Round(estimatedGold * 60 / wallSeconds, 1) : 0,
+            configuredGoldPerRealMinute = wallSeconds > 0 ? Math.Round(totalConfiguredGold * 60 / wallSeconds, 1) : 0,
             floorsPerRealMinute = wallSeconds > 0 ? Math.Round(Math.Max(0, maxFloor - startFloor) * 60 / wallSeconds, 1) : 0,
             startTimeOfDay,
             endTimeOfDay = Game1.timeOfDay,
@@ -480,7 +541,14 @@ internal sealed class BenchmarkRunner
             floorsVisited,
             floorsPerGameHour = gameHours > 0 ? Math.Round(Math.Max(0, maxFloor - startFloor) / gameHours, 1) : 0,
             estimatedGoldGained = estimatedGold,
+            configuredBackpackGold = (long)Math.Round(configuredBackpackGold),
+            trashReclaimedGold,
+            totalConfiguredGold,
             goldPerGameHour = gameHours > 0 ? Math.Round(estimatedGold / gameHours, 1) : 0,
+            configuredGoldPerGameHour = gameHours > 0 ? Math.Round(totalConfiguredGold / gameHours, 1) : 0,
+            leftBehindLootValue = Math.Round(leftBehindLootValue, 1),
+            leftBehindLootPiles,
+            floorsWithLeftBehindLoot,
             iridiumOreGained = Gained("(O)386"),
             iridiumPerGameHour = gameHours > 0 ? Math.Round(Gained("(O)386") / gameHours, 1) : 0,
             prismaticShardsGained = Gained("(O)74"),
@@ -488,9 +556,12 @@ internal sealed class BenchmarkRunner
             coalGained = Gained("(O)382"),
             diamondsGained = Gained("(O)72"),
             staircasesUsed = Consumed("(BC)71"),
+            cherryBombsUsed = Consumed("(O)286"),
             bombsUsed = Consumed("(O)287"),
             megaBombsUsed = Consumed("(O)288"),
             explosiveAmmoUsed = Consumed("(O)441"),
+            magicRockCandyUsed = Consumed("(O)279"),
+            espressoUsed = Consumed("(O)253"),
             cheeseUsed = Consumed("(O)424"),
             damageTaken,
             lowestHealth = lowestHealth == int.MaxValue ? farmer.health : lowestHealth,

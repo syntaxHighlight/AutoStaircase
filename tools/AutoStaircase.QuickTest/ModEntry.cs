@@ -21,7 +21,7 @@ public sealed class ModEntry : Mod
         return runs.GetType().GetProperty("Value")!.GetValue(runs)!;
     }
 
-    private enum Preset { Basic, Dangerous, Extreme }
+    private enum Preset { Basic, Dangerous, Extreme, FullDay }
     private enum LaunchStep { CreateFarm, PrepareFarm, OpenBackpack, Done }
 
     private const int FirstSkullCavernLevel = MineShaft.bottomOfMineLevel + 1;
@@ -130,9 +130,15 @@ public sealed class ModEntry : Mod
         }
         TurboCompatibility.BenchmarkActive = coopProbe is not null || wateringProbe is not null || pickaxeProbe is not null || slingshotProbe is not null || staircaseProbe is not null
             || benchmark is not null || trashProbe is not null || handoffProbe is not null || padProbe is not null || dailyProbe is not null;
+        TurboCompatibility.BackgroundBenchmarkActive = benchmark is { BackgroundMode: true };
         if (benchmark is not null)
         {
-            startupPreset = benchmark.Scenario == BenchmarkScenario.SkullExtreme ? Preset.Extreme : Preset.Basic;
+            startupPreset = benchmark.Scenario switch
+            {
+                BenchmarkScenario.SkullExtreme => Preset.Extreme,
+                BenchmarkScenario.SkullFullDay => Preset.FullDay,
+                _ => Preset.Basic
+            };
             if (benchmark.TurboSpeedOverride is double turboOverride)
             {
                 config.StartExtreme = true;
@@ -322,7 +328,7 @@ public sealed class ModEntry : Mod
             foreach (Item tool in startingTools)
                 farmer.removeItemFromInventory(tool);
 
-            bool enterCavern = benchmark is null || benchmark.Scenario is BenchmarkScenario.SkullBasic or BenchmarkScenario.SkullExtreme;
+            bool enterCavern = benchmark is null || benchmark.Scenario is BenchmarkScenario.SkullBasic or BenchmarkScenario.SkullExtreme or BenchmarkScenario.SkullFullDay;
             bool applied = ApplyPreset(startupPreset, enterCavern);
             if (applied && benchmark is not null)
             {
@@ -347,6 +353,14 @@ public sealed class ModEntry : Mod
     private bool ApplyPreset(Preset preset, bool enterCavern = true)
     {
         Farmer farmer = Game1.player;
+        if (preset == Preset.FullDay)
+        {
+            FullDayKit.Apply(farmer);
+            if (enterCavern)
+                EnterPresetCavern(preset);
+            return true;
+        }
+
         bool extreme = preset == Preset.Extreme;
         if (preset == Preset.Basic && farmer.team.SpecialOrderRuleActive(DangerousCavernRule))
         {
@@ -477,7 +491,7 @@ public sealed class ModEntry : Mod
 
     private void EnterPresetCavern(Preset preset)
     {
-        bool dangerous = preset != Preset.Basic;
+        bool dangerous = preset is Preset.Dangerous or Preset.Extreme;
         var team = Game1.player.team;
         // Vanilla applies the shrine and Qi challenge as separate difficulty levels.
         int difficulty = (dangerous ? 1 : 0) + (team.SpecialOrderRuleActive(DangerousCavernRule) ? 1 : 0);
